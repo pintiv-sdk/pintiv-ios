@@ -1,0 +1,481 @@
+import Foundation
+import Security
+
+/// The host app's identity token and context: in memory only.
+package final class IdentityStore: @unchecked Sendable {
+    package static let maxContextKeys = 20
+    package static let maxContextLength = 100
+    /// A token longer than this isn't a token the server would take; it is ignored.
+    package static let maxTokenLength = 8192
+
+    private let lock = NSLock()
+    private var token: String?
+    private var context: [String: String] = [:]
+
+    package init() {}
+
+    package var identityToken: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return token
+    }
+
+    package var currentContext: [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return context
+    }
+
+    /// Keeps the token when it looks like a JWT (three base64url parts); otherwise, or for nil,
+    /// clears it. The SDK can't check its signature (the host's backend signed it); the server does.
+    package func setIdentityToken(_ value: String?) {
+        let kept = value.flatMap { IdentityStore.isPlausibleJWT($0) ? $0 : nil }
+        lock.lock()
+        token = kept
+        lock.unlock()
+        if value != nil && kept == nil { PintivNetLog.debug("identify: token ignored (not a JWT)") }
+    }
+
+    package static func isPlausibleJWT(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= maxTokenLength else { return false }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        return parts.allSatisfy { $0.unicodeScalars.allSatisfy(allowed.contains) }
+    }
+
+    /// Replaces the context (sent as `meta.context`). Pairs the server would drop are dropped here,
+    /// as the spec's `SubmissionMeta.context` says: an empty key, a key or value over 100
+    /// characters (Unicode code points), or a NUL in either. Of the rest, the first 20 keys in
+    /// sorted order are kept. Silently: never throws.
+    package func setContext(_ values: [String: String]) {
+        let valid = values.filter { key, value in IdentityStore.isValidContextPair(key, value) }
+        let kept = valid.keys.sorted().prefix(IdentityStore.maxContextKeys)
+        var result: [String: String] = [:]
+        for key in kept { result[key] = valid[key] }
+        lock.lock()
+        context = result
+        lock.unlock()
+    }
+
+    /// Whether the server keeps this pair: a key of 1 to 100 code points, a value of at most 100,
+    /// and no NUL character in either.
+    package static func isValidContextPair(_ key: String, _ value: String) -> Bool {
+        let keyLength = key.unicodeScalars.count
+        return keyLength >= 1 && keyLength <= maxContextLength && value.unicodeScalars.count <= maxContextLength
+            && !key.unicodeScalars.contains("\u{0}") && !value.unicodeScalars.contains("\u{0}")
+    }
+
+    package func clear() {
+        lock.lock()
+        token = nil
+        context = [:]
+        lock.unlock()
+    }
+}
+
+/// Where secrets live. The real one is the Keychain; tests may use a fake.
+package protocol SecureStoring: Sendable {
+    func read(account: String) -> String?
+    @discardableResult func write(_ value: String, account: String) -> Bool
+    @discardableResult func delete(account: String) -> Bool
+    /// The value, or `.failed` when the store couldn't be read (as opposed to holding nothing).
+    func readResult(account: String) -> SecureReadResult
+    /// Deletes every item whose account starts with `prefix`.
+    func deleteAll(prefix: String)
+}
+
+package enum SecureReadResult: Equatable, Sendable {
+    case found(String)
+    case notFound
+    /// The store couldn't be read now (for example the device is locked): try again later.
+    case failed
+}
+
+extension SecureStoring {
+    package func readResult(account: String) -> SecureReadResult {
+        read(account: account).map(SecureReadResult.found) ?? .notFound
+    }
+
+    package func deleteAll(prefix: String) {}
+}
+
+/// Keychain items for this app only (no access group, never synced) that stay on this device and
+/// can be read after the first unlock (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+/// Blocking: call it off the main thread.
+package struct KeychainStore: SecureStoring {
+    package let service: String
+
+    /// - Parameter service: the items' service; by default one per app (`dev.pintiv.sdk.<bundle ID>`),
+    ///   so another app sharing a Keychain group with this one never looks up its items.
+    package init(service: String? = nil) {
+        self.service = service ?? "dev.pintiv.sdk." + (Bundle.main.bundleIdentifier ?? "app")
+    }
+
+    private func baseQuery(account: String?) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+        if let account { query[kSecAttrAccount as String] = account }
+        // The app's own group (team ID and bundle ID), never a group it shares with other apps.
+        if let group = KeychainStore.appGroup.value { query[kSecAttrAccessGroup as String] = group }
+        return query
+    }
+
+    /// The app's own access group, `<team ID>.<bundle ID>`, found once from a probe item (the
+    /// default group of a new item carries the team ID). Nil when it can't be found (for example
+    /// an unsigned test bundle): items then go to the default group.
+    static let appGroup = AppGroupBox()
+
+    final class AppGroupBox: @unchecked Sendable {
+        enum Resolution: Equatable {
+            /// The app's own group.
+            case group(String)
+            /// There is none to find (no bundle ID, an unsigned build, no team prefix): the
+            /// default group is the app's own.
+            case none
+            /// The probe failed for now (a locked device, another probe at the same moment):
+            /// nothing is written until it is known.
+            case unknown
+        }
+
+        private let lock = NSLock()
+        private var resolved: Resolution?
+
+        var resolution: Resolution {
+            lock.lock()
+            defer { lock.unlock() }
+            if let resolved { return resolved }
+            let found = AppGroupBox.probe()
+            if found != .unknown { resolved = found }
+            return found
+        }
+
+        var value: String? {
+            if case .group(let group) = resolution { return group }
+            return nil
+        }
+
+        private static func probe() -> Resolution {
+            guard let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty else { return .none }
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "dev.pintiv.sdk.probe",
+                kSecAttrAccount as String: "probe." + UUID().uuidString,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            var add = query
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            add[kSecReturnAttributes as String] = kCFBooleanTrue
+            var item: CFTypeRef?
+            let status = SecItemAdd(add as CFDictionary, &item)
+            SecItemDelete(query as CFDictionary)
+            if status == errSecMissingEntitlement { return .none }
+            guard status == errSecSuccess, let attributes = item as? [String: Any] else { return .unknown }
+            guard let defaultGroup = attributes[kSecAttrAccessGroup as String] as? String,
+                  let dot = defaultGroup.firstIndex(of: "."), dot != defaultGroup.startIndex else { return .none }
+            let team = defaultGroup[defaultGroup.startIndex..<dot]
+            guard team.count == 10, team.allSatisfy({ $0.isLetter || $0.isNumber }) else { return .none }
+            return .group("\(team).\(bundleId)")
+        }
+    }
+
+    package func read(account: String) -> String? {
+        if case .found(let value) = readResult(account: account) { return value }
+        return nil
+    }
+
+    package func readResult(account: String) -> SecureReadResult {
+        var query = baseQuery(account: account)
+        query[kSecReturnData as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else { return .notFound }
+            return .found(value)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            PintivNetLog.debug("keychain read failed: \(status)")
+            return .failed
+        }
+    }
+
+    package func deleteAll(prefix: String) {
+        var query = baseQuery(account: nil)
+        query[kSecReturnAttributes as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var items: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess,
+              let list = items as? [[String: Any]] else { return }
+        for attributes in list {
+            if let account = attributes[kSecAttrAccount as String] as? String, account.hasPrefix(prefix) {
+                delete(account: account)
+            }
+        }
+    }
+
+    @discardableResult
+    package func write(_ value: String, account: String) -> Bool {
+        // Never into a group that might be shared: with the app's group unknown for now, the
+        // session stays in memory for this run.
+        guard KeychainStore.appGroup.resolution != .unknown else { return false }
+        let data = Data(value.utf8)
+        let query = baseQuery(account: account)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else {
+            PintivNetLog.debug("keychain update failed: \(status)")
+            return false
+        }
+        var add = query
+        add.merge(attributes) { _, new in new }
+        let added = SecItemAdd(add as CFDictionary, nil)
+        if added != errSecSuccess { PintivNetLog.debug("keychain add failed: \(added)") }
+        return added == errSecSuccess
+    }
+
+    @discardableResult
+    package func delete(account: String) -> Bool {
+        let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// The item's accessibility attribute, for the tests.
+    package func accessibility(account: String) -> String? {
+        var query = baseQuery(account: account)
+        query[kSecReturnAttributes as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let attributes = item as? [String: Any] else { return nil }
+        return attributes[kSecAttrAccessible as String] as? String
+    }
+}
+
+/// The end-user session token (`pses_…`), one per project key, in the Keychain, with a copy in
+/// memory so it is read from the Keychain once.
+package final class SessionStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cache: [String: String?] = [:]
+    private var clearMarks: [String: UUID] = [:]
+    private var currentEpoch = 0
+    /// Set by `markAllCleared` until `removeAll(ifEpoch:)` has run: meanwhile the Keychain still
+    /// holds the reset user's sessions, so a scope not in memory (another key or host) is not
+    /// read back from it.
+    private var wipePending = false
+    /// Held around each Keychain change (and the check before it), so saves, clears and the
+    /// reset's clean-up apply in order. Never held on the main thread.
+    private let storeLock = NSLock()
+    private let secureStore: SecureStoring
+
+    package init(secureStore: SecureStoring) {
+        self.secureStore = secureStore
+    }
+
+    static func account(for projectKey: String) -> String {
+        "session." + projectKey
+    }
+
+    package static func isValidToken(_ token: String) -> Bool {
+        token.range(of: "^pses_[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
+    }
+
+    /// The session for this project, if any. May read the Keychain: not on the main thread.
+    package func token(projectKey: String) -> String? {
+        lock.lock()
+        if let cached = cache[projectKey] {
+            lock.unlock()
+            return cached
+        }
+        if wipePending {
+            lock.unlock()
+            return nil
+        }
+        let readEpoch = currentEpoch
+        lock.unlock()
+        let result = secureStore.readResult(account: SessionStore.account(for: projectKey))
+        var stored: String?
+        if case .found(let value) = result, SessionStore.isValidToken(value) { stored = value }
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[projectKey] { return cached }
+        // A reset came during the read: what was read is the old user's, being deleted. Neither
+        // kept nor returned.
+        if currentEpoch != readEpoch { return nil }
+        // A failed read (a locked device) isn't "no session": ask the Keychain again next time.
+        if result != .failed { cache[projectKey] = .some(stored) }
+        return stored
+    }
+
+    /// Bumped by `markCleared` (a reset): a sign-in that started before it doesn't save.
+    package var epoch: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentEpoch
+    }
+
+    /// Saves the session, unless a reset came after `epoch` (then nothing is saved and it
+    /// returns false). The check and the save happen under the reset's lock.
+    @discardableResult
+    package func save(_ token: String, projectKey: String, epoch: Int? = nil) -> Bool {
+        guard SessionStore.isValidToken(token) else { return false }
+        return storeLock.pintivLocked {
+            let accepted: Bool = lock.pintivLocked {
+                if let epoch, epoch != currentEpoch { return false }
+                cache[projectKey] = .some(token)
+                clearMarks[projectKey] = nil
+                return true
+            }
+            if accepted { secureStore.write(token, account: SessionStore.account(for: projectKey)) }
+            return accepted
+        }
+    }
+
+    /// Clears the session if it is still `token` (or any session, for nil).
+    package func clear(projectKey: String, ifToken token: String? = nil) {
+        storeLock.pintivLocked {
+            let cleared: Bool = lock.pintivLocked {
+                if let token, let cached = cache[projectKey], cached != token { return false }
+                cache[projectKey] = .some(nil)
+                return true
+            }
+            if cleared { secureStore.delete(account: SessionStore.account(for: projectKey)) }
+        }
+    }
+
+    /// Marks the session gone in memory at once (no Keychain access, so any thread may call it).
+    /// Returns a mark for `removeStored`.
+    package func markCleared(projectKey: String) -> (mark: UUID, token: String?) {
+        let mark = UUID()
+        lock.lock()
+        defer { lock.unlock() }
+        let token = cache[projectKey] ?? nil
+        cache[projectKey] = .some(nil)
+        clearMarks[projectKey] = mark
+        currentEpoch += 1
+        return (mark, token)
+    }
+
+    /// Deletes every stored session (a reset with no project key configured). Reads the
+    /// Keychain: not on the main thread.
+    package func removeAll() {
+        removeAll(ifEpoch: markAllCleared())
+    }
+
+    /// Marks every session gone in memory at once (no Keychain access). Returns the epoch for
+    /// `removeAll(ifEpoch:)`.
+    package func markAllCleared() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        for key in cache.keys { cache[key] = .some(nil) }
+        currentEpoch += 1
+        wipePending = true
+        return currentEpoch
+    }
+
+    /// Deletes every stored session, unless a sign-in saved one since `epoch` (it is the new
+    /// user's: kept). Reads the Keychain: not on the main thread.
+    package func removeAll(ifEpoch epoch: Int) {
+        storeLock.pintivLocked {
+            let unchanged = lock.pintivLocked { currentEpoch == epoch && !cache.values.contains { $0 != nil } }
+            if unchanged { secureStore.deleteAll(prefix: "session.") }
+            // The latest wipe is done (or a newer one will clear this flag itself).
+            lock.pintivLocked { if currentEpoch == epoch { wipePending = false } }
+        }
+    }
+
+    /// Deletes the stored session after `markCleared` and returns it (to revoke it on the
+    /// server), unless a new session was saved since. The check and the delete happen under the
+    /// same lock as `save`, so a sign-in finishing meanwhile is never deleted. Reads the
+    /// Keychain: not on the main thread.
+    package func removeStored(projectKey: String, cleared mark: UUID) -> String? {
+        storeLock.pintivLocked {
+            let stillCleared = lock.pintivLocked { clearMarks[projectKey] == mark }
+            guard stillCleared else { return nil }
+            let stored = secureStore.read(account: SessionStore.account(for: projectKey))
+            secureStore.delete(account: SessionStore.account(for: projectKey))
+            return stored.flatMap { SessionStore.isValidToken($0) ? $0 : nil }
+        }
+    }
+
+    /// Forgets the memory copy (for tests that read the Keychain again).
+    package func forgetCache() {
+        lock.lock()
+        cache = [:]
+        lock.unlock()
+    }
+}
+
+/// The installation's random ID (`X-Install-Id`), one per API host: made on first use, kept in
+/// the app's user defaults (not a device or advertising identifier, and not a secret). Each host
+/// has its own, so a device's records on production and on staging can't be joined by it.
+/// Production keeps the key it had before IDs were per host, so an existing ID survives the
+/// upgrade; any other host (staging, or a debug base) has its own key.
+package final class InstallIDStore: @unchecked Sendable {
+    /// Production's key (the only key before IDs were per host).
+    static let defaultsKey = "dev.pintiv.installId"
+    private let lock = NSLock()
+    /// The memory copy, by defaults key: one entry per host used in this process.
+    private var cached: [String: String] = [:]
+    private let defaults: UserDefaults
+
+    package init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    package static func isValid(_ value: String) -> Bool {
+        (1...128).contains(value.count) && value.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil
+    }
+
+    /// Where `base`'s ID is kept: production's existing key, or that key with the host and port
+    /// (as the session scope names them) for any other base.
+    static func defaultsKey(for base: APIBase) -> String {
+        guard base != .production else { return defaultsKey }
+        return defaultsKey + "." + base.host + ":" + (base.port.map(String.init) ?? "443")
+    }
+
+    /// The install ID for `base`, made and kept on first use.
+    package func installId(for base: APIBase) -> String {
+        let key = InstallIDStore.defaultsKey(for: base)
+        lock.lock()
+        defer { lock.unlock() }
+        if let id = cached[key] { return id }
+        if let stored = defaults.string(forKey: key), InstallIDStore.isValid(stored) {
+            cached[key] = stored
+            return stored
+        }
+        let made = InstallIDStore.makeID()
+        defaults.set(made, forKey: key)
+        cached[key] = made
+        return made
+    }
+
+    /// A new random install ID (a lowercase UUID).
+    package static func makeID() -> String { UUID().uuidString.lowercased() }
+
+    /// Replaces `base`'s install ID with a new random one (`Pintiv.reset()`: the next user's
+    /// feedback can't be linked to this user's) and returns the one it replaced, for revoking the
+    /// old session; nil when there was none yet. The old ID is kept nowhere else. Other hosts'
+    /// IDs don't change.
+    @discardableResult
+    package func rotate(for base: APIBase) -> String? {
+        let key = InstallIDStore.defaultsKey(for: base)
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = defaults.string(forKey: key).flatMap { InstallIDStore.isValid($0) ? $0 : nil }
+        let made = InstallIDStore.makeID()
+        defaults.set(made, forKey: key)
+        let previous = cached[key] ?? stored
+        cached[key] = made
+        return previous
+    }
+}

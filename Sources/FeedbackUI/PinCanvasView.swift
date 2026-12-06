@@ -1,0 +1,180 @@
+import UIKit
+
+/// The frozen screenshot: aspect-fitted, slightly dimmed, zoomed and panned with two fingers.
+/// A scroll view, so pinch-to-zoom and pan behave like the system's. The pin is drawn by the
+/// overlay above this view (not inside it), so it keeps its size under zoom.
+final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
+    static let maximumZoom: CGFloat = 4
+
+    let imageView = UIImageView()
+    private let dimView = UIView()
+    private(set) var imagePixelSize: CGSize = .zero
+    private var laidOutViewport: CGSize = .zero
+
+    /// Called after every zoom, pan or layout change, so the overlay moves the pin with the image.
+    var onViewportChange: (() -> Void)?
+    /// Called when a zoom or pan comes to rest.
+    var onViewportSettled: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        minimumZoomScale = 1
+        maximumZoomScale = Self.maximumZoom
+        bouncesZoom = true
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        decelerationRate = .fast
+        backgroundColor = .clear
+        imageView.contentMode = .scaleToFill
+        imageView.isAccessibilityElement = false
+        dimView.isUserInteractionEnabled = false
+        dimView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        imageView.addSubview(dimView)
+        addSubview(imageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func setImage(_ image: UIImage?, pixelSize: CGSize, dim: CGFloat) {
+        imageView.image = image
+        imagePixelSize = image == nil ? .zero : pixelSize
+        dimView.backgroundColor = UIColor.black.withAlphaComponent(dim)
+        dimView.frame = imageView.bounds
+        laidOutViewport = .zero
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    /// The geometry for the current zoom and pan (without the sheet shift, which the overlay adds).
+    var geometry: CanvasGeometry {
+        CanvasGeometry(imagePixelSize: imagePixelSize, viewportSize: bounds.size, zoomScale: zoomScale,
+                       contentOffset: contentOffset, sheetShift: 0)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.size != laidOutViewport else { return }
+        laidOutViewport = bounds.size
+        resetZoom()
+    }
+
+    /// Back to zoom 1, the image aspect-fitted and centered.
+    func resetZoom() {
+        let fitted = CanvasGeometry.fittedSize(image: imagePixelSize, in: bounds.size)
+        zoomScale = 1
+        imageView.frame = CGRect(origin: .zero, size: fitted)
+        dimView.frame = imageView.bounds
+        contentSize = fitted
+        let insets = CanvasGeometry.centeringInsets(contentSize: fitted, viewport: bounds.size)
+        contentInset = insets
+        contentOffset = CGPoint(x: -insets.left, y: -insets.top)
+        onViewportChange?()
+    }
+
+    // MARK: UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        contentInset = CanvasGeometry.centeringInsets(contentSize: contentSize, viewport: bounds.size)
+        onViewportChange?()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        onViewportChange?()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        onViewportSettled?()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { onViewportSettled?() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        onViewportSettled?()
+    }
+}
+
+/// The pin (component "Feedback pin", 2:104): the teardrop with the speech bubble cut out of it,
+/// so the screenshot shows through the bubble. Its tip marks the tapped spot.
+final class PinView: UIView {
+    /// The pin's drawn size (the design's 27 × 32 pt); the view is larger, for a 44 pt touch
+    /// target and room for the white edge and the shadow.
+    static let bodyHeight: CGFloat = 32
+    static let bodyWidth: CGFloat = (bodyHeight * PintivPinPath.designSize.width / PintivPinPath.designSize.height).rounded()
+    static let viewSize = CGSize(width: 44, height: 48)
+    /// The white edge around the pin and inside the bubble (half of the stroke shows).
+    static let edgeWidth: CGFloat = 2
+
+    private var color: UIColor
+    /// The white edge, under the fill, carrying the shadow.
+    private let edge = CAShapeLayer()
+    private let fill = CAShapeLayer()
+
+    init(color: UIColor) {
+        self.color = color
+        super.init(frame: CGRect(origin: .zero, size: Self.viewSize))
+        backgroundColor = .clear
+        edge.fillRule = .evenOdd
+        edge.strokeColor = UIColor.white.cgColor
+        edge.lineWidth = Self.edgeWidth * 2
+        edge.lineJoin = .round
+        edge.shadowColor = UIColor(red: 0x04 / 255.0, green: 0x08 / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor
+        edge.shadowOpacity = 0.3
+        edge.shadowRadius = 2
+        edge.shadowOffset = CGSize(width: 0, height: 2)
+        fill.fillRule = .evenOdd
+        layer.addSublayer(edge)
+        layer.addSublayer(fill)
+        applyColor()
+        isAccessibilityElement = true
+        accessibilityIdentifier = "pintiv.pin"
+        accessibilityLabel = PintivStrings.pinLabel
+        accessibilityHint = PintivStrings.pinHint
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    /// The tip, in the view's own coordinates: the bottom center of the drawn pin (the view leaves
+    /// room below it for the edge and the shadow).
+    static var tipInView: CGPoint { CGPoint(x: viewSize.width / 2, y: viewSize.height - 6) }
+
+    /// The rect the pin is drawn in: `bodyWidth` × `bodyHeight`, its bottom center on the tip.
+    static var bodyRect: CGRect {
+        let tip = tipInView
+        return CGRect(x: tip.x - bodyWidth / 2, y: tip.y - bodyHeight, width: bodyWidth, height: bodyHeight)
+    }
+
+    /// Positions the view so its tip is at `point` (superview coordinates).
+    func placeTip(at point: CGPoint) {
+        guard point.x.isFinite, point.y.isFinite else { return }
+        center = CGPoint(x: point.x - Self.tipInView.x + bounds.width / 2,
+                         y: point.y - Self.tipInView.y + bounds.height / 2)
+    }
+
+    private func applyColor() {
+        let resolved = color.resolvedColor(with: traitCollection).cgColor
+        edge.fillColor = resolved
+        fill.fillColor = resolved
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyColor()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let path = PintivPinPath.path(in: Self.bodyRect)
+        edge.frame = bounds
+        edge.path = path
+        fill.frame = bounds
+        fill.path = path
+    }
+}

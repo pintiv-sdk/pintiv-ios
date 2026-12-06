@@ -1,0 +1,286 @@
+import Foundation
+
+/// The app and device facts every submission carries.
+package struct DeviceInfo: Sendable, Equatable {
+    package var appVersion: String
+    package var build: String
+    package var osVersion: String
+    package var deviceModel: String
+    package var locale: String
+
+    package init(appVersion: String, build: String, osVersion: String, deviceModel: String, locale: String) {
+        self.appVersion = appVersion
+        self.build = build
+        self.osVersion = osVersion
+        self.deviceModel = deviceModel
+        self.locale = locale
+    }
+
+    /// Read from the bundle, `ProcessInfo` and `uname` (no UIKit, so any thread may call it).
+    package static func current(bundle: Bundle = .main, locale: Locale = .current) -> DeviceInfo {
+        let info = bundle.infoDictionary ?? [:]
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        var os = "\(version.majorVersion).\(version.minorVersion)"
+        if version.patchVersion > 0 { os += ".\(version.patchVersion)" }
+        return DeviceInfo(appVersion: field(info["CFBundleShortVersionString"] as? String, max: 64),
+                          build: field(info["CFBundleVersion"] as? String, max: 64),
+                          osVersion: os,
+                          deviceModel: field(modelIdentifier(), max: 128),
+                          locale: bcp47(locale.identifier))
+    }
+
+    static func field(_ value: String?, max: Int) -> String {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "unknown" : prefix(trimmed, scalars: max)
+    }
+
+    /// The first `count` Unicode scalars (the spec's lengths count code points, not characters).
+    package static func prefix(_ value: String, scalars count: Int) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.append(contentsOf: value.unicodeScalars.prefix(count))
+        return String(scalars)
+    }
+
+    static func modelIdentifier() -> String {
+        if let simulated = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"], !simulated.isEmpty {
+            return simulated
+        }
+        var system = utsname()
+        uname(&system)
+        return withUnsafeBytes(of: &system.machine) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+    }
+
+    /// A locale identifier as a BCP 47 tag the spec accepts (`en_US@rg=…` → `en-US`); `und` when
+    /// it can't be made to fit.
+    package static func bcp47(_ identifier: String) -> String {
+        let base = identifier.split(separator: "@").first.map(String.init) ?? ""
+        let tag = base.replacingOccurrences(of: "_", with: "-")
+        let pattern = "^[A-Za-z]{2,3}([_-][A-Za-z0-9]{1,8})*$"
+        guard (2...35).contains(tag.count), tag.range(of: pattern, options: .regularExpression) != nil else { return "und" }
+        return tag
+    }
+}
+
+/// The `meta` part of `POST /v1/submissions`, as the spec's `SubmissionMeta` lists it.
+package struct SubmissionMeta: Sendable, Equatable {
+    package var comment: String
+    package var type: FeedbackType?
+    package var screenId: String?
+    package var device: DeviceInfo
+    package var sdkVersion = PintivSDKInfo.version
+    package var contactEmail: String?
+    /// With a screenshot only.
+    package var pin: DraftPin?
+    /// With a screenshot only.
+    package var capture: CaptureMetadata?
+    /// The app's context (`Pintiv.setContext`): at most 20 pairs the server keeps. Nil or empty:
+    /// `context` isn't sent.
+    package var context: [String: String]?
+
+    /// The JSON the spec asks for: `type` and `screenId` are always there (null when unknown),
+    /// optional fields only when set.
+    package func jsonObject() -> [String: Any] {
+        var object: [String: Any] = [
+            "comment": comment,
+            "type": type?.rawValue ?? NSNull(),
+            "screenId": screenId ?? NSNull(),
+            "appVersion": device.appVersion,
+            "build": device.build,
+            "platform": "ios",
+            "osVersion": device.osVersion,
+            "deviceModel": device.deviceModel,
+            "sdkVersion": sdkVersion,
+            "locale": device.locale,
+        ]
+        if let contactEmail { object["contactEmail"] = contactEmail }
+        if let context, !context.isEmpty { object["context"] = context }
+        if let pin {
+            object["annotation"] = ["type": "pin", "x": SubmissionMeta.decimal(pin.x), "y": SubmissionMeta.decimal(pin.y)]
+        }
+        if let capture {
+            object["capture"] = [
+                "width": capture.width,
+                "height": capture.height,
+                "orientation": capture.orientation.rawValue,
+                "scale": capture.scale,
+                "safeArea": ["top": capture.safeAreaTop, "bottom": capture.safeAreaBottom],
+                "keyboardVisible": capture.keyboardVisible,
+            ]
+        }
+        return object
+    }
+
+    package func jsonData() throws -> Data {
+        try JSONSerialization.data(withJSONObject: jsonObject(), options: [.sortedKeys])
+    }
+
+    /// The rounded value as a decimal, so the JSON says `0.1235`, not `0.12350000000000001`.
+    static func decimal(_ value: Double) -> NSDecimalNumber {
+        NSDecimalNumber(string: String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), rounded(value)))
+    }
+
+    /// 0 to 1, at most four decimal places.
+    static func rounded(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return (min(1, max(0, value)) * 10_000).rounded() / 10_000
+    }
+}
+
+/// Why a submission (or a sign-in request) failed, mapped from the response.
+package enum APIFailure: Error, Sendable, Equatable {
+    /// No project key was configured.
+    case notConfigured
+    /// The remote off switch is on (`403 feedback_disabled`, or the config said so).
+    case feedbackDisabled
+    /// The network failed on every try.
+    case network
+    /// The server failed (`5xx`) on every try.
+    case server(status: Int)
+    /// `429`: too many requests; `retryAfter` when the server said how long.
+    case rateLimited(retryAfter: TimeInterval?)
+    /// `400` (`invalid_request`), or the SDK refused to send something the spec forbids.
+    case invalidRequest
+    /// `400 invalid_code` (sign-in).
+    case invalidCode
+    /// `401`: the key, identity token or session (`code` says which).
+    case unauthorized(code: String?)
+    /// `404 signin_method_unavailable`.
+    case signInMethodUnavailable
+    /// `409`: the idempotency key was used for another submission.
+    case conflict
+    /// `413`, or a screenshot over `upload.maxBytes` (refused before sending).
+    case payloadTooLarge
+    /// `415`.
+    case unsupportedMediaType
+    /// A `2xx` whose body wasn't what the spec says.
+    case invalidResponse
+    /// Cancelled (for example by `Pintiv.reset()`).
+    case cancelled
+    /// Any other status.
+    case unexpected(status: Int)
+
+    package static func from(_ response: HTTPResponse, now: Date) -> APIFailure {
+        let code = response.errorCode
+        switch response.status {
+        case 400: return code == "invalid_code" ? .invalidCode : .invalidRequest
+        case 401: return .unauthorized(code: code)
+        case 403: return .feedbackDisabled
+        case 404: return .signInMethodUnavailable
+        case 409: return .conflict
+        case 413: return .payloadTooLarge
+        case 415: return .unsupportedMediaType
+        case 429: return .rateLimited(retryAfter: RetryAfter.seconds(response.headers["retry-after"], now: now))
+        case 500...599: return .server(status: response.status)
+        default: return .unexpected(status: response.status)
+        }
+    }
+
+    package static func from(_ failure: TransportFailure) -> APIFailure {
+        switch failure {
+        case .network: return .network
+        case .cancelled: return .cancelled
+        case .invalidRequest: return .invalidRequest
+        }
+    }
+
+    /// Whether the server said the end-user session is no longer good.
+    package var isInvalidSession: Bool { self == .unauthorized(code: "invalid_session") }
+}
+
+/// Network events, counts only. FeedbackUI turns them into `PintivEvent`s.
+package enum NetworkEvent: String, Sendable, CaseIterable {
+    case submitted
+    case submitFailed
+    case retried
+    case signInStarted
+    case signInCompleted
+    case signInFailed
+}
+
+/// Sends a request, retrying it as `RetryPolicy` says (each retry reports `retried`).
+package struct RetryingSender: Sendable {
+    package var transport: HTTPTransporting
+    package var clock: PintivClock
+    package var policy: RetryPolicy
+    package var onRetry: @Sendable () -> Void
+
+    package func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure> {
+        var retries = 0
+        while true {
+            let outcome = await transport.send(request)
+            if Task.isCancelled { return .failure(.cancelled) }
+            switch policy.decide(outcome, retriesSoFar: retries, now: clock.now()) {
+            case .stop:
+                return outcome
+            case .retry(let delay):
+                retries += 1
+                PintivNetLog.debug("\(request.operationId) retry \(retries) in \(String(format: "%.1f", delay)) s")
+                onRetry()
+                do {
+                    try await clock.sleep(seconds: delay)
+                } catch {
+                    return .failure(.cancelled)
+                }
+            }
+        }
+    }
+}
+
+/// `POST /v1/submissions` for a draft: validated against the spec's limits before it is sent,
+/// retried up to 3 times with the draft's own idempotency key, a success only on a `2xx`.
+package enum SubmissionBuilder {
+    static let maxCommentLength = 5000
+    static let maxScreenIdLength = 200
+
+    /// The meta and screenshot for a draft, or why it can't be sent.
+    /// `context` is checked again against the spec's limits (the first 20 valid pairs in sorted
+    /// key order), so whatever the caller passes, the server drops nothing.
+    package static func build(_ draft: Draft, device: DeviceInfo, maxUploadBytes: Int,
+                              context: [String: String] = [:]) -> Result<(SubmissionMeta, Data?), APIFailure> {
+        let comment = draft.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !comment.isEmpty, comment.unicodeScalars.count <= maxCommentLength else { return .failure(.invalidRequest) }
+        var screenshot = draft.screenshot
+        if screenshot?.isEmpty == true { screenshot = nil }
+        if let data = screenshot {
+            guard ImageSignature.contentType(of: data) != nil else { return .failure(.unsupportedMediaType) }
+            guard data.count <= maxUploadBytes else { return .failure(.payloadTooLarge) }
+        }
+        var email = draft.contactEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value = email, !(3...320).contains(value.unicodeScalars.count) || !value.contains("@") { email = nil }
+        let screenId = draft.screenId.flatMap { $0.isEmpty ? nil : DeviceInfo.prefix($0, scalars: maxScreenIdLength) }
+        let meta = SubmissionMeta(comment: comment, type: draft.type, screenId: screenId, device: device,
+                                  contactEmail: email,
+                                  pin: screenshot == nil ? nil : draft.pin,
+                                  capture: screenshot == nil ? nil : draft.capture.map(clamped),
+                                  context: keptContext(context))
+        return .success((meta, screenshot))
+    }
+
+    /// The pairs the server keeps, at most `IdentityStore.maxContextKeys` (the first in sorted key
+    /// order); nil when none is left.
+    static func keptContext(_ context: [String: String]) -> [String: String]? {
+        let valid = context.filter { IdentityStore.isValidContextPair($0.key, $0.value) }
+        var kept: [String: String] = [:]
+        for key in valid.keys.sorted().prefix(IdentityStore.maxContextKeys) { kept[key] = valid[key] }
+        return kept.isEmpty ? nil : kept
+    }
+
+    static func clamped(_ capture: CaptureMetadata) -> CaptureMetadata {
+        var value = capture
+        value.width = min(10_000, max(1, value.width))
+        value.height = min(10_000, max(1, value.height))
+        value.scale = value.scale.isFinite && value.scale > 0 ? min(10, value.scale) : 1
+        value.safeAreaTop = value.safeAreaTop.isFinite ? min(10_000, max(0, value.safeAreaTop)) : 0
+        value.safeAreaBottom = value.safeAreaBottom.isFinite ? min(10_000, max(0, value.safeAreaBottom)) : 0
+        return value
+    }
+
+    /// The submission's ID from a `201`, if the body has one.
+    package static func submissionId(from response: HTTPResponse) -> String? {
+        guard response.body.count <= HTTPTransport.maxResponseBytes,
+              let object = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any] else { return nil }
+        return object["id"] as? String
+    }
+}
