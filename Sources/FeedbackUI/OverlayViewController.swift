@@ -1,5 +1,6 @@
 import Combine
 import FeedbackCore
+import FeedbackNetwork
 import UIKit
 
 /// pintiv's overlay: its own window above the app, excluded from capture, so the app underneath
@@ -42,6 +43,8 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     weak var delegate: OverlayViewControllerDelegate?
 
     let theme: PintivTheme
+    /// The config's `display` (tint and border); nil without one (the theme's dim, and the border).
+    let display: DisplayConfig?
     /// The orientation the screenshot was taken in; the overlay keeps it.
     let capturedOrientation: UIInterfaceOrientation
 
@@ -55,8 +58,15 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     let canvas = PinCanvasView()
     let pinView: PinView
     let sheet: SheetContainerView
-    private let cancelButton = UIButton(type: .system)
-    private let noScreenshotButton = UIButton(type: .system)
+    private let cancelButton = WideTapButton(type: .system)
+    private let noScreenshotButton = WideTapButton(type: .system)
+    /// The pintiv border around the screen while the frozen screenshot shows (frame 6b).
+    let borderView: ScreenBorderView
+    /// The magnifier while the pin is dragged (frame 7).
+    let magnifier: PinMagnifierView
+    /// Down from the first touch on the screenshot to its release: the controls fade meanwhile.
+    private let touchDown = UILongPressGestureRecognizer()
+    private(set) var areControlsFaded = false
     private let pill = PillView()
     private let canvasAccessibility = CanvasAccessibilityElementView()
     private let tap = UITapGestureRecognizer()
@@ -84,16 +94,87 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         return cover
     }()
 
+    /// "No screenshot": 13 pt semibold with 12 pt side padding, its text growing up to xLarge.
+    static let compactPadding: CGFloat = 12
+    static let compactMaximumSize: UIContentSizeCategory = .extraLarge
+
+    /// `pointSize`: a smaller size to fit beside the camera cutout (never larger than the
+    /// text-size setting gives).
+    static func compactFont(compatibleWith traits: UITraitCollection?, pointSize: CGFloat? = nil) -> UIFont {
+        // Capped at xLarge even when the traits don't carry the view's own cap.
+        var category = traits?.preferredContentSizeCategory ?? .large
+        if category == .unspecified { category = .large }
+        if category > compactMaximumSize { category = compactMaximumSize }
+        let full = UIFontMetrics(forTextStyle: .footnote)
+            .scaledFont(for: .systemFont(ofSize: 13, weight: .semibold),
+                        compatibleWith: UITraitCollection(preferredContentSizeCategory: category))
+        guard let pointSize, pointSize < full.pointSize else { return full }
+        return .systemFont(ofSize: pointSize, weight: .semibold)
+    }
+
+    /// The text size that makes `title` fit `room` (with the 12 pt padding on each side): nil
+    /// when the full size fits, or when fitting would take it under 11.5 pt (the button then drops
+    /// below the cutout instead).
+    static func compactFontSize(fitting room: CGFloat, title: String, traits: UITraitCollection?) -> CGFloat? {
+        let full = compactFont(compatibleWith: traits)
+        guard compactWidth(title: title, font: full) > room else { return nil }
+        // Measured, not scaled: the system font's tracking changes with its size. Step down by
+        // 0.1 pt from the full size until the measured width fits.
+        var size = (full.pointSize * 10).rounded(.down) / 10
+        while size >= TopStripGeometry.minimumCompactFontSize {
+            if compactWidth(title: title, font: .systemFont(ofSize: size, weight: .semibold)) <= room { return size }
+            size = ((size - 0.1) * 10).rounded() / 10
+        }
+        return nil
+    }
+
+    /// The width "No screenshot" takes at `pointSize` (text and padding).
+    static func compactWidth(title: String, font: UIFont) -> CGFloat {
+        ceil((title as NSString).size(withAttributes: [.font: font]).width) + 2 * compactPadding
+    }
+
+    /// The size "No screenshot" is shrunk to so it fits beside the cutout; nil at its full size.
+    private(set) var noScreenshotFontSize: CGFloat?
+    /// False until "No screenshot"'s title is set for the current text size.
+    private var hasAppliedCompactTitle = false
+
+    static func compactTitle(_ title: String, font: UIFont) -> AttributedString {
+        var container = AttributeContainer()
+        container.font = font
+        return AttributedString(title, attributes: container)
+    }
+
+    /// Sets "No screenshot"'s title at the size the text setting and the cutout allow.
+    private func applyCompactTitle() {
+        guard var configuration = noScreenshotButton.configuration else { return }
+        let font = Self.compactFont(compatibleWith: noScreenshotButton.traitCollection, pointSize: noScreenshotFontSize)
+        configuration.attributedTitle = Self.compactTitle(PintivStrings.noScreenshot, font: font)
+        noScreenshotButton.configuration = configuration
+        noScreenshotButton.updateConfiguration()
+        noScreenshotButton.layoutIfNeeded()
+    }
+
+    /// The point size "No screenshot"'s title is drawn at. For tests.
+    var noScreenshotTitlePointSize: CGFloat? { noScreenshotButton.titleLabel?.font.pointSize }
+    /// Whether "No screenshot"'s title shows whole (not cut with an ellipsis). For tests.
+    var isNoScreenshotTitleWhole: Bool {
+        guard let label = noScreenshotButton.titleLabel else { return false }
+        return label.intrinsicContentSize.width <= label.bounds.width + 0.5
+    }
+
     /// The sheet's height before its content reports one.
     static let defaultSheetHeight: CGFloat = 320
     /// The widest the sheet gets (iPad, landscape); it stays centered.
     static let maxSheetWidth: CGFloat = 640
     static let pinMargin: CGFloat = 16
 
-    init(theme: PintivTheme, orientation: UIInterfaceOrientation) {
+    init(theme: PintivTheme, display: DisplayConfig? = nil, orientation: UIInterfaceOrientation) {
         self.theme = theme
+        self.display = display
         self.capturedOrientation = orientation
         self.pinView = PinView(color: theme.primary)
+        self.borderView = ScreenBorderView(color: theme.primary)
+        self.magnifier = PinMagnifierView(color: theme.primary)
         self.sheet = SheetContainerView(theme: theme)
         super.init(nibName: nil, bundle: nil)
     }
@@ -120,6 +201,43 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     override var canBecomeFirstResponder: Bool { true }
+
+    // MARK: Status bar: hidden while the frozen screenshot shows, back on every exit (the window
+    // goes, or the screenshot does).
+
+    override var prefersStatusBarHidden: Bool { mode == .screenshot }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
+
+    /// The tint over the screenshot: the config's pintiv tint, or the theme's dim when the config
+    /// gives no tint.
+    var screenshotTint: UIColor {
+        if let tint = display?.tint { return theme.primary.withAlphaComponent(CGFloat(tint)) }
+        return UIColor.black.withAlphaComponent(theme.clampedDim)
+    }
+
+    /// Whether this app lets a view controller hide the status bar
+    /// (`UIViewControllerBasedStatusBarAppearance`: true unless the app's Info.plist turns it off,
+    /// as many React Native apps do). When it can't, the controls stay below it. Tests
+    /// set it.
+    var canHideStatusBar: Bool = OverlayViewController.appAllowsStatusBarHiding
+
+    static let appAllowsStatusBarHiding: Bool = allowsStatusBarHiding(
+        infoValue: Bundle.main.object(forInfoDictionaryKey: "UIViewControllerBasedStatusBarAppearance"))
+
+    /// Reads the Info.plist value as UIKit does (`boolValue`, so `<string>NO</string>` counts as
+    /// NO too); absent means YES.
+    static func allowsStatusBarHiding(infoValue: Any?) -> Bool {
+        if let number = infoValue as? NSNumber { return number.boolValue }
+        if let string = infoValue as? NSString { return string.boolValue }
+        return true
+    }
+
+    /// Whether × and "No screenshot" go in the status bar's strip: only when it really hides.
+    var usesStatusBarStrip: Bool { mode == .screenshot && canHideStatusBar }
+
+    /// Whether the border shows (the config's `display.border`; on without a config).
+    var showsBorder: Bool { display?.border ?? true }
 
     /// Takes the keyboard focus from the app (its keyboard goes down while feedback is open; the
     /// session gives it back on Cancel).
@@ -158,8 +276,12 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         canvasAccessibility.isHidden = true
         view.addSubview(canvasAccessibility)
 
+        borderView.isHidden = true
+        view.addSubview(borderView)
+
         pinView.isHidden = true
         view.addSubview(pinView)
+        view.addSubview(magnifier)
 
         pill.configure(text: PintivStrings.pill, theme: theme)
         pill.isHidden = true
@@ -186,6 +308,16 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         pinLongPress.minimumPressDuration = 0.5
         pinView.addGestureRecognizer(pinLongPress)
 
+        // A finger down on the screenshot or the pin (dropping or dragging it) fades the controls
+        // until it lifts. It never takes the touch from the canvas or the pin.
+        touchDown.minimumPressDuration = 0
+        touchDown.cancelsTouchesInView = false
+        touchDown.delaysTouchesBegan = false
+        touchDown.delaysTouchesEnded = false
+        touchDown.delegate = self
+        touchDown.addTarget(self, action: #selector(touchDownChanged(_:)))
+        view.addGestureRecognizer(touchDown)
+
         // A tap outside the sheet puts the keyboard away (text-only has no canvas to take it).
         let backgroundTap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped(_:)))
         backgroundTap.cancelsTouchesInView = false
@@ -204,7 +336,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
                                  systemImage: String? = nil, action: Selector) {
         var configuration = UIButton.Configuration.filled()
         if let systemImage {
-            let symbol = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+            let symbol = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
             let image = UIImage(systemName: systemImage, withConfiguration: symbol)
             configuration.image = image
             configuration.cornerStyle = .capsule
@@ -222,25 +354,29 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             button.scalesLargeContentImage = true
             button.addInteraction(UILargeContentViewerInteraction())
         } else {
-            // The visual button is 40 pt tall; the background is inset 4 pt top and bottom so the
-            // touch target stays 48 pt.
+            // Compact, to fit beside the Dynamic Island (frame 6b): 13 pt semibold, 12 pt side
+            // padding, one line; the visual button is 36 pt tall, its background inset 4 pt top and
+            // bottom so the touch target is 44 pt. The text stops growing at Dynamic Type's xLarge;
+            // beyond it, a long press shows it in the large content viewer, as tab bars do.
             let touchInset: CGFloat = 4
             configuration.title = title
             configuration.baseBackgroundColor = theme.primaryContainer
             configuration.baseForegroundColor = theme.onPrimaryContainer
             configuration.cornerStyle = .fixed
-            configuration.background.cornerRadius = 20
+            configuration.background.cornerRadius = 18
             configuration.background.backgroundInsets = NSDirectionalEdgeInsets(top: touchInset, leading: 0,
                                                                                 bottom: touchInset, trailing: 0)
-            configuration.contentInsets = NSDirectionalEdgeInsets(top: 10 + touchInset, leading: 16,
-                                                                  bottom: 10 + touchInset, trailing: 16)
-            configuration.titleLineBreakMode = .byWordWrapping
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 10 + touchInset, leading: Self.compactPadding,
+                                                                  bottom: 10 + touchInset, trailing: Self.compactPadding)
+            configuration.titleLineBreakMode = .byTruncatingTail
             configuration.titleAlignment = .center
-            configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                var updated = attributes
-                updated.font = UIFont.pintivSemibold(.subheadline)
-                return updated
-            }
+            // The title's font is set with the title itself (`applyCompactTitle`), so a size
+            // change (Dynamic Type, or fitting beside the cutout) always reaches the label.
+            configuration.attributedTitle = Self.compactTitle(title, font: Self.compactFont(compatibleWith: nil))
+            button.maximumContentSizeCategory = Self.compactMaximumSize
+            button.showsLargeContentViewer = true
+            button.largeContentTitle = title
+            button.addInteraction(UILargeContentViewerInteraction())
         }
         button.configuration = configuration
         button.accessibilityLabel = title
@@ -253,7 +389,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         super.traitCollectionDidChange(previousTraitCollection)
         if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
             cancelButton.setNeedsUpdateConfiguration()
-            noScreenshotButton.setNeedsUpdateConfiguration()
+            hasAppliedCompactTitle = false
             view.setNeedsLayout()
         }
     }
@@ -271,16 +407,47 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         canvasContainer.transform = CGAffineTransform(translationX: 0, y: -sheetShift)
         canvasAccessibility.frame = bounds
 
-        // Cancel: 48 pt circle, 16 pt from the leading edge, just below the status bar.
-        let cancelSide: CGFloat = 48
-        cancelButton.frame = CGRect(x: safe.minX + 16, y: safe.minY + 4, width: cancelSide, height: cancelSide)
-        cancelButton.layer.shadowPath = UIBezierPath(ovalIn: cancelButton.bounds).cgPath
-        // No screenshot: 16 pt from the trailing edge, centered on Cancel (never above the safe area).
+        borderView.frame = bounds
+        borderView.cornerRadius = ScreenBorderView.screenCornerRadius(safeAreaInsets: view.safeAreaInsets,
+                                                                      isPad: traitCollection.userInterfaceIdiom == .pad)
+
+        // × and "No screenshot" in the status bar's strip (hidden in feedback mode), or just below
+        // the camera cutout when it leaves too little room. Text-only keeps the status bar (and an
+        // app that doesn't let view controllers hide it keeps it always), so they go below it.
+        let cancelSide = TopStripGeometry.closeSide
+        // Beside a camera cutout, "No screenshot" shrinks a little (to 11.5 pt at least) to fit.
+        var fittedSize: CGFloat?
+        if usesStatusBarStrip, let room = TopStripGeometry.roomRightOfCutout(bounds: bounds, safeAreaInsets: view.safeAreaInsets) {
+            fittedSize = Self.compactFontSize(fitting: room, title: PintivStrings.noScreenshot,
+                                              traits: noScreenshotButton.traitCollection)
+        }
+        if fittedSize != noScreenshotFontSize || !hasAppliedCompactTitle {
+            noScreenshotFontSize = fittedSize
+            hasAppliedCompactTitle = true
+            // Applied now, so the title is measured with the new size below.
+            applyCompactTitle()
+        }
         let maxButtonWidth = max(44, safe.width - 16 - cancelSide - 12 - 16)
-        let noShotSize = buttonSize(noScreenshotButton, maxWidth: maxButtonWidth, minHeight: 48)
-        noScreenshotButton.frame = CGRect(x: safe.maxX - 16 - noShotSize.width,
-                                          y: max(safe.minY, (cancelButton.frame.midY - noShotSize.height / 2).rounded()),
-                                          width: noShotSize.width, height: noShotSize.height)
+        var noShotSize = buttonSize(noScreenshotButton, maxWidth: maxButtonWidth, minHeight: 44)
+        if let fittedSize {
+            // Shrunk to fit beside the cutout: exactly its text and padding.
+            let font = Self.compactFont(compatibleWith: noScreenshotButton.traitCollection, pointSize: fittedSize)
+            noShotSize.width = min(noShotSize.width, Self.compactWidth(title: PintivStrings.noScreenshot, font: font))
+        }
+        if usesStatusBarStrip {
+            let strip = TopStripGeometry.frames(bounds: bounds, safeAreaInsets: view.safeAreaInsets,
+                                                noScreenshotWidth: noShotSize.width)
+            cancelButton.frame = strip.close
+            // The visual button is 36 pt inside a 44 pt touch target (taller at large text sizes).
+            let extra = max(0, noShotSize.height - TopStripGeometry.controlHeight)
+            noScreenshotButton.frame = CGRect(x: strip.noScreenshot.minX, y: strip.noScreenshot.minY - min(4, extra / 2),
+                                              width: noShotSize.width, height: noShotSize.height)
+        } else {
+            cancelButton.frame = CGRect(x: safe.minX + 16, y: safe.minY + 8, width: cancelSide, height: cancelSide)
+            noScreenshotButton.frame = CGRect(x: safe.maxX - 16 - noShotSize.width, y: safe.minY + 4,
+                                              width: noShotSize.width, height: noShotSize.height)
+        }
+        cancelButton.layer.shadowPath = UIBezierPath(ovalIn: cancelButton.bounds).cgPath
 
         // The hint pill: centered horizontally, its center about two-thirds down the screen, kept
         // inside the safe area and below the buttons.
@@ -348,8 +515,53 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             return
         }
         pinView.isHidden = false
-        pinView.placeTip(at: geometry.overlayPoint(forNormalized: position))
+        let tip = geometry.overlayPoint(forNormalized: position)
+        pinView.placeTip(at: tip)
         pinView.accessibilityValue = PintivStrings.pinValue(position)
+        if !magnifier.isHidden { showMagnifier(tip: tip) }
+    }
+
+    /// The magnifier over `tip`: it follows the image (and the sheet's shift) with the pin.
+    private func showMagnifier(tip: CGPoint) {
+        let imageFrame = canvas.imageView.convert(canvas.imageView.bounds, to: view)
+        let area = view.bounds.inset(by: UIEdgeInsets(top: view.safeAreaInsets.top, left: view.safeAreaInsets.left,
+                                                      bottom: 0, right: view.safeAreaInsets.right))
+        magnifier.show(image: canvas.imageView.image, imageFrame: imageFrame, tip: tip,
+                       center: MagnifierGeometry.center(forTip: tip, in: area))
+        view.bringSubviewToFront(magnifier)
+    }
+
+    private func hideMagnifier() {
+        magnifier.hide()
+    }
+
+    // MARK: Controls fade while a finger is down
+
+    @objc private func touchDownChanged(_ recognizer: UILongPressGestureRecognizer) {
+        switch recognizer.state {
+        case .began: setControlsFaded(true)
+        case .ended, .cancelled, .failed: setControlsFaded(false)
+        default: break
+        }
+    }
+
+    /// Fades × , "No screenshot" and the hint pill while a finger is down on the screenshot.
+    func setControlsFaded(_ faded: Bool) {
+        let faded = faded && mode == .screenshot
+        guard faded != areControlsFaded else { return }
+        areControlsFaded = faded
+        let alpha: CGFloat = faded ? 0 : 1
+        let changes = {
+            self.cancelButton.alpha = alpha
+            self.noScreenshotButton.alpha = alpha
+            self.pill.alpha = alpha
+        }
+        if UIAccessibility.isReduceMotionEnabled {
+            changes()
+        } else {
+            UIView.animate(withDuration: faded ? 0.12 : 0.2, delay: 0,
+                           options: [.beginFromCurrentState, .allowUserInteraction], animations: changes)
+        }
     }
 
     // MARK: States
@@ -358,8 +570,9 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         loadViewIfNeeded()
         mode = .screenshot
         view.backgroundColor = .black
-        canvas.setImage(image, pixelSize: pixelSize, dim: theme.clampedDim)
+        canvas.setImage(image, pixelSize: pixelSize, tint: screenshotTint)
         canvasContainer.isHidden = false
+        borderView.isHidden = !showsBorder
         canvasAccessibility.isHidden = false
         cancelButton.isHidden = false
         noScreenshotButton.isHidden = false
@@ -373,6 +586,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             setNeedsUpdateOfSupportedInterfaceOrientations()
         }
         updateAccessibility()
+        setNeedsStatusBarAppearanceUpdate()
         UIAccessibility.post(notification: .screenChanged, argument: canvasAccessibility)
     }
 
@@ -386,10 +600,13 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         noScreenshotButton.isHidden = true
         pill.isHidden = true
         pinView.isHidden = true
+        borderView.isHidden = true
+        setControlsFaded(false)
         cancelButton.isHidden = false
         setSheet(up: true, animated: !UIAccessibility.isReduceMotionEnabled)
         view.setNeedsLayout()
         updateAccessibility()
+        setNeedsStatusBarAppearanceUpdate()
         UIAccessibility.post(notification: .screenChanged, argument: sheet)
     }
 
@@ -410,13 +627,17 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         let hidden = covered || mode != .screenshot
         canvasContainer.isHidden = hidden
+        borderView.isHidden = hidden || !showsBorder
+        if hidden { hideMagnifier() }
         pinView.isHidden = hidden || !pin.isPlaced
         if !hidden { layoutPin() }
     }
 
     /// Frees the screenshot at once (Cancel, or "No screenshot").
     func releaseScreenshot() {
-        canvas.setImage(nil, pixelSize: .zero, dim: 0)
+        canvas.setImage(nil, pixelSize: .zero, tint: .clear)
+        hideMagnifier()
+        borderView.isHidden = true
         pin.remove()
         sheetShift = 0
         if mode == .screenshot || mode == .capturing {
@@ -440,6 +661,12 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === touchDown {
+            // Only a finger on the screenshot or the pin, never on a control or the sheet.
+            guard mode == .screenshot, !isComposerExpanded, !(touch.view is UIControl) else { return false }
+            if isSheetUp, touch.location(in: view).y >= sheetTop { return false }
+            return touch.view === pinView || touch.view?.isDescendant(of: canvasContainer) == true
+        }
         guard gestureRecognizer === backgroundTap else { return true }
         // Only touches outside the sheet (the sheet's own controls keep theirs).
         return !(isSheetUp && touch.location(in: view).y >= sheetTop)
@@ -447,7 +674,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        gestureRecognizer === backgroundTap
+        gestureRecognizer === backgroundTap || gestureRecognizer === touchDown || other === touchDown
     }
 
     // MARK: Actions
@@ -539,13 +766,11 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         case .began:
             let tip = geometry.overlayPoint(forNormalized: pin.position ?? .zero)
             dragTipOffset = CGPoint(x: location.x - tip.x, y: location.y - tip.y)
+            beginPinDrag()
         case .changed:
             dragPin(toTip: CGPoint(x: location.x - dragTipOffset.x, y: location.y - dragTipOffset.y))
         case .ended, .cancelled, .failed:
-            updateShift(animated: !UIAccessibility.isReduceMotionEnabled)
-            pinDragEnded()
-            updateAccessibility()
-            UIAccessibility.post(notification: .layoutChanged, argument: pinView)
+            endPinDrag()
         default:
             break
         }
@@ -561,8 +786,19 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         updateShift(animated: false)
     }
 
-    private func pinDragEnded() {
+    /// A pin drag starts: the magnifier shows over the tip.
+    func beginPinDrag() {
+        guard mode == .screenshot, let position = pin.position else { return }
+        showMagnifier(tip: geometry.overlayPoint(forNormalized: position))
+    }
+
+    /// The pin is released: the magnifier hides and the image settles above the sheet.
+    func endPinDrag() {
+        hideMagnifier()
+        updateShift(animated: !UIAccessibility.isReduceMotionEnabled)
         delegate?.overlayPinDidChange(pin.position)
+        updateAccessibility()
+        UIAccessibility.post(notification: .layoutChanged, argument: pinView)
     }
 
     @objc private func pinLongPressed(_ recognizer: UILongPressGestureRecognizer) {
@@ -916,6 +1152,10 @@ extension UIFont {
     /// The system font, semibold, at the text style's Dynamic Type size (so labels with
     /// `adjustsFontForContentSizeCategory` follow the setting).
     static func pintivSemibold(_ style: UIFont.TextStyle, compatibleWith traits: UITraitCollection? = nil) -> UIFont {
+        pintivSemiboldFont(style, compatibleWith: traits)
+    }
+
+    static func pintivSemiboldFont(_ style: UIFont.TextStyle, compatibleWith traits: UITraitCollection?) -> UIFont {
         let base = UIFont.preferredFont(forTextStyle: style, compatibleWith: UITraitCollection(preferredContentSizeCategory: .large))
         let font = UIFont.systemFont(ofSize: base.pointSize, weight: .semibold)
         return UIFontMetrics(forTextStyle: style).scaledFont(for: font, compatibleWith: traits)

@@ -207,7 +207,8 @@ package final class PintivNetwork: @unchecked Sendable {
     }
 
     static func decision(for config: RemoteConfig) -> OpenDecision {
-        config.enabled ? .open(excludedScreenIds: config.excludedScreenIds) : .disabled
+        config.enabled ? .open(excludedScreenIds: config.excludedScreenIds, entry: config.entry,
+                                display: config.display) : .disabled
     }
 
     package func refreshConfigInBackground() {

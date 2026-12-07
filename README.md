@@ -116,8 +116,37 @@ nothing while feedback is already open. The first `open()` (and the first after 
 pintiv for the project's settings first and waits 3 seconds at most; when the project has feedback
 turned off, nothing opens.
 
+In feedback mode the screenshot keeps its true colors under a light pintiv tint, framed by a pintiv
+border, and the status bar hides (it comes back when feedback closes, or goes text-only). ×
+(close) and "No screenshot" sit in the status bar's strip, or just below the camera cutout when it
+leaves too little room. While a finger is down on the screenshot, the controls fade; while the pin
+is dragged, a magnifier above the finger shows the spot at 1.6×. The tint and the border come from
+the project's settings (when they give no valid tint, the theme's `screenshotDim` applies) and are
+drawn on screen only: they are never in the image that is sent. An app whose Info.plist sets
+`UIViewControllerBasedStatusBarAppearance` to NO keeps its status bar, and the controls stay
+below it.
+
+### The "Send feedback button" setting
+
+What `open()` does first is set per app in pintiv's dashboard (Settings › General › Send feedback
+button), and the SDK picks it up with the project's settings (fetched again on the first `open()`
+after the 10 minutes they are kept), with no app update and no code:
+
+- **Point at the screen** (the default): feedback mode opens right away on the current screen, as
+  described above.
+- **Let them choose**: a sheet asks first. "Point out something" closes it and shows
+  pintiv's pin and a hint over the app; the app stays usable (every touch outside them reaches
+  it), so the person can close a sheet of the app's or go to another screen, then tap the pin to
+  open feedback mode there. ✕, or 10 minutes without a tap, removes the pin, and calling `open()`
+  again shows the sheet again. "Explore ideas" opens the ideas board link set in the dashboard in
+  a Safari view (a link that isn't plain https, is over 2,048 characters, or comes with a user
+  name or password, isn't offered). Close, a tap outside or a swipe down closes the sheet.
+
+Screens the app excluded still get the text-only sheet when the pin is tapped there. The sheet
+follows Dynamic Type, Dark Mode and VoiceOver.
+
 The floating button is 56 pt, draggable, and snaps to the nearest edge. It hides while feedback is
-open and on screens the app excluded.
+open (or the chooser, its Safari view or its pin is on screen) and on screens the app excluded.
 
 - `Pintiv.isEnabled` (true by default) turns feedback off in the app: while it is false, `open()`
   does nothing and the floating button is hidden.
@@ -270,6 +299,10 @@ The user can hide more areas of the screenshot before sending, or remove it and 
 - Files, photos, contacts, location, the pasteboard, the advertising identifier or
   `identifierForVendor`: the SDK uses none of these APIs.
 - Anything in `onEvent` beyond the event's name. pintiv has no tracking or advertising code.
+- Anything to the ideas board: with "Let them choose", its link opens in a Safari view
+  (`SFSafariViewController`) exactly as set in the dashboard. pintiv adds no parameters, cookies
+  or data. Like any web page, the board's site sees what a browser sends (the IP address, the
+  user agent, and its own cookies from earlier visits in this app's Safari views).
 
 ### What the SDK keeps on the device
 
@@ -279,6 +312,9 @@ The user can hide more areas of the screenshot before sending, or remove it and 
   identifier). `reset()` replaces it.
 - **In memory only:** the screenshot, the unsent draft (until it is sent, discarded or 24 hours
   old), the identity token, the context and the cached project settings.
+- **The ideas board's website data:** when someone opens the board, iOS keeps that site's
+  cookies and website data for the app's Safari views (in the app's container, apart from
+  Safari's). iOS manages it, not the SDK, and `reset()` doesn't remove it.
 
 ### Privacy manifest
 

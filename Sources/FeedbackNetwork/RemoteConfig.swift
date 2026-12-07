@@ -23,6 +23,10 @@ package struct RemoteConfig: Sendable, Equatable {
     /// `://`), for Google and Apple to come back to. Nil when the project has no return URL.
     package var callbackScheme: String?
     package var cacheSeconds: Int
+    /// What `open()` does first (`entry`): capture at once, or the chooser.
+    package var entry: EntryConfig
+    /// How feedback mode draws the screenshot (`display`); nil when the server sends none.
+    package var display: DisplayConfig?
 
     package static let defaultMaxUploadBytes = 5_242_880
     static let maxExcludedScreens = 500
@@ -31,7 +35,8 @@ package struct RemoteConfig: Sendable, Equatable {
     package init(enabled: Bool = true, accentColor: String? = nil, logoURL: URL? = nil,
                  excludedScreenIds: Set<String> = [], maxUploadBytes: Int = RemoteConfig.defaultMaxUploadBytes,
                  allowedTypes: [String] = ["image/jpeg", "image/png"], signInMethods: [SignInMethod] = [],
-                 callbackScheme: String? = nil, cacheSeconds: Int = 600) {
+                 callbackScheme: String? = nil, cacheSeconds: Int = 600, entry: EntryConfig = .capture,
+                 display: DisplayConfig? = nil) {
         self.enabled = enabled
         self.accentColor = accentColor
         self.logoURL = logoURL
@@ -41,6 +46,8 @@ package struct RemoteConfig: Sendable, Equatable {
         self.signInMethods = signInMethods
         self.callbackScheme = callbackScheme
         self.cacheSeconds = cacheSeconds
+        self.entry = entry
+        self.display = display
     }
 
     /// Reads the response leniently: a missing or malformed field falls back to its default (an
@@ -81,6 +88,8 @@ package struct RemoteConfig: Sendable, Equatable {
             callbackScheme = (signIn["callbackScheme"] as? String).flatMap(RemoteConfig.validScheme)
         }
         if let seconds = object["cacheSeconds"] as? Int { cacheSeconds = min(86_400, max(0, seconds)) }
+        entry = EntryConfig.parse(object["entry"])
+        display = DisplayConfig.parse(object["display"])
     }
 
     /// The scheme when it is one the spec allows (`^[a-z][a-z0-9+.-]{1,62}$`, compared
@@ -95,8 +104,10 @@ package struct RemoteConfig: Sendable, Equatable {
 
 /// What `Pintiv.open()` should do, from the config.
 package enum OpenDecision: Sendable, Equatable {
-    /// Open, with these screens excluded by the server (on top of the app's own).
-    case open(excludedScreenIds: Set<String>)
+    /// Open, with these screens excluded by the server (on top of the app's own), going first
+    /// where `entry` says (capture at once unless the server asks for the chooser).
+    /// `display` is the config's, nil without one.
+    case open(excludedScreenIds: Set<String>, entry: EntryConfig = .capture, display: DisplayConfig? = nil)
     /// The remote off switch is on: open nothing, say nothing.
     case disabled
 }

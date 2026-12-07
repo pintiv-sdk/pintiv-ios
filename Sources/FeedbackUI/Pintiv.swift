@@ -45,6 +45,7 @@ public enum Pintiv {
             // A composer open on the old host can't send there any more: it closes, as on reset.
             FeedbackSession.shared.close(.dropped)
             FeedbackSession.shared.forgetKeptDraft()
+            EntryCoordinator.shared.tearDown()
         }
     }
 
@@ -60,7 +61,11 @@ public enum Pintiv {
         get { PintivStore.shared.read(\.isEnabled) }
         set {
             PintivStore.shared.update { $0.isEnabled = newValue }
-            PintivMain.run { FloatingButtonController.shared.refresh() }
+            PintivMain.run {
+                // Turned off: the chooser, its Safari view or its pin go too.
+                if !newValue { EntryCoordinator.shared.tearDown() }
+                FloatingButtonController.shared.refresh()
+            }
         }
     }
 
@@ -106,6 +111,11 @@ public enum Pintiv {
     /// where the user drops a pin. Does nothing when `isEnabled` is false or feedback is already
     /// open. Never throws; when there is no screenshot, the text-only sheet opens instead.
     ///
+    /// When the project's "Send feedback button" setting (in pintiv's dashboard) is "Let them
+    /// choose", a sheet asks first: point at something in the app (pintiv's pin waits over the app
+    /// until the person taps it on the screen they mean, or capture starts on this screen), or open
+    /// the project's ideas board in a Safari view. Nothing changes in the app's code.
+    ///
     /// The first call (and the first after 10 minutes) asks pintiv for the project's settings
     /// first, waiting 3 seconds at most: when the project turned feedback off, nothing opens.
     public static func open() {
@@ -141,6 +151,7 @@ public enum Pintiv {
             // An open composer's draft is gone: it closes (a send running is cancelled above).
             FeedbackSession.shared.close(.dropped)
             FeedbackSession.shared.forgetKeptDraft()
+            EntryCoordinator.shared.tearDown()
         }
     }
 
@@ -244,6 +255,18 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case signInShown
     /// The sign-in sheet was left without signing in ("Not now").
     case signInSkipped
+    /// The chooser sheet showed (the project lets people choose).
+    case chooserShown
+    /// A capture option ("Point out something") was chosen in the chooser.
+    case chooserCaptureChosen
+    /// A link option (the ideas board) was chosen and opened in a Safari view.
+    case chooserLinkOpened
+    /// The chooser was closed without a choice (Close, a tap outside, or a swipe down).
+    case chooserDismissed
+    /// pintiv's pin showed over the app, waiting for the person to pick a screen.
+    case pickScreenShown
+    /// The waiting pin went away without a tap (its ✕, or 10 minutes without a tap).
+    case pickScreenCancelled
 
     init?(_ event: NetworkEvent) {
         switch event {

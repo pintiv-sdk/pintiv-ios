@@ -16,6 +16,14 @@ extension Pintiv {
     ///   its `CFBundleURLTypes`, as the samples do.
     /// - `delay=2`: seconds each submission takes (default 0.5).
     /// - `signedIn=1`: start with an end-user session.
+    /// - `entry=choose`: the config's `entry` asks for the chooser (default `capture`, today's
+    ///   behavior), with a capture option and an ideas-board link.
+    /// - `behavior=this_screen`: the capture option's behavior (default `pick_screen`).
+    /// - `board=https://127.0.0.1/ideas`: the ideas board's link (default `https://127.0.0.1/ideas`,
+    ///   the device itself, so nothing leaves it; `board=` leaves the link option out).
+    /// - `display=0.06,1`: the config's `display` tint and border (default `0.06,1`, the server's
+    ///   defaults; `display=` leaves `display` out, so the theme's dim shows; a tint over 0.5, which
+    ///   the spec doesn't allow, shows the SDK's fallback, the theme's dim).
     /// Pass nil to go back to the real network.
     @_spi(PintivDebug)
     public static func useStubNetwork(_ script: String?) {
@@ -65,6 +73,10 @@ struct StubScript: Sendable {
     var scheme: String? = "pintivsample"
     var delay: TimeInterval = 0.5
     var signedIn = false
+    var chooses = false
+    var behavior = "pick_screen"
+    var board: String? = "https://127.0.0.1/ideas"
+    var display: (tint: Double, border: Bool)? = (0.06, true)
 
     init(_ text: String) {
         for pair in text.split(separator: ";") {
@@ -84,6 +96,19 @@ struct StubScript: Sendable {
                 if let seconds = TimeInterval(parts[1]), seconds.isFinite { delay = min(30, max(0, seconds)) }
             case "signedIn":
                 signedIn = parts[1] == "1"
+            case "entry":
+                chooses = parts[1] == "choose"
+            case "behavior":
+                behavior = String(parts[1].prefix(20))
+            case "display":
+                let values = parts[1].split(separator: ",")
+                if values.count == 2, let tint = Double(values[0]), tint.isFinite {
+                    display = (min(1, max(0, tint)), values[1] == "1")
+                } else {
+                    display = nil
+                }
+            case "board":
+                board = parts[1].isEmpty ? nil : String(parts[1].prefix(2048))
             default:
                 continue
             }
@@ -113,10 +138,20 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
         case (.get, "/v1/sdk/config"):
             var signIn: [String: Any] = ["methods": script.methods]
             if let scheme = script.scheme { signIn["callbackScheme"] = scheme }
-            let config: [String: Any] = [
+            var config: [String: Any] = [
                 "enabled": true, "excludedScreenIds": [String](), "cacheSeconds": 600, "signIn": signIn,
                 "upload": ["maxBytes": 5_242_880, "allowedTypes": ["image/jpeg", "image/png"]],
             ]
+            if let display = script.display {
+                config["display"] = ["tint": display.tint, "border": display.border]
+            }
+            // `entry` is always sent, as the server does: capture unless the chooser is on.
+            config["entry"] = ["mode": "capture", "options": [Any]()]
+            if script.chooses {
+                var options: [[String: Any]] = [["kind": "capture", "behavior": script.behavior]]
+                if let board = script.board { options.append(["kind": "link", "url": board, "icon": "ideas"]) }
+                config["entry"] = ["mode": "choose", "options": options]
+            }
             let body = (try? JSONSerialization.data(withJSONObject: config)) ?? Data()
             return .success(HTTPResponse(status: 200, headers: json, body: body))
         case (.post, "/v1/submissions"):

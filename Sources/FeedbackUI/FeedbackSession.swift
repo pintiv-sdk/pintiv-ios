@@ -103,6 +103,9 @@ final class FeedbackSession {
 
     var isOpen: Bool { phase != .idle }
 
+    /// The chooser flow (`entry.mode == choose`). Tests give one with fakes.
+    var entry: EntryCoordinator = .shared
+
     // MARK: Opening
 
     /// Asks the project's config what `open()` may do. The default: the cached config (a stale
@@ -112,11 +115,23 @@ final class FeedbackSession {
     /// True while `open()` waits for the first config (nothing is on screen yet).
     private(set) var isWaitingForConfig = false
 
+    /// `Pintiv.open()`: what the project's config says comes first (`entry`): the chooser, or
+    /// capture on the screen on show (today's behavior, and the fallback).
     func open() {
+        open(allowsChooser: true)
+    }
+
+    /// The capture flow on the screen on show, without the chooser: the chooser's pin was tapped,
+    /// or its "this screen" option chosen. Excluded screens still go text-only.
+    func startCapture() {
+        open(allowsChooser: false)
+    }
+
+    private func open(allowsChooser: Bool) {
         let settings = PintivStore.shared.snapshot
-        guard settings.isEnabled, phase == .idle, !isWaitingForConfig else { return }
+        guard settings.isEnabled, phase == .idle, !isWaitingForConfig, !entry.isShowingUI else { return }
         if let decision = immediateDecision() {
-            open(decision: decision)
+            open(decision: decision, allowsChooser: allowsChooser)
             return
         }
         // No config yet (the first open, never at launch): ask for it first, so the remote off
@@ -129,19 +144,29 @@ final class FeedbackSession {
             let decision = await provider()
             guard let self else { return }
             self.isWaitingForConfig = false
-            guard self.generation == generationAtStart, self.phase == .idle else { return }
-            self.open(decision: decision)
+            guard self.generation == generationAtStart, self.phase == .idle, !self.entry.isShowingUI else { return }
+            self.open(decision: decision, allowsChooser: allowsChooser)
         }
     }
 
-    private func open(decision: OpenDecision) {
+    private func open(decision: OpenDecision, allowsChooser: Bool) {
         let settings = PintivStore.shared.snapshot
         guard settings.isEnabled, phase == .idle else { return }
-        guard case .open(let serverExcluded) = decision else {
-            // The remote off switch: nothing opens and nothing is said.
+        guard case .open(let serverExcluded, let entryConfig, let display) = decision else {
+            // The remote off switch: nothing opens and nothing is said (a waiting pin goes too).
             PintivUILog.debug("open ignored: feedback is off for this project")
+            entry.tearDown()
             FloatingButtonController.shared.refresh()
             return
+        }
+        if allowsChooser {
+            if entryConfig.mode == .choose {
+                // The chooser (a waiting pin is removed and the sheet shows again).
+                entry.open(entryConfig, scene: sceneProvider())
+                return
+            }
+            // Capture mode now: a pin left from an earlier chooser goes, and capture runs as today.
+            entry.removePinIfWaiting()
         }
         let scene = sceneProvider()
         // No foreground scene (opened from the background, or before the first scene connected):
@@ -163,7 +188,7 @@ final class FeedbackSession {
         startObservingScene(scene)
 
         let window = PintivOverlayWindow(scene: scene)
-        let controller = OverlayViewController(theme: settings.theme,
+        let controller = OverlayViewController(theme: settings.theme, display: display,
                                                orientation: scene?.interfaceOrientation ?? .portrait)
         controller.delegate = self
         window.rootViewController = controller
@@ -497,6 +522,8 @@ final class FeedbackSession {
         immediateDecision = { NetworkBridge.network.immediateOpenDecision() }
         awaitedDecision = { await NetworkBridge.network.openDecision() }
         isWaitingForConfig = false
+        entry.resetForTests()
+        entry = .shared
     }
 
     // MARK: The scene leaving the foreground

@@ -4,7 +4,7 @@ import UIKit
 
 /// The optional floating feedback button (`Pintiv.showsFloatingButton`, off by default): a 56 pt
 /// rounded square with the pin mark, draggable, snapping to the nearest edge, hidden on excluded
-/// screens and while feedback is open. It lives in its own pass-through window, excluded from capture. Nothing is created
+/// screens and while feedback (or the chooser, or its pin) is open. It lives in its own pass-through window, excluded from capture. Nothing is created
 /// until the host turns it on.
 @MainActor
 final class FloatingButtonController {
@@ -17,7 +17,7 @@ final class FloatingButtonController {
     /// Whether the button should show now.
     static func shouldShow(_ settings: PintivStore.Settings, sessionOpen: Bool) -> Bool {
         settings.showsFloatingButton && settings.isEnabled && !settings.isCurrentScreenExcluded && !sessionOpen
-            && !NetworkBridge.network.isRemotelyDisabled
+            && !NetworkBridge.network.isRemotelyDisabled && !EntryCoordinator.shared.isActive
     }
 
     var isVisible: Bool { window.map { !$0.isHidden } ?? false }
@@ -92,19 +92,24 @@ final class PintivPassThroughWindow: UIWindow {
     }
 }
 
-final class FloatingButtonViewController: UIViewController {
+class FloatingButtonViewController: UIViewController {
     let button = FloatingFeedbackButton(type: .custom)
     /// The wide shadow behind the button's fill (the button's own layer carries the tight one).
     private let ambientShadow = CALayer()
     /// The white pin mark.
     private let mark = CAShapeLayer()
-    private var theme: PintivTheme
+    private(set) var theme: PintivTheme
     /// The button's center as a fraction of the safe area, so it keeps its edge across rotation.
-    private var relativeCenter = CGPoint(x: 1, y: 0.7)
+    private var relativeCenter: CGPoint
+    private let allowsDragging: Bool
     private var isDragging = false
 
-    init(theme: PintivTheme) {
+    /// `relativeCenter`: where the button starts, as a fraction of the safe area (snapped to the
+    /// nearest edge). The pick-a-screen pin reuses this look without dragging.
+    init(theme: PintivTheme, relativeCenter: CGPoint = CGPoint(x: 1, y: 0.7), allowsDragging: Bool = true) {
         self.theme = theme
+        self.relativeCenter = relativeCenter
+        self.allowsDragging = allowsDragging
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -151,8 +156,10 @@ final class FloatingButtonViewController: UIViewController {
         button.accessibilityHint = PintivStrings.floatingButtonHint
         button.accessibilityIdentifier = "pintiv.floatingButton"
         button.addTarget(self, action: #selector(tapped), for: .touchUpInside)
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
-        button.addGestureRecognizer(pan)
+        if allowsDragging {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+            button.addGestureRecognizer(pan)
+        }
         view.addSubview(button)
         apply(theme: theme)
     }
@@ -189,7 +196,10 @@ final class FloatingButtonViewController: UIViewController {
         button.center = FloatingButtonGeometry.snappedCenter(for: point, in: area)
     }
 
-    @objc private func tapped() { Pintiv.open() }
+    @objc private func tapped() { didTap() }
+
+    /// The button was tapped: `Pintiv.open()`.
+    func didTap() { Pintiv.open() }
 
     @objc private func dragged(_ recognizer: UIPanGestureRecognizer) {
         switch recognizer.state {

@@ -26,6 +26,32 @@ enum PintivStrings {
     static let floatingButton = "Send feedback"
     static let floatingButtonHint = "Opens feedback on this screen. Drag to move the button."
 
+    // The chooser (frame 46:2213), when the project lets people choose. The server's title and
+    // subtitle replace these when sent.
+    static let chooserTitle = "Feedback"
+    static let chooserSubtitle = "Help make this app better."
+    static let chooserCaptureTitle = "Point out something"
+    static let chooserCaptureSubtitle = "Tap a spot in the app and leave a comment."
+    static let chooserCaptureHint = "Closes this sheet so you can drop a pin."
+    static let chooserIdeasTitle = "Explore ideas"
+    static let chooserIdeasSubtitle = "Suggest improvements and vote on ideas."
+    static let chooserLinkHint = "Opens in a Safari view. pintiv sends nothing with it."
+    static let chooserClose = "Close"
+    static let chooserCloseHint = "Closes this sheet."
+
+    /// "Explore ideas opens the community feedback board." (shown after an ⓘ), under the options
+    /// when there is a link option.
+    static func chooserLinkNote(_ linkTitle: String) -> String {
+        "\(linkTitle) opens the community feedback board."
+    }
+
+    // The pick-a-screen pin (frame 47:1931).
+    static let pickScreenHint = "Go to the screen you mean, then tap here"
+    static let pickScreenPin = "Send feedback on this screen"
+    static let pickScreenPinHint = "Takes a screenshot of the screen on show."
+    static let pickScreenClose = "Remove the pin"
+    static let pickScreenCloseHint = "Removes pintiv’s pin. Nothing is sent."
+
     // States 3 and 4: the composer.
     static let composerTitle = "What could we improve here?"
     static let commentPlaceholder = "Tell us what you’d like to change or what isn’t working."

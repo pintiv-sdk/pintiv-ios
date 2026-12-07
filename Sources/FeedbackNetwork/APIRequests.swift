@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.1.0"
+    package static let version = "0.2.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install

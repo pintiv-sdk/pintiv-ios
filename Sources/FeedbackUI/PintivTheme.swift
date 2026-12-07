@@ -13,7 +13,8 @@ public struct PintivTheme: @unchecked Sendable {
     public var surface: UIColor
     /// Text and icons drawn on `surface`.
     public var onSurface: UIColor
-    /// How much the frozen screenshot is dimmed in feedback mode, from 0 (not at all) to 1 (black).
+    /// How much the frozen screenshot is dimmed in feedback mode, from 0 (not at all) to 1 (black),
+    /// when the project's settings give no tint (with one, a light pintiv tint shows instead).
     public var screenshotDim: CGFloat
     /// Tonal buttons, the selected chip and the success badge ("No screenshot", "Sending…").
     public var primaryContainer: UIColor

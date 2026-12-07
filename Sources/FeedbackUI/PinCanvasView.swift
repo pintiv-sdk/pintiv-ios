@@ -1,6 +1,7 @@
 import UIKit
 
-/// The frozen screenshot: aspect-fitted, slightly dimmed, zoomed and panned with two fingers.
+/// The frozen screenshot: aspect-fitted, under a light tint (or the theme's dim), zoomed and
+/// panned with two fingers.
 /// A scroll view, so pinch-to-zoom and pan behave like the system's. The pin is drawn by the
 /// overlay above this view (not inside it), so it keeps its size under zoom.
 final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
@@ -38,10 +39,11 @@ final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    func setImage(_ image: UIImage?, pixelSize: CGSize, dim: CGFloat) {
+    /// `tint`: the color laid over the image, with its opacity (display only).
+    func setImage(_ image: UIImage?, pixelSize: CGSize, tint: UIColor) {
         imageView.image = image
         imagePixelSize = image == nil ? .zero : pixelSize
-        dimView.backgroundColor = UIColor.black.withAlphaComponent(dim)
+        dimView.backgroundColor = tint
         dimView.frame = imageView.bounds
         laidOutViewport = .zero
         setNeedsLayout()
@@ -77,6 +79,9 @@ final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
     // MARK: UIScrollViewDelegate
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    /// The tint laid over the image now. For tests.
+    var tintColor_: UIColor? { dimView.backgroundColor }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         contentInset = CanvasGeometry.centeringInsets(contentSize: contentSize, viewport: bounds.size)
