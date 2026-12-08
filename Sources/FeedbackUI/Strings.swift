@@ -45,12 +45,21 @@ enum PintivStrings {
         "\(linkTitle) opens the community feedback board."
     }
 
-    // The pick-a-screen pin (frame 47:1931).
-    static let pickScreenHint = "Go to the screen you mean, then tap here"
+    // Go to the screen (Row 1: frames 3, 3b and 3c).
+    static let pickScreenHintStep1 = "1. Navigate to the screen you want to give feedback on"
+    static let pickScreenHintStep2 = "2. Then tap this icon"
+    static let pickScreenHint = pickScreenHintStep1 + "\n" + pickScreenHintStep2
+    /// After a drag left pin mode to scroll (114:4571).
+    static let pickScreenScrollHintStep1 = "1. Scroll or go to the part you mean"
+    static let pickScreenScrollHint = pickScreenScrollHintStep1 + "\n" + pickScreenHintStep2
+    /// Pin mode's VoiceOver action: the same switch as a drag (114:4571).
+    static let scrollAppFirst = "Scroll the app first"
     static let pickScreenPin = "Send feedback on this screen"
     static let pickScreenPinHint = "Takes a screenshot of the screen on show."
     static let pickScreenClose = "Remove the pin"
-    static let pickScreenCloseHint = "Removes pintiv’s pin. Nothing is sent."
+    static let pickScreenCloseHint = "Removes pintiv’s pin. Nothing more is sent."
+    static let pickScreenMoveLeft = "Move to left side"
+    static let pickScreenMoveRight = "Move to right side"
 
     // States 3 and 4: the composer.
     static let composerTitle = "What could we improve here?"
@@ -153,6 +162,43 @@ enum PintivStrings {
         let total = formatter.string(from: NSNumber(value: limit)) ?? "\(limit)"
         return "\(used) of \(total) characters"
     }
+
+    // Pin mode with pins on (frame 3); Mine and All are the filters sheet's Show row (frame 4).
+    static let pinsScopeMine = "Mine"
+    static let pinsScopeAll = "All"
+    static let filters = "Filters"
+    static let filtersHint = "Opens the filters for the pins."
+    static let pinThreadHint = "Opens its thread."
+    static let markerHint = "Opens the first one’s thread."
+    static let stepperLabel = "Pins"
+    static let stepperHint = "Swipe up or down to step through the pins."
+    static let previousPin = "Previous pin"
+    static let nextPin = "Next pin"
+    static let removeScreenshotShort = "Remove"
+
+    /// "Filters, 2 on", or "Filters" when none is on.
+    static func filtersLabel(on count: Int) -> String { count > 0 ? "\(filters), \(count) on" : filters }
+
+    /// "Pin 2: Smooth pursuits starts…"
+    static func pinThreadLabel(number: Int, preview: String) -> String {
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Pin \(number)" : "Pin \(number): \(trimmed)"
+    }
+
+    /// "↑ 3 above" and "↓ 2 below" (frame 3c).
+    static func markerAbove(_ count: Int) -> String { "↑ \(count) above" }
+    static func markerBelow(_ count: Int) -> String { "↓ \(count) below" }
+
+    /// "3 pins above", "1 pin below", as VoiceOver reads the markers.
+    static func markerLabel(_ count: Int, above: Bool) -> String {
+        "\(count) \(count == 1 ? "pin" : "pins") \(above ? "above" : "below")"
+    }
+
+    /// "2 of 5".
+    static func stepperValue(_ number: Int, of total: Int) -> String { "\(number) of \(total)" }
+
+    /// "5 pins", before one is chosen.
+    static func stepperNone(_ total: Int) -> String { "\(total) \(total == 1 ? "pin" : "pins")" }
 
     /// "Pin at 42% across, 17% down."
     static func pinValue(_ position: CGPoint) -> String {

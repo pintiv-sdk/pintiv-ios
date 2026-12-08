@@ -87,6 +87,26 @@ public struct PintivTheme: @unchecked Sendable {
                 blue: CGFloat(value & 0xFF) / 255, alpha: 1)
     }
 
+    /// pintiv blue as text on `surface` or `primaryContainer` (My feedback's summary line and
+    /// Fixed chip): `primary` in light mode, `onPrimaryContainer` (readable on the dark surface)
+    /// in dark mode.
+    var brandText: UIColor {
+        let primary = primary, readable = onPrimaryContainer
+        return UIColor { traits in
+            traits.userInterfaceStyle == .dark ? readable.resolvedColor(with: traits) : primary.resolvedColor(with: traits)
+        }
+    }
+
+    /// `primary` as link text on `surface` ("Review" and "Remove" under the thumbnail): `primary`
+    /// in light mode; in Dark Mode moved toward white as little as needed to read at 4.5:1.
+    var readablePrimary: UIColor {
+        let primary = primary
+        let surface = surface
+        return UIColor { traits in
+            StatusChipContrast.linkColor(primary, surface: surface, style: traits.userInterfaceStyle)
+        }
+    }
+
     /// `screenshotDim`, kept within 0...0.8 so the screenshot always stays visible.
     var clampedDim: CGFloat {
         guard screenshotDim.isFinite else { return 0.32 }

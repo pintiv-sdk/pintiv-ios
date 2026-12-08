@@ -1,0 +1,340 @@
+import FeedbackCore
+import FeedbackNetwork
+import ObjectiveC
+import QuartzCore
+import UIKit
+
+// The screenshot prompt and shake (§7, features `screenshotPrompt` and `shake`, frame 7).
+//
+// - After a system screenshot (`userDidTakeScreenshotNotification`), a banner offers to send
+//   feedback about this screen for 6 seconds. Accepting opens the capture flow on the screen on
+//   show: pintiv's own masked capture, taken once the banner is gone (its window is excluded from
+//   capture anyway). The system's screenshot is never read: nothing here touches Photos.
+// - Shaking the device opens feedback as `Pintiv.open()` does.
+//
+// Cost: `configure` (and `isEnabled`) only add one notification observer and, once, a hook on
+// `UIWindow.motionEnded(_:with:)` (see `ShakeHook`). Neither does anything until a screenshot or a
+// shake happens; then the cached config decides, or, with none cached yet, one fetch off the main
+// thread (the one `open()` makes). A feature that is off does nothing at all. No polling, no
+// CoreMotion. Main thread only.
+
+@MainActor
+final class FeedbackTriggers {
+    static let shared = FeedbackTriggers()
+
+    /// How long the banner stays without a tap.
+    static let bannerLifetime: TimeInterval = 6
+    /// Shakes closer together than this count once.
+    static let shakeCooldown: TimeInterval = 1.5
+
+    // Seams for the tests. The defaults are pintiv's window, a main-queue timer, the session's
+    // config and the real tester rule.
+    var presenterProvider: @MainActor () -> ScreenshotPromptPresenting = { ScreenshotPromptWindowPresenter.shared }
+    var scheduleTimeout: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> EntryCancellable = {
+        delay, action in MainQueueTimeout(delay: delay, action: action)
+    }
+    /// What `open()` could decide now from the cached config (nil: none cached yet).
+    var immediateDecision: @MainActor () -> OpenDecision? = { FeedbackSession.shared.immediateDecision() }
+    /// The same after fetching the config (off the main thread; 3 seconds at most).
+    var awaitedDecision: @MainActor () -> @Sendable () async -> OpenDecision = { FeedbackSession.shared.awaitedDecision }
+    /// The config's feature levels (nil: no features client, so every feature is off).
+    var featuresSetup: @MainActor () -> FeaturesSetup? = { FeedbackSession.shared.servicesProvider().features?.featuresSetup() }
+    var environment: @MainActor () -> PinsGate.Environment = { PinsGate.currentEnvironment }
+    /// Whether feedback (the overlay, the chooser or its pin) is open or about to open.
+    var isFeedbackBusy: @MainActor () -> Bool = {
+        let session = FeedbackSession.shared
+        return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
+    }
+    /// `Pintiv.open()`, for a shake.
+    var openFeedback: @MainActor () -> Void = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil)) }
+    /// The capture flow on the screen on show, for an accepted banner.
+    var startCapture: @MainActor () -> Void = { FeedbackSession.shared.startCapture(entry: .screenshotPrompt) }
+    /// The banner's thumbnail (frame 7): pintiv's own masked capture, small, in memory only.
+    var captureThumbnail: @MainActor () async -> UIImage? = { await FeedbackTriggers.maskedThumbnail() }
+    /// Whether this shake is the system's shake to undo (typing that can be undone): then it's left
+    /// to the system.
+    var isShakeToUndo: @MainActor () -> Bool = { ShakeHook.isSystemShakeToUndo() }
+    var now: @MainActor () -> CFTimeInterval = { CACurrentMediaTime() }
+
+    /// Listening for screenshots and shakes (configured and enabled).
+    private(set) var isArmed = false
+    private var screenshotObserver: NSObjectProtocol?
+    private var presenter: ScreenshotPromptPresenting?
+    private var timeout: EntryCancellable?
+    /// The banner is on screen.
+    private(set) var isShowingBanner = false
+    /// Features waiting for a first config (one fetch each at most).
+    private var pending: Set<PintivFeature> = []
+    private var lastShake: CFTimeInterval?
+    /// Bumped on every banner shown or removed, so a late tap or timeout of an old one is dropped.
+    private var bannerGeneration = 0
+    /// Bumped on every disarm, so a config answer still on its way is dropped.
+    private var armGeneration = 0
+    /// The banner's thumbnail capture, and whether it has started (and not finished).
+    private var thumbnailTask: Task<Void, Never>?
+    private var isThumbnailCapturing = false
+
+    // MARK: Arming
+
+    /// Listens while the SDK is configured and enabled; otherwise stops and removes the banner.
+    /// Called from `configure`, `isEnabled` and `reset`: cheap, idempotent.
+    func refresh() {
+        let settings = PintivStore.shared.snapshot
+        if settings.isEnabled, settings.projectKey != nil {
+            arm()
+        } else {
+            disarm()
+        }
+    }
+
+    /// `Pintiv.reset()`: the banner and any decision still waiting go; listening starts afresh.
+    func reset() {
+        disarm()
+        refresh()
+    }
+
+    private func arm() {
+        guard !isArmed else { return }
+        isArmed = true
+        screenshotObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.userDidTakeScreenshotNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { FeedbackTriggers.shared.screenshotTaken() }
+        }
+        ShakeHook.installOnce()
+    }
+
+    private func disarm() {
+        if let screenshotObserver { NotificationCenter.default.removeObserver(screenshotObserver) }
+        screenshotObserver = nil
+        isArmed = false
+        pending = []
+        lastShake = nil
+        armGeneration += 1
+        // A banner on screen goes without a tap: dismissed, as when feedback opens.
+        let wasShowing = isShowingBanner
+        removeBanner(animated: false)
+        if wasShowing { PintivStore.shared.emit(.screenshotPromptDismissed) }
+    }
+
+    // MARK: Gating
+
+    /// Whether anything may start now: enabled, configured, feedback not open, screen not excluded.
+    private func canTrigger() -> Bool {
+        let settings = PintivStore.shared.snapshot
+        return isArmed && settings.isEnabled && settings.projectKey != nil && !settings.isCurrentScreenExcluded
+            && !isFeedbackBusy()
+    }
+
+    /// Whether `decision` lets `feature` run for this install on this screen.
+    private func allows(_ feature: PintivFeature, _ decision: OpenDecision) -> Bool {
+        guard case .open(let serverExcluded, _, _) = decision else { return false }
+        if let screen = PintivStore.shared.read(\.screen), serverExcluded.contains(screen) { return false }
+        guard let setup = featuresSetup() else { return false }
+        return FeatureGate.isOn(feature, setup, environment: environment())
+    }
+
+    /// Runs `action` when `feature` is on: at once from the cached config, or after one fetch off
+    /// the main thread when none is cached (then the state is checked again).
+    private func whenOn(_ feature: PintivFeature, _ action: @escaping @MainActor () -> Void) {
+        if let decision = immediateDecision() {
+            if allows(feature, decision) { action() }
+            return
+        }
+        guard !pending.contains(feature) else { return }
+        pending.insert(feature)
+        let generationAtStart = armGeneration
+        let provider = awaitedDecision()
+        Task { @MainActor [weak self] in
+            let decision = await provider()
+            guard let self, self.armGeneration == generationAtStart else { return }
+            self.pending.remove(feature)
+            guard self.canTrigger(), self.allows(feature, decision) else { return }
+            action()
+        }
+    }
+
+    // MARK: Shake
+
+    /// The device was shaken (from `ShakeHook`).
+    func shaken() {
+        guard canTrigger() else { return }
+        let time = now()
+        if let lastShake, time - lastShake >= 0, time - lastShake < Self.shakeCooldown { return }
+        guard !isShakeToUndo() else { return }
+        lastShake = time
+        whenOn(.shake) { [weak self] in
+            guard let self else { return }
+            self.openFeedback()
+            // Counted only when feedback really opened (or is opening).
+            if self.isFeedbackBusy() { PintivStore.shared.emit(.shakeOpened) }
+        }
+    }
+
+    // MARK: The screenshot prompt
+
+    /// The person took a system screenshot.
+    func screenshotTaken() {
+        guard canTrigger(), !isShowingBanner else { return }
+        whenOn(.screenshotPrompt) { [weak self] in self?.showBanner() }
+    }
+
+    private func showBanner() {
+        guard !isShowingBanner else { return }
+        let presenter = presenterProvider()
+        bannerGeneration += 1
+        let session = bannerGeneration
+        let shown = presenter.show(theme: PintivStore.shared.read(\.theme),
+                                   onAccept: { [weak self] in self?.accept(session: session) },
+                                   onClose: { [weak self] in self?.dismiss(session: session) })
+        guard shown else {
+            PintivUILog.debug("screenshot prompt not shown: no foreground scene")
+            return
+        }
+        self.presenter = presenter
+        isShowingBanner = true
+        timeout = scheduleTimeout(Self.bannerLifetime) { [weak self] in self?.dismiss(session: session) }
+        PintivStore.shared.emit(.screenshotPromptShown)
+        // The banner's window is excluded from capture, so the thumbnail is the app's screen. A
+        // capture that fails (or a banner gone by then) leaves the blank tile.
+        let capture = captureThumbnail
+        thumbnailTask?.cancel()
+        thumbnailTask = Task { [weak self] in
+            // A Send before this started: the real capture goes first, this one never runs.
+            guard !Task.isCancelled, let self else { return }
+            self.isThumbnailCapturing = true
+            let image = await capture()
+            self.isThumbnailCapturing = false
+            guard let image, session == self.bannerGeneration, self.isShowingBanner else { return }
+            self.presenter?.setThumbnail(image)
+        }
+    }
+
+    /// The longest side of the banner's thumbnail capture, in pixels (its 60 pt tile at 3x).
+    static let thumbnailLongEdge: CGFloat = 180
+
+    /// A small masked capture of the screen on show: masks painted before the bitmap leaves the
+    /// capture, the JPEG (tiny at this size) encoded off the main thread and dropped; nothing is
+    /// written anywhere. Nil when there's no capture (capture off, no scene, one already running).
+    static func maskedThumbnail() async -> UIImage? {
+        var options = CaptureOptions(maxLongEdgePixels: thumbnailLongEdge, jpegQuality: 0.5)
+        options.keepsMaskedImage = true
+        let outcome = await PintivCapture.capture(options, in: nil, onMasked: nil)
+        guard let masked = outcome.result?.maskedImage else { return nil }
+        return UIImage(cgImage: masked)
+    }
+
+    /// The banner was tapped: it goes at once (its window gone before the capture starts), then
+    /// the capture flow opens on this screen. A thumbnail capture still running (encoding its tiny
+    /// JPEG) is waited for first: one capture runs at a time, and the real one would be refused as
+    /// busy and open text-only feedback.
+    private func accept(session: Int) {
+        guard session == bannerGeneration, isShowingBanner else { return }
+        removeBanner(animated: false)
+        PintivStore.shared.emit(.screenshotPromptAccepted)
+        let thumbnail = thumbnailTask
+        thumbnail?.cancel()
+        thumbnailTask = nil
+        guard isThumbnailCapturing, let thumbnail else {
+            startCapture()
+            return
+        }
+        let generationAtStart = armGeneration
+        Task { [weak self] in
+            await thumbnail.value
+            // Dropped when pintiv was turned off or feedback opened another way meanwhile.
+            guard let self, self.isArmed, self.armGeneration == generationAtStart, !self.isFeedbackBusy() else { return }
+            self.startCapture()
+        }
+    }
+
+    /// ✕ or the 6 seconds ran out.
+    private func dismiss(session: Int) {
+        guard session == bannerGeneration, isShowingBanner else { return }
+        removeBanner(animated: true)
+        PintivStore.shared.emit(.screenshotPromptDismissed)
+    }
+
+    /// Feedback is opening another way (the floating button, `open()`, a shake): the banner goes
+    /// without a tap, so it never shows over pin mode, a thread or the filters.
+    func feedbackWillOpen() {
+        guard isShowingBanner else { return }
+        removeBanner(animated: false)
+        PintivStore.shared.emit(.screenshotPromptDismissed)
+    }
+
+    private func removeBanner(animated: Bool) {
+        timeout?.cancel()
+        timeout = nil
+        let wasShowing = isShowingBanner
+        isShowingBanner = false
+        if wasShowing { bannerGeneration += 1 }
+        presenter?.hide(animated: animated)
+        presenter = nil
+    }
+
+    /// Stops listening and drops the seams. For tests.
+    func resetForTests() {
+        disarm()
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
+        isThumbnailCapturing = false
+        presenterProvider = { ScreenshotPromptWindowPresenter.shared }
+        scheduleTimeout = { delay, action in MainQueueTimeout(delay: delay, action: action) }
+        immediateDecision = { FeedbackSession.shared.immediateDecision() }
+        awaitedDecision = { FeedbackSession.shared.awaitedDecision }
+        featuresSetup = { FeedbackSession.shared.servicesProvider().features?.featuresSetup() }
+        environment = { PinsGate.currentEnvironment }
+        isFeedbackBusy = {
+            let session = FeedbackSession.shared
+            return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
+        }
+        openFeedback = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil)) }
+        captureThumbnail = { await FeedbackTriggers.maskedThumbnail() }
+        startCapture = { FeedbackSession.shared.startCapture(entry: .screenshotPrompt) }
+        isShakeToUndo = { ShakeHook.isSystemShakeToUndo() }
+        now = { CACurrentMediaTime() }
+    }
+}
+
+/// Detects a shake with no polling: a one-time hook on `UIWindow.motionEnded(_:with:)`. UIKit
+/// sends a shake to the first responder, and each responder passes it up the chain unless it
+/// handles it; the app's window is on that chain. The hook calls the implementation it replaces
+/// first (so the app, and the system's shake to undo, see the shake exactly as before), then
+/// tells `FeedbackTriggers`, which does nothing unless the `shake` feature is on.
+///
+/// Safe by construction: it is added on `UIWindow` itself (`class_addMethod`) when `UIWindow` only
+/// inherits the method, so no other responder changes; it never throws and never removes itself.
+/// A responder (or a window subclass) that handles shakes without passing them on keeps them.
+@MainActor
+enum ShakeHook {
+    private static var isInstalled = false
+
+    static func installOnce() {
+        guard !isInstalled else { return }
+        isInstalled = true
+        let selector = #selector(UIResponder.motionEnded(_:with:))
+        guard let method = class_getInstanceMethod(UIWindow.self, selector),
+              let types = method_getTypeEncoding(method) else { return }
+        typealias Implementation = @convention(c) (AnyObject, Selector, UIEvent.EventSubtype, UIEvent?) -> Void
+        let previous = unsafeBitCast(method_getImplementation(method), to: Implementation.self)
+        let hook: @convention(block) (AnyObject, UIEvent.EventSubtype, UIEvent?) -> Void = { window, motion, event in
+            previous(window, selector, motion, event)
+            guard motion == .motionShake, Thread.isMainThread else { return }
+            MainActor.assumeIsolated { FeedbackTriggers.shared.shaken() }
+        }
+        let implementation = imp_implementationWithBlock(hook)
+        // `UIWindow` has its own: replaced in place. Otherwise added to `UIWindow` only.
+        if !class_addMethod(UIWindow.self, selector, implementation, types) {
+            method_setImplementation(method, implementation)
+        }
+    }
+
+    /// Whether the system shows its "Undo Typing" alert for this shake: the app allows shake to
+    /// edit and the text field with the keyboard has something to undo or redo.
+    static func isSystemShakeToUndo() -> Bool {
+        guard UIApplication.shared.applicationSupportsShakeToEdit,
+              let responder = UIResponder.pintivCurrentFirstResponder(), responder is UITextInput,
+              let undo = responder.undoManager else { return false }
+        return undo.canUndo || undo.canRedo
+    }
+}

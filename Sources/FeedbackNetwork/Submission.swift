@@ -78,6 +78,11 @@ package struct SubmissionMeta: Sendable, Equatable {
     /// The app's context (`Pintiv.setContext`): at most 20 pairs the server keeps. Nil or empty:
     /// `context` isn't sent.
     package var context: [String: String]?
+    /// What the pin points at (pins on): sent only with `pin`, at most 1 KB.
+    package var anchor: PinAnchor?
+    /// The drawing's marks (with a screenshot only), already within the server's limits
+    /// (`DrawAnnotations.sendable`). Nil or empty: `annotations` isn't sent.
+    package var annotations: [DrawAnnotation]?
 
     /// The JSON the spec asks for: `type` and `screenId` are always there (null when unknown),
     /// optional fields only when set.
@@ -98,7 +103,9 @@ package struct SubmissionMeta: Sendable, Equatable {
         if let context, !context.isEmpty { object["context"] = context }
         if let pin {
             object["annotation"] = ["type": "pin", "x": SubmissionMeta.decimal(pin.x), "y": SubmissionMeta.decimal(pin.y)]
+            if let anchor = anchor?.sendable { object["anchor"] = anchor.jsonObject() }
         }
+        if let annotations, !annotations.isEmpty { object["annotations"] = annotations.map { $0.jsonObject() } }
         if let capture {
             object["capture"] = [
                 "width": capture.width,
@@ -158,6 +165,8 @@ package enum APIFailure: Error, Sendable, Equatable {
     case invalidResponse
     /// Cancelled (for example by `Pintiv.reset()`).
     case cancelled
+    /// `403 feature_off`: the feature the route belongs to (pins) is off for this install's level.
+    case featureOff
     /// Any other status.
     case unexpected(status: Int)
 
@@ -166,7 +175,7 @@ package enum APIFailure: Error, Sendable, Equatable {
         switch response.status {
         case 400: return code == "invalid_code" ? .invalidCode : .invalidRequest
         case 401: return .unauthorized(code: code)
-        case 403: return .feedbackDisabled
+        case 403: return code == "feature_off" ? .featureOff : .feedbackDisabled
         case 404: return .signInMethodUnavailable
         case 409: return .conflict
         case 413: return .payloadTooLarge
@@ -254,8 +263,17 @@ package enum SubmissionBuilder {
                                   contactEmail: email,
                                   pin: screenshot == nil ? nil : draft.pin,
                                   capture: screenshot == nil ? nil : draft.capture.map(clamped),
-                                  context: keptContext(context))
+                                  context: keptContext(context),
+                                  anchor: screenshot == nil || draft.pin == nil ? nil : draft.anchor?.sendable,
+                                  annotations: screenshot == nil ? nil : sendableAnnotations(draft.annotations))
         return .success((meta, screenshot))
+    }
+
+    /// The drawing's marks within the server's limits; nil when none is left.
+    static func sendableAnnotations(_ marks: [DrawAnnotation]) -> [DrawAnnotation]? {
+        guard !marks.isEmpty else { return nil }
+        let kept = DrawAnnotations.sendable(marks)
+        return kept.isEmpty ? nil : kept
     }
 
     /// The pairs the server keeps, at most `IdentityStore.maxContextKeys` (the first in sorted key

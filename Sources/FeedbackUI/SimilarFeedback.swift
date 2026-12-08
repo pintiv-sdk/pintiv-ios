@@ -1,0 +1,208 @@
+import FeedbackNetwork
+import Foundation
+
+// Similar feedback in the comment sheet (§5, feature `similar`, frame 2): as the person types,
+// feedback already left on this screen that sounds alike, each with an upvote button. The draft
+// text goes to the server only for this (`POST /v1/sdk/similar`); it is never logged or put in an
+// event. Failures stay quiet: no list and no error.
+
+/// Asks for similar feedback as the comment changes: from `minCharacters` (trimmed), after a
+/// `pause` in typing, measured on the SDK's clock so tests move it by hand. One request at a time;
+/// an answer for a text that is no longer the comment is dropped; a text is never asked twice.
+/// Main thread only.
+@MainActor
+final class SimilarLookup {
+    static let minCharacters = 12
+    static let pause: TimeInterval = 0.4
+    /// How many answers (and shown lists) are remembered, so going back to a text asks nothing.
+    static let maxRemembered = 16
+
+    /// The items on show (at most `SimilarItem.maxItems`); empty: no card.
+    private(set) var items: [SimilarItem] = []
+    /// The list on show changed.
+    var onItems: (([SimilarItem]) -> Void)?
+
+    private let client: FeaturesClient
+    private let screen: String
+    private let clock: PintivClock
+    /// The comment, trimmed.
+    private var current = ""
+    private var waitTask: Task<Void, Never>?
+    private var requestTask: Task<Void, Never>?
+    private var inFlight: String?
+    /// A text whose pause ended while another request was running: asked when that one ends.
+    private var queued: String?
+    private var answers: [String: [SimilarItem]] = [:]
+    private var answerOrder: [String] = []
+    /// The lists already counted by `similarShown` (their IDs, in order).
+    private var shownLists: [[String]] = []
+    private var isStopped = false
+    /// The project and host the lookup was made under: its answers and items belong to them.
+    private let scope: Scope
+
+    private struct Scope: Equatable {
+        var projectKey: String?
+        var apiHost: PintivAPIHost
+
+        static var current: Scope {
+            let store = PintivStore.shared
+            return Scope(projectKey: store.read(\.projectKey), apiHost: store.read(\.apiHost))
+        }
+    }
+
+    init(client: FeaturesClient, screen: String, clock: PintivClock) {
+        self.client = client
+        self.screen = screen
+        self.clock = clock
+        scope = .current
+    }
+
+    /// False once the project key or host changed since the lookup was made: it stops, forgets
+    /// its answers and hides its items (another project's feedback is never shown or upvoted).
+    func isStillInScope() -> Bool {
+        guard scope != .current else { return true }
+        stop()
+        answers = [:]
+        answerOrder = []
+        if !items.isEmpty {
+            items = []
+            onItems?([])
+        }
+        return false
+    }
+
+    /// A lookup when `similar` is on for this install under the config, and the draft has a
+    /// screen ID; nil otherwise (no call, no list).
+    static func make(features: FeaturesClient?, setup: FeaturesSetup?, screen: String?, clock: PintivClock,
+                     environment: PinsGate.Environment = PinsGate.currentEnvironment) -> SimilarLookup? {
+        guard let features, let setup, let screen, !screen.isEmpty,
+              FeatureGate.isOn(.similar, setup, environment: environment) else { return nil }
+        return SimilarLookup(client: features, screen: screen, clock: clock)
+    }
+
+    /// The comment changed: the pending call (if any) is dropped and a new pause starts.
+    func textChanged(_ text: String) {
+        guard !isStopped, isStillInScope() else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != current else { return }
+        current = trimmed
+        waitTask?.cancel()
+        waitTask = nil
+        queued = nil
+        guard trimmed.count >= Self.minCharacters else {
+            show([])
+            return
+        }
+        if let known = answers[trimmed] {
+            show(known)
+            return
+        }
+        let clock = clock
+        waitTask = Task { [weak self] in
+            do {
+                try await clock.sleep(seconds: Self.pause)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, !self.isStopped, self.current == trimmed else { return }
+            self.waitTask = nil
+            self.ask(trimmed)
+        }
+    }
+
+    /// No more calls, and late answers are dropped (the composer closed).
+    func stop() {
+        isStopped = true
+        waitTask?.cancel()
+        waitTask = nil
+        requestTask?.cancel()
+        requestTask = nil
+        queued = nil
+    }
+
+    private func ask(_ text: String) {
+        if let known = answers[text] {
+            show(known)
+            return
+        }
+        guard inFlight == nil else {
+            queued = text
+            return
+        }
+        inFlight = text
+        let client = client
+        let screen = screen
+        requestTask = Task { [weak self] in
+            let result = await client.similar(screen: screen, text: text)
+            self?.finish(text, result)
+        }
+    }
+
+    private func finish(_ text: String, _ result: Result<[SimilarItem], APIFailure>) {
+        requestTask = nil
+        inFlight = nil
+        guard !isStopped, isStillInScope() else { return }
+        let list: [SimilarItem]
+        switch result {
+        case .success(let items):
+            list = Array(items.prefix(SimilarItem.maxItems))
+        case .failure:
+            // 403 feature_off, 413, 415, 429, the network, an unreadable answer: no list, no error.
+            PintivUILog.debug("similar feedback unavailable")
+            list = []
+        }
+        remember(text, list)
+        if text == current { show(list) }
+        if let next = queued {
+            queued = nil
+            if next == current { ask(next) }
+        }
+    }
+
+    private func remember(_ text: String, _ list: [SimilarItem]) {
+        if answers[text] == nil { answerOrder.append(text) }
+        answers[text] = list
+        while answerOrder.count > Self.maxRemembered {
+            answers[answerOrder.removeFirst()] = nil
+        }
+    }
+
+    private func show(_ list: [SimilarItem]) {
+        guard list != items else { return }
+        items = list
+        onItems?(list)
+        let ids = list.map(\.id)
+        guard !ids.isEmpty, !shownLists.contains(ids) else { return }
+        shownLists.append(ids)
+        if shownLists.count > Self.maxRemembered { shownLists.removeFirst() }
+        SimilarEvents.emit(.shown(count: list.count))
+    }
+}
+
+/// Similar feedback's events (§10), counts only.
+enum SimilarUIEvent: Equatable {
+    /// A list showed: how many items.
+    case shown(count: Int)
+    /// An item was upvoted instead of sending.
+    case upvoted
+}
+
+@MainActor
+enum SimilarEvents {
+    /// Test hook: every event, in order.
+    static var eventsForTests: [SimilarUIEvent]?
+
+    static func emit(_ event: SimilarUIEvent) {
+        eventsForTests?.append(event)
+        let (name, properties) = mapped(event)
+        PintivStore.shared.emit(name, properties: properties)
+    }
+
+    /// The public event and its properties. Counts are never negative.
+    nonisolated static func mapped(_ event: SimilarUIEvent) -> (PintivEvent, PintivEventProperties) {
+        switch event {
+        case let .shown(count): return (.similarShown, PintivEventProperties(count: max(0, count)))
+        case .upvoted: return (.similarUpvoted, .none)
+        }
+    }
+}

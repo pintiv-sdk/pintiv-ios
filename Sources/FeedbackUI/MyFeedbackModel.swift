@@ -1,0 +1,189 @@
+import FeedbackNetwork
+import Foundation
+
+/// My feedback (§6) for one chooser: the list from `GET /v1/sdk/me/feedback` (fetched when the
+/// chooser opens, for the option's new-reply badge, and shown by the sheet), the open thread and
+/// the read state. Main thread; the calls run off it and their answers come back to it. One fetch
+/// at a time; once closed, nothing new starts and late answers are dropped.
+@MainActor
+final class MyFeedbackModel: ObservableObject {
+    enum LoadState: Equatable {
+        case idle
+        case loading
+        case loaded
+        case failed
+    }
+
+    @Published private(set) var loadState: LoadState = .idle
+    /// Newest first, at most `MyFeedbackItem.maxItems`.
+    @Published private(set) var items: [MyFeedbackItem] = []
+    /// A call answered `403 feature_off`: the chooser's option hides.
+    @Published private(set) var isFeatureOff = false
+    /// The thread open in the sheet, if any.
+    @Published private(set) var thread: PinThreadModel?
+
+    let setup: FeaturesSetup
+    /// The running app's version, for "Update the app to get it".
+    let runningVersion: String?
+    /// Called once when a call answers `403 feature_off` (the coordinator records it).
+    var onFeatureOff: (() -> Void)?
+
+    private let client: FeaturesClient?
+    /// The thread's routes (`GET .../thread`, the upvote and "Add to this…"), as pin mode has them.
+    private let pins: PinsClient?
+    private var loadTask: Task<Void, Never>?
+    /// The items marked seen already (at most `MyFeedbackItem.maxItems`: one per item).
+    private var seenSent: Set<String> = []
+    private(set) var isClosed = false
+    /// The project and host the list belongs to (as configured when the chooser opened).
+    private let projectKey: String?
+    private let apiHost: PintivAPIHost
+
+    init(setup: FeaturesSetup, client: FeaturesClient?, pins: PinsClient?,
+         runningVersion: String? = AppVersion.running) {
+        self.setup = setup
+        self.client = client
+        self.pins = pins
+        self.runningVersion = runningVersion
+        let store = PintivStore.shared
+        projectKey = store.read(\.projectKey)
+        apiHost = store.read(\.apiHost)
+    }
+
+    /// Whether the app is still configured for the project and host the list belongs to.
+    var isForConfiguredProject: Bool {
+        let store = PintivStore.shared
+        return store.read(\.projectKey) == projectKey && store.read(\.apiHost) == apiHost
+    }
+
+    /// The app switched to another project or host: the old project's items and thread are
+    /// dropped and nothing new starts. True when that happened (now or before).
+    @discardableResult
+    func dropIfProjectChanged() -> Bool {
+        guard !isForConfiguredProject else { return false }
+        close()
+        MyFeedbackThumbnails.shared.clear()
+        items = []
+        loadState = .idle
+        return true
+    }
+
+    /// Whether any item has a reply not seen yet (the chooser's pill).
+    var hasNewReply: Bool { items.contains { $0.hasNewReply } }
+
+    /// The chooser's pill (frame 6): "1 reply" / "N replies", the new replies summed over the
+    /// items; "New" when an item with a new reply has no count; nil without new replies.
+    var replyPill: String? {
+        let fresh = items.filter(\.hasNewReply)
+        guard !fresh.isEmpty else { return nil }
+        var total = 0
+        for item in fresh {
+            guard let count = item.newReplyCount, count > 0 else { return MyFeedbackStrings.replyPill(nil) }
+            total = min(1_000_000, total + count)
+        }
+        return MyFeedbackStrings.replyPill(total)
+    }
+
+    func rowInfo(_ item: MyFeedbackItem, now: Date = Date()) -> MyFeedbackRowInfo {
+        MyFeedbackRowInfo(item, statuses: setup.statuses, runningVersion: runningVersion, now: now)
+    }
+
+    // MARK: The list
+
+    /// Fetches the list, unless a fetch is running or the list is in already.
+    func loadIfNeeded() {
+        guard loadState == .idle || loadState == .failed else { return }
+        load()
+    }
+
+    /// Fetches the list (also "Try again"). One fetch at a time.
+    func load() {
+        guard !dropIfProjectChanged(), !isClosed, !isFeatureOff, loadTask == nil else { return }
+        guard let client else {
+            loadState = .failed
+            return
+        }
+        loadState = .loading
+        loadTask = Task { [weak self] in
+            let result = await client.myFeedback()
+            guard !Task.isCancelled else { return }
+            self?.applyList(result)
+        }
+    }
+
+    /// The chooser or the sheet went: the fetch and the thread are dropped and nothing new starts.
+    func close() {
+        isClosed = true
+        loadTask?.cancel()
+        loadTask = nil
+        thread?.cancel()
+        thread = nil
+    }
+
+    // MARK: Threads
+
+    /// Opens `item`'s thread and marks it seen: its marker clears at once and
+    /// `POST /v1/sdk/me/feedback/{id}/seen` goes out when it had a new reply.
+    func open(_ item: MyFeedbackItem) {
+        guard !dropIfProjectChanged(), !isClosed, thread == nil else { return }
+        let summary = PinSummary(id: item.id, number: 0, x: 0, y: 0, statusId: item.statusId,
+                                 replies: max(item.teamReplyCount, item.teamReplies.count), mine: true,
+                                 preview: item.preview)
+        let model = PinThreadModel(pin: summary, statuses: setup.statuses, client: pins)
+        thread = model
+        model.load()
+        MyFeedbackEvents.emit(.itemOpened)
+        markSeen(item.id)
+    }
+
+    /// Back from the thread to the list.
+    func closeThread() {
+        thread?.close()
+        thread = nil
+    }
+
+    private func markSeen(_ id: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }), items[index].hasNewReply else { return }
+        items[index].hasNewReply = false
+        guard let client, !seenSent.contains(id), seenSent.count < MyFeedbackItem.maxItems else { return }
+        seenSent.insert(id)
+        // Not held by the sheet: the read state lands even if the sheet closes first. A failure
+        // stays quiet (the marker comes back with the next list, if the server didn't take it).
+        Task { [weak self] in
+            let result = await client.markSeen(feedbackId: id)
+            if case .failure(let failure) = result {
+                PintivUILog.debug("my feedback: seen failed")
+                if failure == .featureOff { self?.featureWentOff() }
+            }
+        }
+    }
+
+    // MARK: Answers (main thread)
+
+    private func applyList(_ result: Result<[MyFeedbackItem], APIFailure>) {
+        loadTask = nil
+        // An answer for a project the app has left is dropped.
+        guard !dropIfProjectChanged(), !isClosed else { return }
+        switch result {
+        case .success(let list):
+            items = Array(list.prefix(MyFeedbackItem.maxItems))
+            loadState = .loaded
+        case .failure(let failure):
+            loadState = .failed
+            PintivUILog.debug("my feedback: list failed")
+            if failure == .featureOff { featureWentOff() }
+        }
+    }
+
+    private func featureWentOff() {
+        guard !isFeatureOff else { return }
+        isFeatureOff = true
+        onFeatureOff?()
+        onFeatureOff = nil
+    }
+}
+
+extension MyFeedbackModel: Equatable {
+    /// The same model (the chooser's content compares its option by identity).
+    nonisolated static func == (lhs: MyFeedbackModel, rhs: MyFeedbackModel) -> Bool { lhs === rhs }
+}

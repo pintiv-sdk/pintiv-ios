@@ -83,6 +83,9 @@ final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
     /// The tint laid over the image now. For tests.
     var tintColor_: UIColor? { dimView.backgroundColor }
 
+    /// The view holding the tint (inside the image view): `pinHere`'s spread masks it.
+    var tintView: UIView { dimView }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         contentInset = CanvasGeometry.centeringInsets(contentSize: contentSize, viewport: bounds.size)
         onViewportChange?()

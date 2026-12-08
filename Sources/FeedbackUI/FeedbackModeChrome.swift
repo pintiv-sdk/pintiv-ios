@@ -89,14 +89,11 @@ final class ScreenBorderView: UIView {
         glow.shadowColor = resolved
     }
 
-    /// A best guess at the display's corner radius (no public API gives it), erring high: a guess
-    /// too small would put the line where the rounded glass hides it, one too large only moves it
-    /// slightly inward. Dynamic Island iPhones (top inset 51 pt or more) about 55 to 62 pt, notch
-    /// iPhones about 39 to 47 pt, iPads with a home indicator about 18 pt, others square.
-    static func screenCornerRadius(safeAreaInsets: UIEdgeInsets, isPad: Bool) -> CGFloat {
-        guard safeAreaInsets.bottom > 0 || max(safeAreaInsets.left, safeAreaInsets.right) > 0 else { return 0 }
-        if isPad { return 18 }
-        return max(safeAreaInsets.top, safeAreaInsets.left, safeAreaInsets.right) >= 51 ? 58 : 47
+    /// The display's corner radius: the model's from `DisplayCornerGeometry`'s table, else its
+    /// safe default.
+    static func screenCornerRadius(model: String?, bounds: CGRect, safeAreaInsets: UIEdgeInsets,
+                                   isPad: Bool) -> CGFloat {
+        DisplayCornerGeometry.radius(model: model, bounds: bounds, safeAreaInsets: safeAreaInsets, isPad: isPad)
     }
 }
 
@@ -207,17 +204,28 @@ final class PinMagnifierView: UIView {
     }
 }
 
-/// Where × and "No screenshot" go in the status bar's strip (frame 6b) once it is hidden: × a
-/// 36 pt circle 16 pt in and 8 pt down, "No screenshot" 36 pt tall 16 pt in and 8 pt down. Each is
-/// placed on its own: only a control that can't keep 8 pt clear of the camera cutout drops to just
-/// below it, so the app's own top stays clear.
+/// The top strip (frames 3 and 6b): × and, with pins on, the filter button with its badge. Only
+/// these two 44 pt icon buttons go in it (each a 36 pt circle inside a 44 pt touch target).
+///
+/// Beside a camera cutout they are laid out against its widest state: a Dynamic Island can widen
+/// to about 250 pt (screen recording, Live Activities), centered, so they keep clear of a 250 pt
+/// island, not just of the island as it is now. On notch phones, against the notch. They stay on
+/// the strip's row: never below the island or notch, and never down onto the app's own navigation
+/// bar (below the safe area's top).
 enum TopStripGeometry {
+    /// From the screen's side edge to the visual button.
     static let inset: CGFloat = 16
+    /// From the top to the visual button, where there is no cutout.
     static let top: CGFloat = 8
-    static let closeSide: CGFloat = 36
-    static let controlHeight: CGFloat = 36
-    /// Space kept between a control and the cutout.
-    static let cutoutGap: CGFloat = 8
+    /// The visual button (a circle) and its touch target.
+    static let buttonSide: CGFloat = 36
+    static let touchSide: CGFloat = 44
+    /// The Dynamic Island's widest state, centered.
+    static let widestIslandWidth: CGFloat = 250
+    /// Space kept between a touch target and the (widest) cutout.
+    static let cutoutGap: CGFloat = 4
+    /// The least room kept between a touch target and the screen's side edge.
+    static let minimumEdge: CGFloat = 4
 
     /// A best guess at the camera cutout in portrait, from the safe area's top (there is no public
     /// API for it): a Dynamic Island (top inset 51 pt or more), a notch (40 to 50 pt), or none.
@@ -235,38 +243,110 @@ enum TopStripGeometry {
         return nil
     }
 
-    /// The smallest "No screenshot" text size used to fit beside the cutout (13 pt is the design's;
-    /// measured on an iPhone 17, the island leaves about 110 pt on 393 pt phones and 114 pt on 402
-    /// pt ones, where 13 pt needs 116);
-    /// below it, the button drops below the cutout instead.
-    static let minimumCompactFontSize: CGFloat = 11.5
-
-    /// The width left right of the cutout for "No screenshot" (8 pt clear of the cutout, 16 pt
-    /// from the edge); nil without a cutout.
-    static func roomRightOfCutout(bounds: CGRect, safeAreaInsets: UIEdgeInsets) -> CGFloat? {
-        let isPortrait = bounds.height >= bounds.width
-        guard let cutout = estimatedCutout(boundsWidth: bounds.width, safeAreaTop: safeAreaInsets.top,
-                                           isPortrait: isPortrait) else { return nil }
-        let trailing = bounds.maxX - max(inset, safeAreaInsets.right)
-        return trailing - (cutout.maxX + cutoutGap)
+    /// An island floats below the screen's top edge; a notch hangs from it.
+    static func isIsland(_ cutout: CGRect, in bounds: CGRect) -> Bool {
+        cutout.minY > bounds.minY + 0.5
     }
 
-    /// The frames of × and "No screenshot" (`noScreenshotWidth` wide), in `bounds`.
-    static func frames(bounds: CGRect, safeAreaInsets: UIEdgeInsets, noScreenshotWidth: CGFloat)
-        -> (close: CGRect, noScreenshot: CGRect) {
-        let isPortrait = bounds.height >= bounds.width
+    /// The island's widest state: 250 pt wide (or the island's own width, if wider), centered on
+    /// it, as tall as it is. A notch doesn't widen: it is itself.
+    static func widestCutout(_ cutout: CGRect, in bounds: CGRect) -> CGRect {
+        guard isIsland(cutout, in: bounds), cutout.width < widestIslandWidth else { return cutout }
+        return CGRect(x: cutout.midX - widestIslandWidth / 2, y: cutout.minY, width: widestIslandWidth,
+                      height: cutout.height)
+    }
+
+    /// The visual button inside a touch target (and back).
+    static func visual(_ touch: CGRect) -> CGRect {
+        touch.insetBy(dx: (touchSide - buttonSide) / 2, dy: (touchSide - buttonSide) / 2)
+    }
+
+    static func touch(_ visual: CGRect) -> CGRect {
+        visual.insetBy(dx: -(touchSide - buttonSide) / 2, dy: -(touchSide - buttonSide) / 2)
+    }
+
+    /// The top strip's layout. `close` and `filter` are the visual buttons (36 pt circles), their
+    /// touch targets 4 pt around them.
+    struct Layout: Equatable {
+        var close: CGRect
+        /// Nil with pins off.
+        var filter: CGRect?
+        /// What the touch targets keep clear of: the widest cutout (or, where it leaves no room,
+        /// the cutout as it is), with the gap. Nil without a cutout.
+        var keepOut: CGRect?
+        /// Where the buttons may slide along their row (pins win), as visual frames.
+        var band: CGRect
+        /// Whether they clear a 250 pt island (always true for a notch or no cutout).
+        var clearsWidestIsland: Bool
+
+        var closeTouch: CGRect { TopStripGeometry.touch(close) }
+        var filterTouch: CGRect? { filter.map(TopStripGeometry.touch) }
+    }
+
+    /// Lays out × (leading) and, with `hasFilter`, the filter button (trailing) in `bounds`.
+    /// `inStrip`: the status bar is hidden, so they go in its strip (beside `cutout` on portrait
+    /// phones); otherwise below the status bar, inside the safe area.
+    static func layout(bounds: CGRect, safeAreaInsets: UIEdgeInsets, cutout: CGRect?, inStrip: Bool,
+                       hasFilter: Bool) -> Layout {
+        let side = buttonSide
         let leading = bounds.minX + max(inset, safeAreaInsets.left)
         let trailing = bounds.maxX - max(inset, safeAreaInsets.right)
-        var y = bounds.minY + top
-        if !isPortrait { y = max(y, bounds.minY + safeAreaInsets.top) }
-        var close = CGRect(x: leading, y: y, width: closeSide, height: closeSide)
-        var noShot = CGRect(x: trailing - noScreenshotWidth, y: y, width: noScreenshotWidth, height: controlHeight)
-        if let cutout = estimatedCutout(boundsWidth: bounds.width, safeAreaTop: safeAreaInsets.top, isPortrait: isPortrait) {
-            let keepOut = cutout.insetBy(dx: -cutoutGap, dy: -cutoutGap)
-            let below = cutout.maxY + cutoutGap
-            if close.intersects(keepOut) { close.origin.y = below }
-            if noShot.intersects(keepOut) { noShot.origin.y = below }
+        let edge = (touchSide - buttonSide) / 2
+        let band = CGRect(x: bounds.minX + max(minimumEdge + edge, safeAreaInsets.left),
+                          y: bounds.minY,
+                          width: max(0, bounds.width - max(minimumEdge + edge, safeAreaInsets.left)
+                              - max(minimumEdge + edge, safeAreaInsets.right)),
+                          height: bounds.height)
+        guard inStrip else {
+            let y = bounds.minY + safeAreaInsets.top + top
+            return Layout(close: CGRect(x: leading, y: y, width: side, height: side),
+                          filter: hasFilter ? CGRect(x: trailing - side, y: y, width: side, height: side) : nil,
+                          keepOut: nil, band: band, clearsWidestIsland: true)
         }
-        return (close, noShot)
+        let isPortrait = bounds.height >= bounds.width
+        guard let cutout, isPortrait else {
+            // No cutout (or landscape: the sensor housing is in the side safe area).
+            var y = bounds.minY + top
+            if !isPortrait { y = max(y, bounds.minY + safeAreaInsets.top) }
+            return Layout(close: CGRect(x: leading, y: y, width: side, height: side),
+                          filter: hasFilter ? CGRect(x: trailing - side, y: y, width: side, height: side) : nil,
+                          keepOut: nil, band: band, clearsWidestIsland: true)
+        }
+        // On the cutout's row: centered on it, but the touch target neither above the screen nor
+        // below the safe area's top (the app's navigation bar starts there).
+        var centerY = max(cutout.midY, bounds.minY + touchSide / 2)
+        if safeAreaInsets.top >= touchSide { centerY = min(centerY, bounds.minY + safeAreaInsets.top - touchSide / 2) }
+        let touchY = centerY - touchSide / 2
+
+        // Each touch target as near the design's 16 pt as the keep-out allows, but no nearer the
+        // edge than `minimumEdge`.
+        let leadingTouch = leading - edge, trailingTouch = trailing + edge
+        let minLeading = bounds.minX + max(minimumEdge, safeAreaInsets.left)
+        let maxTrailing = bounds.maxX - max(minimumEdge, safeAreaInsets.right)
+        func place(keepOut: CGRect) -> (close: CGRect, filter: CGRect?, fits: Bool) {
+            let closeX = max(minLeading, min(leadingTouch, keepOut.minX - touchSide))
+            var fits = closeX + touchSide <= keepOut.minX + 0.001
+            let close = CGRect(x: closeX, y: touchY, width: touchSide, height: touchSide)
+            var filter: CGRect?
+            if hasFilter {
+                let filterX = min(maxTrailing - touchSide, max(trailingTouch - touchSide, keepOut.maxX))
+                fits = fits && filterX >= keepOut.maxX - 0.001
+                filter = CGRect(x: filterX, y: touchY, width: touchSide, height: touchSide)
+            }
+            return (close, filter, fits)
+        }
+        let widest = widestCutout(cutout, in: bounds).insetBy(dx: -cutoutGap, dy: 0)
+        var keepOut = widest
+        var placed = place(keepOut: widest)
+        var clears = placed.fits
+        if !placed.fits {
+            // A narrow screen (Display Zoom) with no room beside a 250 pt island: clear of the
+            // island as it is now, still on the row.
+            keepOut = cutout.insetBy(dx: -cutoutGap, dy: 0)
+            placed = place(keepOut: keepOut)
+            clears = false
+        }
+        return Layout(close: visual(placed.close), filter: placed.filter.map(visual), keepOut: keepOut, band: band,
+                      clearsWidestIsland: clears || !isIsland(cutout, in: bounds))
     }
 }

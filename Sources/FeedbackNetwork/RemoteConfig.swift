@@ -27,6 +27,17 @@ package struct RemoteConfig: Sendable, Equatable {
     package var entry: EntryConfig
     /// How feedback mode draws the screenshot (`display`); nil when the server sends none.
     package var display: DisplayConfig?
+    /// `features.pins`: who sees pins in pin mode (`off` without the key: 0.2.0's pin mode).
+    package var pins: PinsFeature = .off
+    /// `statuses`: the project's shown statuses, in order (for the thread's chip and the filters).
+    package var statuses: [PinStatus] = []
+    /// `features.drawing`, `similar`, `myFeedback`, `screenshotPrompt` and `shake` (each `off`
+    /// without its key).
+    package var features: FeatureLevels = .allOff
+    /// `branding.poweredBy`: whether the "Powered by pintiv" footer shows (true when absent).
+    package var poweredBy: Bool = true
+    /// `tour`: the intro tour's switches (its defaults when absent or malformed).
+    package var tour: TourConfig = .default
 
     package static let defaultMaxUploadBytes = 5_242_880
     static let maxExcludedScreens = 500
@@ -90,6 +101,11 @@ package struct RemoteConfig: Sendable, Equatable {
         if let seconds = object["cacheSeconds"] as? Int { cacheSeconds = min(86_400, max(0, seconds)) }
         entry = EntryConfig.parse(object["entry"])
         display = DisplayConfig.parse(object["display"])
+        pins = PinsFeature.parse(object["features"])
+        statuses = PinStatus.parseList(object["statuses"])
+        features = FeatureLevels.parse(object["features"])
+        poweredBy = PoweredByFlag.parse(object["branding"])
+        tour = TourConfig.parse(object["tour"])
     }
 
     /// The scheme when it is one the spec allows (`^[a-z][a-z0-9+.-]{1,62}$`, compared
@@ -234,5 +250,45 @@ package enum PintivNetLog {
         #if DEBUG
         NSLog("[pintiv] %@", message())
         #endif
+    }
+}
+
+/// The config's `tour` (`SdkTour` in the API's contract): which of the SDK's intro tour
+/// tips may show. Read leniently: a missing or malformed field takes its default.
+package struct TourConfig: Sendable, Equatable {
+    /// T2 to T4 (where to tap, adjust before sending, after the first send). True when absent.
+    package var tips: Bool
+    /// T1 and T1b (where to find feedback in the app). True when absent.
+    package var whereToFind: Bool
+    /// T1b's words for where the app's Send feedback is ("Settings › Help"): nil when absent,
+    /// empty or blank. At most `maxTextLength` characters are kept.
+    package var whereToFindText: String?
+
+    package static let `default` = TourConfig()
+    /// The longest `whereToFindText` kept (Unicode characters).
+    package static let maxTextLength = 120
+
+    package init(tips: Bool = true, whereToFind: Bool = true, whereToFindText: String? = nil) {
+        self.tips = tips
+        self.whereToFind = whereToFind
+        self.whereToFindText = TourConfig.cleanText(whereToFindText)
+    }
+
+    /// `tour`: each key on its own; anything that isn't an object is the default.
+    package static func parse(_ value: Any?) -> TourConfig {
+        guard let object = value as? [String: Any] else { return .default }
+        return TourConfig(tips: PinsJSON.bool(object["tips"]) ?? true,
+                          whereToFind: PinsJSON.bool(object["whereToFind"]) ?? true,
+                          whereToFindText: object["whereToFindText"] as? String)
+    }
+
+    /// The text trimmed, without control characters, cut to `maxTextLength`; nil when nothing is left.
+    package static func cleanText(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let kept = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        })).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kept.isEmpty else { return nil }
+        return String(kept.prefix(maxTextLength))
     }
 }

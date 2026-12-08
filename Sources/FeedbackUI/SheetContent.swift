@@ -11,19 +11,57 @@ struct SheetRootView: View {
     /// The thumbnail was tapped: the overlay opens the review.
     let onReview: () -> Void
 
+    @State private var headingHeight: CGFloat = 0
+    @State private var bodyHeight: CGFloat = 0
+
+    /// The composer's heading stays above the scrolling part (§A5): with the keyboard up, the
+    /// comment field and what follows scroll under it.
+    private var showsPinnedHeading: Bool {
+        !model.isLowered && ComposerView.showsComposer(model)
+    }
+
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                content(proxy: proxy)
+        VStack(spacing: 0) {
+            if model.isLowered {
+                LoweredSheetBar(model: model, theme: theme)
                     .padding(.horizontal, 24)
-                    .padding(.top, 8)
-                    .padding(.bottom, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
                     .background(GeometryReader { geometry in
                         Color.clear.preference(key: SheetHeightKey.self, value: geometry.size.height)
                     })
+                Spacer(minLength: 0)
+            } else {
+                if showsPinnedHeading {
+                    ComposerHeading(isFailure: model.stage == .failure, theme: theme)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 8)
+                        .padding(.bottom, 8)
+                        .background(GeometryReader { geometry in
+                            Color.clear.preference(key: SheetHeadingHeightKey.self, value: geometry.size.height)
+                        })
+                }
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        content(proxy: proxy)
+                            .padding(.horizontal, 24)
+                            .padding(.top, showsPinnedHeading ? 12 : 8)
+                            .padding(.bottom, 16)
+                            .background(GeometryReader { geometry in
+                                Color.clear.preference(key: SheetHeightKey.self, value: geometry.size.height)
+                            })
+                    }
+                }
             }
         }
-        .onPreferenceChange(SheetHeightKey.self) { height in onHeightChange(height) }
+        .onPreferenceChange(SheetHeightKey.self) { height in
+            bodyHeight = height
+            onHeightChange(height + (showsPinnedHeading ? headingHeight : 0))
+        }
+        .onPreferenceChange(SheetHeadingHeightKey.self) { height in
+            headingHeight = height
+            if showsPinnedHeading, bodyHeight > 0 { onHeightChange(height + bodyHeight) }
+        }
         .foregroundColor(Color(theme.onSurface))
         .ignoresSafeArea()
     }
@@ -33,6 +71,8 @@ struct SheetRootView: View {
         switch (model.stage, model.screen) {
         case (.success, _):
             SuccessView(theme: theme)
+        case (.upvoted, _):
+            SimilarUpvotedView(theme: theme)
         case (_, .signIn):
             if let signIn = model.signIn {
                 SignInSheetView(model: signIn, theme: theme)
@@ -48,6 +88,78 @@ struct SheetRootView: View {
 private struct SheetHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct SheetHeadingHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// The failure banner (state 8) and "What could we improve here?", kept above the scrolling part.
+struct ComposerHeading: View {
+    let isFailure: Bool
+    let theme: PintivTheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if isFailure { FailureBanner(theme: theme) }
+            Text(PintivStrings.composerTitle)
+                .font(.title2)
+                .foregroundColor(Color(theme.onSurface))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("pintiv.composer.title")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: The lowered sheet (frame 8)
+
+/// The sheet lowered to a bar: "Your feedback", one line of what's typed, and Continue. The whole
+/// bar is one button (VoiceOver reads it as one) that brings the full sheet back.
+struct LoweredSheetBar: View {
+    @ObservedObject var model: ComposerModel
+    let theme: PintivTheme
+
+    var body: some View {
+        let preview = model.loweredPreview
+        Button(action: { model.restore() }) {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ComposerSheetStrings.barTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(Color(theme.onSurface))
+                    if !preview.isEmpty {
+                        Text(preview)
+                            .font(.subheadline)
+                            .foregroundColor(Color(theme.onSurfaceVariant))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(ComposerSheetStrings.continueTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(Color(theme.onPrimary))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 20)
+                    .frame(minHeight: 40)
+                    .background(Capsule().fill(Color(theme.primary)))
+            }
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(preview.isEmpty ? ComposerSheetStrings.barTitle
+                            : "\(ComposerSheetStrings.barTitle), \(preview)")
+        .accessibilityHint(ComposerSheetStrings.barHint)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text(ComposerSheetStrings.continueTitle)) { model.restore() }
+        .accessibilityIdentifier("pintiv.composer.lowered")
+    }
 }
 
 // MARK: The composer
@@ -66,15 +178,22 @@ struct ComposerView: View {
     private var isFailure: Bool { model.stage == .failure }
     private var showsThumbnail: Bool { model.isExpanded && model.hasScreenshot }
 
+    /// Whether the sheet shows the composer (rather than success, upvoted or sign-in): its heading
+    /// is then pinned above the scrolling part by `SheetRootView`.
+    @MainActor
+    static func showsComposer(_ model: ComposerModel) -> Bool {
+        switch (model.stage, model.screen) {
+        case (.success, _), (.upvoted, _), (_, .signIn): return false
+        default: return true
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            if isFailure { FailureBanner(theme: theme) }
-            Text(PintivStrings.composerTitle)
-                .font(.title2)
-                .foregroundColor(Color(theme.onSurface))
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
             screenshotAndComment
+            if model.stage == .editing && !model.similarItems.isEmpty {
+                SimilarCard(model: model, theme: theme)
+            }
             if model.isExpanded && !isFailure {
                 typeChips
                 getUpdatesRow
@@ -86,6 +205,10 @@ struct ComposerView: View {
                     .foregroundColor(Color(theme.onSurfaceVariant))
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("pintiv.composer.footer")
+            }
+            if model.showsPoweredBy {
+                PoweredByFooter(theme: theme)
+                    .padding(.top, -8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -110,10 +233,25 @@ struct ComposerView: View {
     private var screenshotAndComment: some View {
         HStack(alignment: .top, spacing: 16) {
             if showsThumbnail, let screenshot = model.screenshot {
-                Thumbnail(image: screenshot.paintedImage, pin: model.pin, theme: theme, onTap: onReview)
+                VStack(spacing: 4) {
+                    Thumbnail(image: screenshot.paintedImage, pin: model.pin, theme: theme, onTap: onReview)
+                    removeScreenshotButton
+                }
             }
             commentField
         }
+    }
+
+    /// "Remove" under the thumbnail (every mode, frame 6b): sends without the screenshot.
+    private var removeScreenshotButton: some View {
+        Button(action: { model.removeScreenshotFromComposer() }) {
+            RemoveScreenshotLabel(theme: theme)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(model.isSending || model.isFinished)
+        .accessibilityLabel(PintivStrings.removeScreenshot)
+        .accessibilityHint(PintivStrings.removeScreenshotHint)
+        .accessibilityIdentifier("pintiv.composer.removeScreenshot")
     }
 
     private var commentHeight: CGFloat {
@@ -138,7 +276,7 @@ struct ComposerView: View {
                 .pintivHidesEditorBackground()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8)
-                .disabled(model.isSending || model.stage == .success)
+                .disabled(model.isSending || model.isFinished)
                 .accessibilityLabel(PintivStrings.commentLabel)
                 .accessibilityHint(model.comment.isEmpty ? "\(PintivStrings.commentHint) \(PintivStrings.commentPlaceholder)" : "")
                 .accessibilityValue(model.comment.count >= ComposerModel.commentLimit - 200
@@ -269,6 +407,20 @@ private enum CommentAnchor {
     static let id = "pintiv.comment"
 }
 
+/// "Remove" under the thumbnail (6b): the word sits directly under "Review"; the rest of the
+/// 44 pt tap area is below it, not around it.
+struct RemoveScreenshotLabel: View {
+    let theme: PintivTheme
+
+    var body: some View {
+        Text(PintivStrings.removeScreenshotShort)
+            .font(.caption.weight(.semibold))
+            .foregroundColor(Color(theme.readablePrimary))
+            .frame(minWidth: Thumbnail.width, minHeight: 44, alignment: .top)
+            .contentShape(Rectangle())
+    }
+}
+
 /// The screenshot's thumbnail with its pin, and "Review" under it.
 struct Thumbnail: View {
     let image: UIImage
@@ -298,7 +450,7 @@ struct Thumbnail: View {
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(theme.outlineVariant), lineWidth: 1))
                 Text(PintivStrings.review)
                     .font(.caption.weight(.semibold))
-                    .foregroundColor(Color(theme.primary))
+                    .foregroundColor(Color(theme.readablePrimary))
             }
             .contentShape(Rectangle())
         }
@@ -477,6 +629,32 @@ enum PintivTextViewAppearance {
 
 // MARK: The sheet's container
 
+/// The sheet's handle for VoiceOver: "Lower" and "Expand" as custom actions, and the swipe up or
+/// down of an adjustable element doing the same.
+final class SheetHandleView: UIView {
+    var onLower: (() -> Bool)?
+    var onExpand: (() -> Bool)?
+
+    /// Shows the handle to VoiceOver with the action that applies now (`lowered`: Expand; else
+    /// Lower), or hides it when the sheet can't be lowered.
+    func configure(canLower: Bool, isLowered: Bool) {
+        let active = canLower || isLowered
+        isAccessibilityElement = active
+        guard active else {
+            accessibilityCustomActions = nil
+            return
+        }
+        let action = isLowered
+            ? UIAccessibilityCustomAction(name: ComposerSheetStrings.expand) { [weak self] _ in self?.onExpand?() ?? false }
+            : UIAccessibilityCustomAction(name: ComposerSheetStrings.lower) { [weak self] _ in self?.onLower?() ?? false }
+        accessibilityCustomActions = [action]
+    }
+
+    override func accessibilityIncrement() { _ = onExpand?() }
+
+    override func accessibilityDecrement() { _ = onLower?() }
+}
+
 /// The bottom sheet: a rounded surface with a grabber, hosting `SheetRootView`. The overlay sizes
 /// it to its content and lifts it with the keyboard.
 final class SheetContainerView: UIView {
@@ -484,6 +662,9 @@ final class SheetContainerView: UIView {
     static let grabberArea: CGFloat = 24
 
     private let grabber = UIView()
+    /// The top band around the grabber: what VoiceOver reads as the handle, with "Lower" or
+    /// "Expand" when the sheet can be lowered (frame 8). Hidden from VoiceOver otherwise.
+    let handle = SheetHandleView()
     private(set) var host: UIHostingController<SheetRootView>?
     /// Space kept free at the bottom of the content (the home indicator, when no keyboard).
     var bottomInset: CGFloat = 0 {
@@ -502,6 +683,12 @@ final class SheetContainerView: UIView {
         grabber.backgroundColor = theme.onSurfaceVariant.withAlphaComponent(0.4)
         grabber.layer.cornerRadius = 2
         grabber.isAccessibilityElement = false
+        grabber.isUserInteractionEnabled = false
+        handle.isAccessibilityElement = false
+        handle.accessibilityLabel = ComposerSheetStrings.handleLabel
+        handle.accessibilityTraits = [.adjustable]
+        handle.accessibilityIdentifier = "pintiv.sheet.handle"
+        addSubview(handle)
         addSubview(grabber)
         accessibilityViewIsModal = false
         accessibilityIdentifier = "pintiv.sheet"
@@ -539,6 +726,7 @@ final class SheetContainerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         grabber.frame = CGRect(x: bounds.midX - 16, y: 10, width: 32, height: 4)
+        handle.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Self.grabberArea)
         host?.view.frame = CGRect(x: 0, y: Self.grabberArea, width: bounds.width,
                                   height: max(0, bounds.height - Self.grabberArea - bottomInset))
     }

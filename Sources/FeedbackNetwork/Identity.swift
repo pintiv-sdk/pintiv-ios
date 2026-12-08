@@ -36,6 +36,43 @@ package final class IdentityStore: @unchecked Sendable {
         if value != nil && kept == nil { PintivNetLog.debug("identify: token ignored (not a JWT)") }
     }
 
+    /// Whether the identity token's payload says `tester: true` (pins on the screen) and its
+    /// `exp` hasn't passed at `now` (the network's clock). Read, not verified: it only decides
+    /// whether pin mode shows the pins UI. The server enforces `features.pins: testers` itself:
+    /// it serves the pins routes only with a verified token whose `tester` claim is JSON `true`
+    /// (it can't see TestFlight, debug or internal builds), and answers `403`
+    /// `feedback_disabled` otherwise. False without a token or for any payload it can't read.
+    /// Never logged.
+    package func isTester(now: Date) -> Bool {
+        identityToken.map { IdentityStore.isTesterToken($0, now: now) } ?? false
+    }
+
+    /// The longest payload part read (a token is at most `maxTokenLength` anyway).
+    static let maxPayloadLength = 6144
+
+    /// `tester == true` (a JSON boolean) in a JWT's payload (its base64url JSON), and, when `now`
+    /// is given, an `exp` that hasn't passed (a non-numeric `exp` counts as passed); false for
+    /// anything else.
+    package static func isTesterToken(_ token: String, now: Date? = nil) -> Bool {
+        guard token.utf8.count <= maxTokenLength else { return false }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[1].isEmpty, parts[1].utf8.count <= maxPayloadLength else { return false }
+        var base64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder == 1 { return false }
+        if remainder > 0 { base64 += String(repeating: "=", count: 4 - remainder) }
+        guard let data = Data(base64Encoded: base64),
+              let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tester = payload["tester"] as? NSNumber,
+              CFGetTypeID(tester) == CFBooleanGetTypeID(), tester.boolValue else { return false }
+        if let now, let exp = payload["exp"] {
+            guard let seconds = exp as? NSNumber, CFGetTypeID(seconds) != CFBooleanGetTypeID(),
+                  seconds.doubleValue.isFinite,
+                  now.timeIntervalSince1970 < seconds.doubleValue else { return false }
+        }
+        return true
+    }
+
     package static func isPlausibleJWT(_ value: String) -> Bool {
         guard !value.isEmpty, value.count <= maxTokenLength else { return false }
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)

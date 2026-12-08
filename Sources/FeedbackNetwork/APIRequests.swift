@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.2.0"
+    package static let version = "0.3.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -54,6 +54,31 @@ package struct InstallReport: Sendable, Equatable {
         ]
         if let appId { headers[InstallReport.appIdHeader] = appId }
         return headers
+    }
+}
+
+/// The kind of build the SDK runs in, sent as `X-Pintiv-Build` on the in-app features' routes (pins,
+/// threads, replies, upvotes, similar, My feedback and seen: the ones the spec gives the header; the
+/// server uses it for features set to `testers`). Nothing about the device, the user or the app beyond it.
+package enum BuildKind: String, Sendable, Equatable, CaseIterable {
+    /// The SDK compiled with `DEBUG`.
+    case debug
+    /// A TestFlight install (the sandbox App Store receipt).
+    case testflight
+    /// An internal build: the app configured pintiv's staging host.
+    case `internal`
+    /// Anything else: an App Store install.
+    case store
+
+    package static let headerName = "X-Pintiv-Build"
+
+    /// The kind from what the SDK detects; when several hold, debug wins over TestFlight, and
+    /// TestFlight over internal.
+    package static func detect(isDebugBuild: Bool, isTestFlight: Bool, isInternalBuild: Bool) -> BuildKind {
+        if isDebugBuild { return .debug }
+        if isTestFlight { return .testflight }
+        if isInternalBuild { return .internal }
+        return .store
     }
 }
 
@@ -113,7 +138,11 @@ package struct APIBase: Sendable, Equatable {
         components.host = host
         components.port = port
         components.path = path
-        if !query.isEmpty { components.queryItems = query }
+        if !query.isEmpty {
+            components.queryItems = query
+            // `URLComponents` leaves `+` as is, which servers read as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components.url
     }
 }
@@ -131,14 +160,17 @@ package struct RequestCredentials: Sendable, Equatable {
     /// there, even if the app switches hosts meanwhile, so a session or key never reaches an API
     /// it wasn't read for. Nil (tests) means the transport's current base.
     package var base: APIBase?
+    /// The kind of build (`X-Pintiv-Build`), read with the rest.
+    package var build: BuildKind
 
     package init(projectKey: String, installId: String, identityToken: String? = nil, sessionToken: String? = nil,
-                 base: APIBase? = nil) {
+                 base: APIBase? = nil, build: BuildKind = .store) {
         self.projectKey = projectKey
         self.installId = installId
         self.identityToken = identityToken
         self.sessionToken = sessionToken
         self.base = base
+        self.build = build
     }
 
     /// Where this project's session, config and draft are kept for `base` (production when nil).
@@ -153,7 +185,19 @@ package struct APIRequest: Sendable, Equatable {
     package enum Method: String, Sendable {
         case get = "GET"
         case post = "POST"
+        case put = "PUT"
         case delete = "DELETE"
+    }
+
+    /// One query parameter, kept as plain values (percent-encoded when the URL is made).
+    package struct QueryItem: Sendable, Equatable {
+        package var name: String
+        package var value: String
+
+        package init(name: String, value: String) {
+            self.name = name
+            self.value = value
+        }
     }
 
     /// The spec's `operationId`, for the contract test and debug logs.
@@ -164,9 +208,16 @@ package struct APIRequest: Sendable, Equatable {
     package var body: Data?
     /// The API it goes to (its credentials' base); nil for the transport's current base.
     package var base: APIBase? = nil
+    /// The query, in order (empty for every route but `GET /v1/sdk/pins`).
+    package var query: [QueryItem] = []
+    /// The largest body the transport reads for it (the API's answers are small; a page of pins
+    /// or a thread can be bigger). At most `HTTPTransport.largestResponseBytes`.
+    package var maxResponseBytes: Int = HTTPTransport.maxResponseBytes
 
     package func urlRequest(base: APIBase) -> URLRequest? {
-        guard let url = base.url(path: path) else { return nil }
+        guard let url = base.url(path: path, query: query.map { URLQueryItem(name: $0.name, value: $0.value) }) else {
+            return nil
+        }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
                                  timeoutInterval: HTTPTransport.requestTimeout)
         request.httpMethod = method.rawValue
@@ -187,6 +238,7 @@ package enum WebSignInProvider: String, Sendable, CaseIterable {
 package enum APIRequests {
     static let jsonType = "application/json"
 
+    /// The headers every request carries.
     private static func baseHeaders(_ credentials: RequestCredentials) -> [String: String] {
         [
             "X-Project-Key": credentials.projectKey,
@@ -266,6 +318,108 @@ package enum APIRequests {
             URLQueryItem(name: "codeChallenge", value: codeChallenge),
             URLQueryItem(name: "codeChallengeMethod", value: "S256"),
         ])
+    }
+
+    // MARK: Pins
+
+    /// The most values one comma-separated filter carries (the spec's 50).
+    static let maxFilterValues = 50
+    static let maxFilterValueLength = 64
+    /// The largest page of pins read (200 pins with previews and anchors).
+    package static let maxPinsResponseBytes = 512 * 1024
+    /// The largest thread read (100 replies of up to 2,000 characters).
+    package static let maxThreadResponseBytes = 1024 * 1024
+
+    /// The headers of the in-app features' routes (pins, threads, replies, upvotes, similar, My
+    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes only, and the identity
+    /// token and the session when the SDK has them, so the server can tell `mine` and the author.
+    static func pinsHeaders(_ credentials: RequestCredentials) -> [String: String] {
+        var headers = baseHeaders(credentials)
+        headers[BuildKind.headerName] = credentials.build.rawValue
+        if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
+        if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
+        return headers
+    }
+
+    /// A feedback ID that can sit in a path as is (letters, digits, `-` and `_`, at most 64), else nil.
+    package static func validFeedbackId(_ id: String) -> String? {
+        let scalars = id.unicodeScalars
+        guard !scalars.isEmpty, scalars.count <= 64 else { return nil }
+        let allowed = scalars.allSatisfy {
+            ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || $0 == "-" || $0 == "_"
+        }
+        return allowed ? id : nil
+    }
+
+    /// A filter's values, comma-joined: empty, over-long and comma-holding values dropped, the
+    /// first 50 kept, duplicates once. Nil when none is left (the parameter is left out).
+    /// `pins(_:query:)` refuses a filter whose values were all dropped rather than widen it.
+    static func joinedFilter(_ values: [String]) -> String? {
+        var seen = Set<String>()
+        var kept: [String] = []
+        for value in values where !value.isEmpty && value.unicodeScalars.count <= maxFilterValueLength
+            && !value.contains(",") && !seen.contains(value) {
+            seen.insert(value)
+            kept.append(value)
+            if kept.count == maxFilterValues { break }
+        }
+        return kept.isEmpty ? nil : kept.joined(separator: ",")
+    }
+
+    /// `GET /v1/sdk/pins` (nil for an empty screen name: the route needs one; nil too when the
+    /// caller filtered on versions or statuses and every value was dropped, because leaving the
+    /// parameter out would ask for all of them instead).
+    package static func pins(_ credentials: RequestCredentials, query: PinsQuery) -> APIRequest? {
+        let screen = DeviceInfo.prefix(query.screen, scalars: SubmissionBuilder.maxScreenIdLength)
+        guard !screen.isEmpty else { return nil }
+        let versions = joinedFilter(query.versions)
+        let statuses = joinedFilter(query.statusIds)
+        // Empty strings alone are no filter (all); anything else that was all dropped is refused.
+        if versions == nil, query.versions.contains(where: { !$0.isEmpty }) { return nil }
+        if statuses == nil, query.statusIds.contains(where: { !$0.isEmpty }) { return nil }
+        var items = [APIRequest.QueryItem(name: "screen", value: screen),
+                     APIRequest.QueryItem(name: "scope", value: query.scope.rawValue)]
+        if let versions { items.append(.init(name: "versions", value: versions)) }
+        items.append(.init(name: "since", value: query.since.rawValue))
+        if let statuses { items.append(.init(name: "status", value: statuses)) }
+        let allTypes: [FeedbackType] = [.idea, .problem]
+        let types = allTypes.filter(query.types.contains).map(\.rawValue)
+        if !types.isEmpty, types.count < allTypes.count {
+            items.append(.init(name: "type", value: types.joined(separator: ",")))
+        }
+        return APIRequest(operationId: "getSdkPins", method: .get, path: "/v1/sdk/pins", headers: pinsHeaders(credentials),
+                          body: nil, base: credentials.base, query: items, maxResponseBytes: maxPinsResponseBytes)
+    }
+
+    /// `GET /v1/sdk/feedback/{id}/thread` (nil for an ID that can't sit in a path).
+    package static func thread(_ credentials: RequestCredentials, feedbackId: String) -> APIRequest? {
+        guard let id = validFeedbackId(feedbackId) else { return nil }
+        return APIRequest(operationId: "getSdkThread", method: .get, path: "/v1/sdk/feedback/\(id)/thread",
+                          headers: pinsHeaders(credentials), body: nil, base: credentials.base,
+                          maxResponseBytes: maxThreadResponseBytes)
+    }
+
+    /// `POST /v1/sdk/feedback/{id}/replies` (nil for a bad ID, or a text that is empty once
+    /// trimmed or over 2,000 code points).
+    package static func reply(_ credentials: RequestCredentials, feedbackId: String, text: String) -> APIRequest? {
+        guard let id = validFeedbackId(feedbackId) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= PinThread.maxReplyLength,
+              let body = try? JSONSerialization.data(withJSONObject: ["text": trimmed], options: [.sortedKeys]) else {
+            return nil
+        }
+        var headers = pinsHeaders(credentials)
+        headers["Content-Type"] = jsonType
+        return APIRequest(operationId: "createSdkReply", method: .post, path: "/v1/sdk/feedback/\(id)/replies",
+                          headers: headers, body: body, base: credentials.base)
+    }
+
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote` (nil for a bad ID).
+    package static func upvote(_ credentials: RequestCredentials, feedbackId: String, on: Bool) -> APIRequest? {
+        guard let id = validFeedbackId(feedbackId) else { return nil }
+        return APIRequest(operationId: on ? "putSdkUpvote" : "deleteSdkUpvote", method: on ? .put : .delete,
+                          path: "/v1/sdk/feedback/\(id)/upvote", headers: pinsHeaders(credentials), body: nil,
+                          base: credentials.base)
     }
 
     private static func jsonRequest(_ operationId: String, path: String, _ credentials: RequestCredentials,

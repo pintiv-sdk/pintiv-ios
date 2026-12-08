@@ -105,7 +105,7 @@ class FloatingButtonViewController: UIViewController {
     private var isDragging = false
 
     /// `relativeCenter`: where the button starts, as a fraction of the safe area (snapped to the
-    /// nearest edge). The pick-a-screen pin reuses this look without dragging.
+    /// nearest edge). The pick-a-screen pin reuses this look with its own placement and dragging.
     init(theme: PintivTheme, relativeCenter: CGPoint = CGPoint(x: 1, y: 0.7), allowsDragging: Bool = true) {
         self.theme = theme
         self.relativeCenter = relativeCenter
@@ -186,12 +186,16 @@ class FloatingButtonViewController: UIViewController {
         }
     }
 
-    private var safeArea: CGRect { view.bounds.inset(by: view.safeAreaInsets) }
+    var safeArea: CGRect { view.bounds.inset(by: view.safeAreaInsets) }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        layoutButton(in: safeArea)
+    }
+
+    /// Places the button in `area` on every layout pass (the pick-a-screen pin places its own).
+    func layoutButton(in area: CGRect) {
         guard !isDragging else { return }
-        let area = safeArea
         let point = CGPoint(x: area.minX + relativeCenter.x * area.width, y: area.minY + relativeCenter.y * area.height)
         button.center = FloatingButtonGeometry.snappedCenter(for: point, in: area)
     }

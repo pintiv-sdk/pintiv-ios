@@ -20,6 +20,9 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
     private weak var scene: UIWindowScene?
     /// The link's view controller while it is up.
     private weak var linkController: UIViewController?
+    /// My feedback's sheet while it is up, and what its closing calls.
+    private weak var myFeedbackController: UIViewController?
+    private var onMyFeedbackFinish: (@MainActor () -> Void)?
     /// Makes the link's view controller: a Safari view. The hosted tests give a plain one (a real
     /// Safari view makes the system's Safari service write its website data in the app's
     /// container, which the no-disk-write tests would see).
@@ -91,7 +94,8 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         // the window goes at once instead.
         if animated, let sheet, sheet.presentingViewController != nil, !sheet.isBeingDismissed, !sheet.isBeingPresented {
             sheet.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self, weak window] in
-                guard let self, let window, self.chooserWindow === window, self.onLinkFinish == nil else { return }
+                guard let self, let window, self.chooserWindow === window, self.onLinkFinish == nil,
+                      self.onMyFeedbackFinish == nil else { return }
                 self.removeChooserWindow()
             }
         } else {
@@ -126,18 +130,108 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         return true
     }
 
-    func showPin(theme: PintivTheme, onTap: @escaping @MainActor () -> Void,
-                 onCancel: @escaping @MainActor () -> Void) -> Bool {
-        guard let scene = scene ?? PintivCapture.preferredScene() else { return false }
+    func showMyFeedback(_ model: MyFeedbackModel, theme: PintivTheme, showsPoweredBy: Bool,
+                        onFinish: @escaping @MainActor () -> Void) -> Bool {
+        guard let window = chooserWindow, let root = window.rootViewController else { return false }
+        onDismiss = nil
+        onMyFeedbackFinish = onFinish
+        let controller = MyFeedbackSheetController(model: model, theme: theme, showsPoweredBy: showsPoweredBy)
+        controller.onDone = { [weak self, weak controller] in
+            guard let self, let controller, self.myFeedbackController === controller else { return }
+            if controller.presentingViewController != nil, !controller.isBeingDismissed, !controller.isBeingPresented {
+                controller.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
+                    self?.myFeedbackFinished()
+                }
+            } else {
+                self.myFeedbackFinished()
+            }
+        }
+        controller.modalPresentationStyle = .pageSheet
+        if let presentation = controller.sheetPresentationController {
+            // Frame 5: half height, and up to full by a drag or when a thread opens. At the
+            // accessibility text sizes it opens full.
+            presentation.prefersGrabberVisible = true
+            presentation.detents = [.medium(), .large()]
+            presentation.selectedDetentIdentifier = window.traitCollection.preferredContentSizeCategory
+                .isAccessibilityCategory ? .large : .medium
+            presentation.prefersScrollingExpandsWhenScrolledToEdge = false
+        }
+        myFeedbackController = controller
+        // `controller` is held strongly here: nothing else keeps it until it is presented.
+        let present = { [weak self, weak root] in
+            guard let self, self.onMyFeedbackFinish != nil else { return }
+            guard let root, root.view.window != nil, root.presentedViewController == nil else {
+                // It can't be shown: close, rather than leave a window that holds every touch.
+                PintivUILog.debug("my feedback couldn't be presented; closing")
+                self.myFeedbackFinished()
+                return
+            }
+            root.present(controller, animated: !UIAccessibility.isReduceMotionEnabled)
+            controller.presentationController?.delegate = self
+        }
+        if let sheet, sheet.presentingViewController != nil, !sheet.isBeingDismissed {
+            sheet.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { present() }
+        } else {
+            present()
+        }
+        return true
+    }
+
+    func showPin(position: PickScreenPosition, showsHint: Bool, theme: PintivTheme,
+                 onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
+                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool {
+        showPin(position: position, showsHint: showsHint, entrance: .none, theme: theme,
+                onTap: onTap, onCancel: onCancel, onMoved: onMoved)
+    }
+
+    func chooserOptionIconFrame(_ index: Int) -> CGRect? {
+        (sheet as? ChooserSheetController)?.iconFrame(forOption: index)
+    }
+
+    /// Whether the pin can go in a scene in `state`: any connected one (not `.unattached`).
+    nonisolated static func canShowPin(in state: UIScene.ActivationState) -> Bool {
+        state != .unattached
+    }
+
+    /// `pointOut`: the pin goes in the scene on show now, not the scene of an earlier chooser.
+    func usePinScene(_ scene: UIWindowScene?) {
+        self.scene = scene
+    }
+
+    var isPinArriving: Bool {
+        (pinWindow?.rootViewController as? PickScreenViewController)?.isArriving ?? false
+    }
+
+    func showPin(position: PickScreenPosition, showsHint: Bool, entrance: PickScreenEntrance, theme: PintivTheme,
+                 onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
+                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool {
+        showPin(position: position, hint: showsHint ? .navigate : .none, entrance: entrance, theme: theme,
+                onTap: onTap, onCancel: onCancel, onMoved: onMoved, onTourTipDone: {})
+    }
+
+    func showPin(position: PickScreenPosition, hint: PickScreenHintKind, entrance: PickScreenEntrance,
+                 theme: PintivTheme, onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
+                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void,
+                 onTourTipDone: @escaping @MainActor () -> Void) -> Bool {
+        // Any connected scene: the pin also comes back while the app is in the background (feedback
+        // opened from it closed as the app left), to be there when it returns. pointOut checks the
+        // foreground itself, as open() does, before it gets here.
+        guard let scene = scene ?? PintivCapture.preferredScene(), Self.canShowPin(in: scene.activationState) else {
+            return false
+        }
         hidePin()
         let window = PintivPassThroughWindow(windowScene: scene)
-        window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue - 1)
+        // While it flies in, above the chooser's sheet as it slides away; once it lands, back
+        // under pintiv's sheets.
+        window.windowLevel = PickScreenWindowLevel.initial(for: entrance)
         window.backgroundColor = .clear
         window.pintivExcludedFromCapture = true
         window.accessibilityIdentifier = "pintiv.pickScreenWindow"
-        let controller = PickScreenViewController(theme: theme)
+        let controller = PickScreenViewController(theme: theme, position: position, hintKind: hint, entrance: entrance)
+        controller.onTourTipDone = onTourTipDone
         controller.onTap = onTap
         controller.onCancel = onCancel
+        controller.onMoved = onMoved
         window.rootViewController = controller
         window.isHidden = false
         pinWindow = window
@@ -154,9 +248,11 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
     }
 
     func tearDownAll() {
+        scene = nil
         (sheet as? ChooserSheetController)?.onPick = nil
         onDismiss = nil
         onLinkFinish = nil
+        onMyFeedbackFinish = nil
         if let sheet, sheet.presentingViewController != nil { sheet.dismiss(animated: false) }
         removeChooserWindow()
         hidePin()
@@ -202,6 +298,13 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         removeChooserWindow()
         onLinkFinish()
     }
+
+    private func myFeedbackFinished() {
+        guard let onMyFeedbackFinish else { return }
+        self.onMyFeedbackFinish = nil
+        removeChooserWindow()
+        onMyFeedbackFinish()
+    }
 }
 
 extension EntryWindowPresenter: UISheetPresentationControllerDelegate, SFSafariViewControllerDelegate {
@@ -218,9 +321,12 @@ extension EntryWindowPresenter: UISheetPresentationControllerDelegate, SFSafariV
         MainActor.assumeIsolated {
             if let link = linkController, presentationController.presentedViewController === link {
                 linkFinished()
+            } else if let mine = myFeedbackController, presentationController.presentedViewController === mine {
+                myFeedbackFinished()
             } else if onDismiss != nil {
                 userClosedSheet(animated: false)
-            } else if presentationController.presentedViewController === sheet, onLinkFinish == nil {
+            } else if presentationController.presentedViewController === sheet, onLinkFinish == nil,
+                      onMyFeedbackFinish == nil {
                 // The sheet went while a pick was closing it: its window goes too.
                 removeChooserWindow()
             }
@@ -248,17 +354,22 @@ final class ChooserSheetController: UIHostingController<ChooserView> {
     var onCancel: (@MainActor () -> Void)?
     private let theme: PintivTheme
     private let heightBox: HeightBox
+    /// Each option's pin icon, in the hosting view's coordinates (SwiftUI's global space), as last
+    /// laid out.
+    private let iconFrames = IconFrames()
 
     init(content: ChooserContent, theme: PintivTheme) {
         self.theme = theme
         let box = HeightBox()
         heightBox = box
+        let frames = iconFrames
         var pick: ((Int) -> Void)?
         var cancel: (() -> Void)?
         var resize: ((CGFloat) -> Void)?
         super.init(rootView: ChooserView(content: content, theme: theme,
                                          onPick: { pick?($0) }, onCancel: { cancel?() },
-                                         onHeightChange: { resize?($0) }))
+                                         onHeightChange: { resize?($0) },
+                                         onIconFrames: { frames.frames = $0 }))
         pick = { [weak self] index in self?.onPick?(index) }
         cancel = { [weak self] in self?.onCancel?() }
         resize = { [weak self] height in
@@ -308,6 +419,18 @@ final class ChooserSheetController: UIHostingController<ChooserView> {
     private final class HeightBox {
         var height: CGFloat = 0
     }
+
+    private final class IconFrames {
+        var frames: [Int: CGRect] = [:]
+    }
+
+    /// The pin icon of the option at `index`, in the screen's coordinate space; nil when it isn't
+    /// laid out or the sheet isn't in a window.
+    func iconFrame(forOption index: Int) -> CGRect? {
+        guard let frame = iconFrames.frames[index], let window = view.window else { return nil }
+        let converted = view.convert(frame, to: window.screen.coordinateSpace)
+        return PickScreenFlight.isUsable(converted) ? converted : nil
+    }
 }
 
 /// The chooser's content (frame 46:2213): the title, the subtitle, one row per option and Cancel.
@@ -317,6 +440,8 @@ struct ChooserView: View {
     let onPick: (Int) -> Void
     let onCancel: () -> Void
     let onHeightChange: (CGFloat) -> Void
+    /// The options' pin icons, where the pin's flight starts.
+    var onIconFrames: ([Int: CGRect]) -> Void = { _ in }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -332,15 +457,27 @@ struct ChooserView: View {
                     .foregroundColor(Color(theme.onSurfaceVariant))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
+                // Frame 6's order: Point out something, My feedback, Explore ideas.
                 VStack(spacing: 12) {
-                    ForEach(Array(content.rows.enumerated()), id: \.offset) { index, row in
-                        Button { onPick(index) } label: { ChooserRowView(row: row, theme: theme) }
-                            .buttonStyle(ChooserRowButtonStyle())
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(Text("\(row.title). \(row.subtitle)"))
-                            .accessibilityHint(Text(row.accessibilityHint))
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityIdentifier("pintiv.chooser.option.\(index)")
+                    ForEach(ChooserContent.slots(rows: content.rows, showsMyFeedback: content.myFeedback != nil),
+                            id: \.self) { slot in
+                        switch slot {
+                        case .option(let index):
+                            let row = content.rows[index]
+                            Button { onPick(index) } label: { ChooserRowView(row: row, theme: theme, option: index) }
+                                .buttonStyle(ChooserRowButtonStyle())
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text("\(row.title). \(row.subtitle)"))
+                                .accessibilityHint(Text(row.accessibilityHint))
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityIdentifier("pintiv.chooser.option.\(index)")
+                        case .myFeedback:
+                            if let myFeedback = content.myFeedback {
+                                MyFeedbackChooserOption(model: myFeedback, theme: theme) {
+                                    onPick(ChooserContent.myFeedbackPick)
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.top, 20)
@@ -369,6 +506,10 @@ struct ChooserView: View {
                 .accessibilityHint(Text(PintivStrings.chooserCloseHint))
                 .accessibilityIdentifier("pintiv.chooser.cancel")
                 .padding(.top, 12)
+                if content.showsPoweredBy {
+                    PoweredByFooter(theme: theme)
+                        .padding(.top, 4)
+                }
             }
             .padding(.horizontal, 24)
             .padding(.top, 28)
@@ -378,6 +519,7 @@ struct ChooserView: View {
             })
         }
         .onPreferenceChange(ChooserHeightKey.self) { height in onHeightChange(height) }
+        .onPreferenceChange(ChooserIconFramesKey.self) { frames in onIconFrames(frames) }
         .background(Color(theme.surface).ignoresSafeArea())
     }
 
@@ -395,12 +537,23 @@ private struct ChooserHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
+/// The options' pin icons in SwiftUI's global space, by option index.
+private struct ChooserIconFramesKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
 /// One option: its icon, title and subtitle, and a chevron (or the "open externally" arrow). At
 /// the accessibility text sizes the icon and the arrow go above the text, so the text keeps the
 /// row's whole width.
 struct ChooserRowView: View {
     let row: ChooserContent.Row
     let theme: PintivTheme
+    /// The server option this row shows (its pin icon's frame is reported for the flight); nil
+    /// for My feedback.
+    var option: Int?
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.displayScale) private var displayScale
     @ScaledMetric(relativeTo: .body) private var scaledIconSize: CGFloat = 44
@@ -415,6 +568,7 @@ struct ChooserRowView: View {
                     HStack {
                         icon
                         Spacer(minLength: 8)
+                        if let pill = row.replyPill { ReplyPill(text: pill, theme: theme) }
                         arrow
                     }
                     texts
@@ -423,6 +577,7 @@ struct ChooserRowView: View {
                 HStack(alignment: .center, spacing: 16) {
                     icon
                     texts
+                    if let pill = row.replyPill { ReplyPill(text: pill, theme: theme) }
                     arrow
                 }
             }
@@ -462,9 +617,17 @@ struct ChooserRowView: View {
                 Image(systemName: "lightbulb")
                     .font(.system(size: iconSize * 0.42, weight: .medium))
                     .foregroundColor(Color(glyph))
+            case .myFeedback:
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: iconSize * 0.36, weight: .medium))
+                    .foregroundColor(Color(glyph))
             }
         }
         .frame(width: iconSize, height: iconSize)
+        .background(GeometryReader { geometry in
+            Color.clear.preference(key: ChooserIconFramesKey.self,
+                                   value: option.map { row.icon == .pin ? [$0: geometry.frame(in: .global)] : [:] } ?? [:])
+        })
         .accessibilityHidden(true)
     }
 
@@ -496,160 +659,9 @@ private struct ChooserRowButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: The pick-a-screen pin (frame 47:1931)
+// The pick-a-screen pin, its × and its hint: PickScreenViews.swift.
 
-/// pintiv's pin (the floating button's look) and its hint bubble, in a pass-through window: every
-/// touch outside them reaches the app. Tapping the pin captures the screen on show; ✕ removes it.
-final class PickScreenViewController: FloatingButtonViewController {
-    var onTap: (@MainActor () -> Void)?
-    var onCancel: (@MainActor () -> Void)?
-    let hint = PickScreenHintView()
-
-    init(theme: PintivTheme) {
-        super.init(theme: theme, relativeCenter: CGPoint(x: 1, y: 0.82), allowsDragging: false)
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.maximumContentSizeCategory = .accessibilityExtraLarge
-        button.accessibilityLabel = PintivStrings.pickScreenPin
-        button.accessibilityHint = PintivStrings.pickScreenPinHint
-        button.largeContentTitle = PintivStrings.pickScreenPin
-        button.accessibilityIdentifier = "pintiv.pickScreen.pin"
-        hint.configure(theme: theme)
-        hint.closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        view.addSubview(hint)
-    }
-
-    override func didTap() { onTap?() }
-
-    @objc private func closeTapped() { onCancel?() }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        let area = view.bounds.inset(by: view.safeAreaInsets).insetBy(dx: 16, dy: 0)
-        let width = min(PickScreenHintView.maxWidth, max(120, area.width))
-        let size = hint.systemLayoutSizeFitting(CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
-                                                withHorizontalFittingPriority: .fittingSizeLevel,
-                                                verticalFittingPriority: .fittingSizeLevel)
-        let hintWidth = min(width, ceil(size.width))
-        let hintHeight = ceil(hint.systemLayoutSizeFitting(CGSize(width: hintWidth, height: 0),
-                                                           withHorizontalFittingPriority: .required,
-                                                           verticalFittingPriority: .fittingSizeLevel).height)
-        let maxX = min(button.frame.maxX, area.maxX)
-        let x = max(area.minX, maxX - hintWidth)
-        let y = max(view.safeAreaInsets.top, button.frame.minY - PickScreenHintView.pointerHeight - 4 - hintHeight)
-        hint.frame = CGRect(x: x, y: y, width: hintWidth, height: hintHeight + PickScreenHintView.pointerHeight)
-        hint.pointerCenterX = button.frame.midX - x
-    }
-}
-
-/// The hint bubble: "Go to the screen you mean, then tap here", ✕, and a pointer to the pin.
-final class PickScreenHintView: UIView {
-    static let maxWidth: CGFloat = 260
-    static let pointerHeight: CGFloat = 8
-
-    let label = UILabel()
-    let closeButton = WideTapButton(type: .custom)
-    private let bubble = UIView()
-    private let pointer = CAShapeLayer()
-    private var theme = PintivTheme.default
-    var pointerCenterX: CGFloat = 0 { didSet { setNeedsLayout() } }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        bubble.layer.cornerRadius = 12
-        bubble.layer.cornerCurve = .continuous
-        bubble.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(bubble)
-        layer.addSublayer(pointer)
-
-        label.text = PintivStrings.pickScreenHint
-        label.numberOfLines = 0
-        label.font = UIFontMetrics(forTextStyle: .subheadline)
-            .scaledFont(for: .systemFont(ofSize: 14, weight: .medium))
-        label.adjustsFontForContentSizeCategory = true
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.isAccessibilityElement = true
-        label.accessibilityIdentifier = "pintiv.pickScreen.hint"
-        bubble.addSubview(label)
-
-        closeButton.setTitle("✕", for: .normal)
-        closeButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        closeButton.layer.cornerRadius = 14
-        closeButton.accessibilityLabel = PintivStrings.pickScreenClose
-        closeButton.accessibilityHint = PintivStrings.pickScreenCloseHint
-        closeButton.accessibilityIdentifier = "pintiv.pickScreen.close"
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        bubble.addSubview(closeButton)
-
-        NSLayoutConstraint.activate([
-            bubble.topAnchor.constraint(equalTo: topAnchor),
-            bubble.leadingAnchor.constraint(equalTo: leadingAnchor),
-            bubble.trailingAnchor.constraint(equalTo: trailingAnchor),
-            bubble.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.pointerHeight),
-            label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 12),
-            label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -12),
-            label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 14),
-            closeButton.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
-            closeButton.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -10),
-            closeButton.centerYAnchor.constraint(equalTo: bubble.centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 28),
-            closeButton.heightAnchor.constraint(equalToConstant: 28),
-            bubble.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-        ])
-        accessibilityElements = [label, closeButton]
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
-
-    func configure(theme: PintivTheme) {
-        self.theme = theme
-        applyColors()
-    }
-
-    /// Hit-testing that ignores the pointer's empty corners: only the bubble takes touches.
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bubble.frame.contains(point)
-    }
-
-    override func systemLayoutSizeFitting(_ targetSize: CGSize, withHorizontalFittingPriority horizontal: UILayoutPriority,
-                                          verticalFittingPriority vertical: UILayoutPriority) -> CGSize {
-        // The bubble alone (the caller adds the pointer).
-        let size = bubble.systemLayoutSizeFitting(targetSize, withHorizontalFittingPriority: horizontal,
-                                                  verticalFittingPriority: vertical)
-        return size
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let x = min(max(pointerCenterX, 14 + 7), bounds.width - 14 - 7)
-        let top = bounds.height - Self.pointerHeight
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: x - 7, y: top))
-        path.addLine(to: CGPoint(x: x + 7, y: top))
-        path.addLine(to: CGPoint(x: x, y: bounds.height))
-        path.closeSubpath()
-        pointer.path = path
-    }
-
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        applyColors()
-    }
-
-    private func applyColors() {
-        bubble.backgroundColor = theme.inverseSurface
-        label.textColor = theme.onInverseSurface
-        closeButton.setTitleColor(theme.onInverseSurface, for: .normal)
-        closeButton.backgroundColor = theme.onInverseSurface.withAlphaComponent(0.16)
-        pointer.fillColor = theme.inverseSurface.resolvedColor(with: traitCollection).cgColor
-    }
-}
-
-/// A button whose tap area reaches 44 × 44 pt around a smaller drawing (the hint's ✕).
+/// A button whose tap area reaches 44 × 44 pt around a smaller drawing (the waiting pin's ×).
 final class WideTapButton: UIButton {
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         let dx = min(0, (bounds.width - 44) / 2), dy = min(0, (bounds.height - 44) / 2)

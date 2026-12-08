@@ -49,6 +49,8 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
     package static let resourceTimeout: TimeInterval = 60
     /// Responses larger than this are not read (the API's are a few hundred bytes).
     package static let maxResponseBytes = 64 * 1024
+    /// The most any request may ask to read (`APIRequest.maxResponseBytes`: the pins routes).
+    package static let largestResponseBytes = 1024 * 1024
 
     private let session: URLSession
     private let baseProvider: @Sendable () -> APIBase
@@ -100,14 +102,15 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
                 bytes.task.cancel()
                 return .failure(.network)
             }
-            if http.expectedContentLength > Int64(HTTPTransport.maxResponseBytes) {
+            let maxBytes = min(HTTPTransport.largestResponseBytes, max(0, request.maxResponseBytes))
+            if http.expectedContentLength > Int64(maxBytes) {
                 bytes.task.cancel()
                 return .failure(.network)
             }
             var data = Data()
             for try await byte in bytes {
                 data.append(byte)
-                if data.count > HTTPTransport.maxResponseBytes {
+                if data.count > maxBytes {
                     bytes.task.cancel()
                     return .failure(.network)
                 }

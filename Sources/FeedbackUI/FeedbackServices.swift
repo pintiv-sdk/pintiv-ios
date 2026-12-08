@@ -58,9 +58,32 @@ struct FeedbackServices {
     var signIn: SignInClient
     /// Drives the "Still sending…" and success timers (a fake clock in tests).
     var clock: PintivClock
+    /// Pins on the screen: the pins routes and the config's pins setup. Nil: pins stay off.
+    var pins: PinsClient? = nil
+    /// The features behind their own config level (drawing, similar feedback, My feedback, the screenshot prompt, shake and
+    /// the footer): their config and routes. Nil: every one stays off and the footer shows.
+    var features: FeaturesClient? = nil
 
     static var live: FeedbackServices {
         let network = NetworkBridge.network
-        return FeedbackServices(sending: network, signIn: network, clock: network.clock)
+        return FeedbackServices(sending: network, signIn: network, clock: network.clock, pins: network, features: network)
     }
 }
+
+/// What pin mode needs from the network. In the app it is `PintivNetwork`; tests give a fake.
+/// Every call is safe from any thread and never throws: failures come back as `APIFailure`.
+protocol PinsClient: AnyObject, Sendable {
+    /// The config's `features.pins` and `statuses`, and whether the identity token says
+    /// `tester: true`, from the cached config (`.off` without one).
+    func pinsSetup() -> PinsSetup
+    /// `GET /v1/sdk/pins`.
+    func pins(_ query: PinsQuery) async -> Result<PinsPage, APIFailure>
+    /// `GET /v1/sdk/feedback/{id}/thread`.
+    func thread(feedbackId: String) async -> Result<PinThread, APIFailure>
+    /// `POST /v1/sdk/feedback/{id}/replies`.
+    func reply(feedbackId: String, text: String) async -> Result<PinReply, APIFailure>
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote`.
+    func setUpvote(feedbackId: String, on: Bool) async -> Result<UpvoteState, APIFailure>
+}
+
+extension PintivNetwork: PinsClient {}

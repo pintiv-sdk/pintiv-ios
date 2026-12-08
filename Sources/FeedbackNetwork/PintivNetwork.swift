@@ -26,6 +26,7 @@ package final class PintivNetwork: @unchecked Sendable {
 
     private let lock = NSLock()
     private var projectKeyProvider: @Sendable () -> String? = { nil }
+    private var buildKindProvider: @Sendable () -> BuildKind = { .store }
     private var eventSink: (@Sendable (NetworkEvent) -> Void)?
     private var policy = RetryPolicy()
     /// Bumped by `reset()`: work that started before it drops its result.
@@ -69,6 +70,23 @@ package final class PintivNetwork: @unchecked Sendable {
         lock.lock()
         projectKeyProvider = provider
         lock.unlock()
+    }
+
+    /// What `X-Pintiv-Build` says (`.store` until set). Called for every request (the header goes on
+    /// the in-app features' routes only), from any
+    /// thread: it must be cheap and never block.
+    package func setBuildKindProvider(_ provider: @escaping @Sendable () -> BuildKind) {
+        lock.lock()
+        buildKindProvider = provider
+        lock.unlock()
+    }
+
+    /// The kind of build, as the provider says now.
+    package var buildKind: BuildKind {
+        lock.lock()
+        let provider = buildKindProvider
+        lock.unlock()
+        return provider()
     }
 
     package func setEventSink(_ sink: (@Sendable (NetworkEvent) -> Void)?) {
@@ -158,7 +176,7 @@ package final class PintivNetwork: @unchecked Sendable {
         return RequestCredentials(projectKey: key, installId: installIds.installId(for: base),
                                   identityToken: includeIdentity ? identity.identityToken : nil,
                                   sessionToken: includeSession ? sessions.token(projectKey: base.scope(projectKey: key)) : nil,
-                                  base: base)
+                                  base: base, build: buildKind)
     }
 
     /// Where a project's session, config and draft are kept for the current API: by project key
@@ -619,6 +637,7 @@ package final class PintivNetwork: @unchecked Sendable {
         // came from, even if the app switches hosts before it is sent.
         let key = projectKey
         let base = currentBase
+        let build = buildKind
         let scope = key.map { base.scope(projectKey: $0) }
         // Everything the next request could read changes under the same lock that bumps the
         // generation: a send that starts after it finds no draft, no identity or context, no
@@ -658,7 +677,7 @@ package final class PintivNetwork: @unchecked Sendable {
             sessions.removeAll(ifEpoch: epoch)
             guard let token else { return }
             let credentials = RequestCredentials(projectKey: key, installId: revokeInstallId, sessionToken: token,
-                                                 base: base)
+                                                 base: base, build: build)
             if let request = APIRequests.deleteSession(credentials) { _ = await transport.send(request) }
         }
     }

@@ -52,6 +52,11 @@ package struct Draft: Sendable, Equatable {
     package var touchedAt: Date
     package var comment: String = ""
     package var pin: DraftPin?
+    /// What the pin points at (pins on: recorded at drop), sent as `meta.anchor` with the pin.
+    package var anchor: PinAnchor?
+    /// The drawing's marks, sent as `meta.annotations` with the screenshot only. "Hide" is
+    /// never here: it is painted into `screenshot`.
+    package var annotations: [DrawAnnotation] = []
     package var type: FeedbackType?
     /// The masked JPEG. Nil for a text-only draft.
     package var screenshot: Data?
@@ -69,7 +74,8 @@ package struct Draft: Sendable, Equatable {
 
     /// Whether the content the user can change differs.
     func sameContent(as other: Draft) -> Bool {
-        comment == other.comment && pin == other.pin && type == other.type && screenshot == other.screenshot
+        comment == other.comment && pin == other.pin && anchor == other.anchor && annotations == other.annotations
+            && type == other.type && screenshot == other.screenshot
             && capture == other.capture && screenId == other.screenId && contactEmail == other.contactEmail
     }
 }
