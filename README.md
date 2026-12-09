@@ -19,14 +19,14 @@ module to import is **FeedbackUI**.
 ### In Xcode
 
 1. **File › Add Package Dependencies…**, and enter `https://github.com/pintiv-sdk/pintiv-ios`.
-2. Pick the dependency rule **Up to Next Minor Version** from `0.3.0` (see "Versions" below).
+2. Pick the dependency rule **Up to Next Minor Version** from `0.3.1` (see "Versions" below).
 3. Add the **Pintiv** library to your app target.
 
 ### In a Package.swift
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.3.0")),
+    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.3.1")),
 ],
 targets: [
     .target(
@@ -40,10 +40,11 @@ The app target's deployment target must be iOS 15.1 or later.
 
 ### Versions
 
-Releases are tagged with [Semantic Versioning](https://semver.org) (`0.3.0`, `0.3.1`, …). Before
+Releases are tagged with [Semantic Versioning](https://semver.org) (`0.3.1`, `0.3.2`, …). Before
 1.0.0 a minor release (`0.4.0`) may change the public API, so depend on **Up to Next Minor
-Version** (`.upToNextMinor(from:)`): you get patch releases, which never break it. From 1.0.0, use
-**Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
+Version** (`.upToNextMinor(from:)`): you get patch releases, which never remove or change existing
+API (new `PintivEvent` cases can come in any release, so give a `switch` a `default`). From
+1.0.0, use **Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -74,15 +75,19 @@ and never crashes your app: a failure is dropped (debug builds log it).
 
 ## Configure
 
-`Pintiv.configure(projectKey:apiHost:haptics:)` stores the key, the host and the haptics choice,
-and sets up three light things: a listener for system screenshots, a hook that notices a shake
-(your app's own shake handling runs first), and the intro tour's visit count, read and saved off
-the main thread. `configure` itself sends no request and captures nothing, so it is safe to call at
-launch. Before anyone opens feedback, a request can come only from the intro tour's settings fetch
-(see "Intro tour"), from a shake or system screenshot while the project's settings aren't known or
-are out of date, and from `reset()` when someone is signed in (it asks pintiv to end the session).
-A capture can come only from the screenshot prompt, whose thumbnail is a small masked capture kept
-in memory and never sent.
+`Pintiv.configure(projectKey:apiHost:haptics:usageAnalytics:)` stores the key, the host, the haptics
+choice and the usage-counts choice, and sets up a few light things: a listener for system
+screenshots, a hook that notices a shake (your app's own shake handling runs first), the intro
+tour's visit count, read and saved off the main thread, and a look at the folder of reports saved
+offline (a listing, off the main thread). `configure` captures nothing and sends no request of its
+own, so it is safe to call at launch. The one exception: when reports saved offline wait, it starts
+sending them (see "Offline"). Before anyone opens feedback, a request can come only from the intro
+tour's settings fetch (see "Intro tour"), from a shake or system screenshot (one that may open
+feedback asks for the project's settings, within the bounds under "Open feedback"), from `reset()`
+when someone is signed in (it asks pintiv to end the session), from reports saved offline earlier,
+and from the anonymous counts of what pintiv showed or did (a tour tip, the screenshot prompt, a
+saved report sent or deleted; see "What pintiv counts"). A capture can come only from the screenshot
+prompt, whose thumbnail is a small masked capture kept in memory and never sent.
 
 A new pintiv project gets a sandbox key (`pk_test_...`) at once. Use it while you integrate;
 screenshots sent with a sandbox key are deleted after 7 days.
@@ -122,6 +127,10 @@ between pins, feedback sent or failed, a drawing tool chosen, undo), and iOS pla
 the device and the system's haptics setting allow. Pass `haptics: false` to turn them all off.
 Each `configure` call sets it again, so pass it every time you call `configure`.
 
+`usageAnalytics` is `true` by default: the SDK sends pintiv anonymous counts of its feedback flow
+(see "What pintiv counts" under Privacy). Pass `usageAnalytics: false` to send none. Like
+`haptics`, each `configure` call sets it again.
+
 Calling `configure` with another project key, on the same host too, drops the old project's My
 feedback list, its thumbnails and any similar feedback shown, and its unsent draft is never offered
 to the new one.
@@ -149,9 +158,15 @@ already open. With pins off for the project (or when its settings can't be had),
 
 `open()` takes a masked screenshot in memory and shows it in pintiv's overlay, where the user drops
 a pin and writes a comment. When there is no screenshot it opens a text-only sheet instead. It uses
-the project's settings when it has them (kept for up to 10 minutes, then refreshed in the
-background). Only when it has none for this project and host does it ask pintiv first, waiting 3
-seconds at most; when the project has feedback turned off, nothing opens.
+the project's settings, asked for again on every open so a change made in the dashboard shows the
+next time feedback opens: it waits up to 600 ms for them, then opens with the ones it has (newer
+ones that arrive later are used from the next open). Only when it has none for this project and host
+yet does it wait longer, 3 seconds at most; when the project has feedback turned off, nothing opens.
+Coming back to the foreground, once something asked feedback to open in this launch, the app asks
+again when its settings are a minute old or more. These requests are bounded: once settings are
+cached, none within 5 seconds of the last (less when the project's cache time is shorter) and at
+most 60 an hour; until a first answer arrives, each trigger asks again. Always one at a time, each
+dropped after 10 seconds; when one fails, the settings in use are kept.
 
 In feedback mode the screenshot keeps its true colors under a light pintiv tint, framed by a pintiv
 border, and the status bar hides (it comes back when feedback closes, or goes text-only). × (close)
@@ -169,8 +184,25 @@ a comment typed asks "Discard this feedback?" first.
 
 **Drag to scroll.** In pin mode, before a pin drops, a drag on the frozen screen hands the screen
 back: pin mode fades and "Go to the screen" opens, its pin where the finger lifted, so the person
-can scroll the app to the part they mean and then tap the pin. That first drag doesn't scroll the
+can scroll the app to the part they want and then tap the pin. That first drag doesn't scroll the
 app. VoiceOver offers the same as "Scroll the app first".
+
+### Offline
+
+With no connection, Send works as usual: the report, its screenshot already masked, is saved on the
+device, the sheet closes and "Saved. Sends when you're back online." shows for 4 seconds; while the
+sheet is open offline, a note above Send says so. No connection means no answer at all (no network,
+a timeout, a lost connection), or `408`, `429` or `5xx` once the retries are spent; any other
+refusal shows the usual error and is never saved.
+
+Saved reports send themselves, oldest first and one at a time, each with its own idempotency key
+(so none is ever made twice), when the network comes back, when the app comes to the foreground,
+at `configure` and when feedback opens, even after the app was quit. A report goes only while the
+same user is identified (and, if one was signed in, in the same sign-in session); otherwise it
+waits. With the app in front, "2 saved reports sent" shows for 4 seconds. My feedback lists them
+under "Waiting to send", with Discard. Your app needs no setup: no background mode and nothing in
+the app delegate. What a saved report keeps, and for how long, is under "What the SDK keeps on the
+device".
 
 ### The "Send feedback button" setting
 
@@ -186,7 +218,7 @@ button), and the SDK picks it up with the project's settings, with no app update
   tap outside or a swipe down closes the sheet.
 
 **Go to the screen:** pintiv's pin and a two-step hint float over the app, which stays usable
-(every touch outside them reaches it), so the person can go to the screen they mean and tap the
+(every touch outside them reaches it), so the person can go to the screen they want and tap the
 pin to open feedback mode there. After each send or cancel the pin comes back, so they can go on
 to another screen; only its ✕ ends it. The pin can be dragged to either side and keeps that place
 next time (VoiceOver: "Move to left side" and "Move to right side"). While it waits, `open()` and
@@ -271,16 +303,17 @@ the SDK skips this fetch.
   opened) and, on `opened`, whether your app turned haptics on (`configure`'s `haptics`). A
   property an event doesn't have is nil.
 
-Events are counts only: no screenshot, text, user or device data, and pintiv never sends them
-anywhere: they are for your own analytics. New events may be added, so give a `switch` a `default`
-case.
+Events are counts only: no screenshot, text, user or device data. They are for your own analytics;
+pintiv gets them only as the anonymous counts under "What pintiv counts" (none with
+`usageAnalytics: false`). New events may be added, so give a `switch` a `default` case.
 
 ## Masking
 
 pintiv paints a solid box over private views in every screenshot. Masks are painted into the
 bitmap as the screen is drawn, in memory, before the image is shown, kept or sent. If the masks
-can't be worked out safely, there is no screenshot and feedback goes text-only. The screenshot is
-never written to disk.
+can't be worked out safely, there is no screenshot and feedback goes text-only. An unmasked
+screenshot is never written to disk: only a report saved offline keeps its masked JPEG on the
+device until it is sent (see "Offline").
 
 Masked by default:
 
@@ -358,8 +391,9 @@ flag) to each submission: at most 20 pairs, keys and values up to 100 characters
 only. Put no secrets or personal data in it.
 
 Call `Pintiv.reset()` when the user signs out of your app. It clears the identity token, the
-context and any unsent draft; ends the sign-in session for the project and host in use (on the
-device, and on pintiv's server) and deletes any other project's or host's session from the device;
+context, any unsent draft and the reports saved offline (with their hashing key); ends the
+sign-in session for the project and host in use (on the device, and on pintiv's server) and
+deletes any other project's or host's session from the device;
 gives the installation a new random install ID, so the next user's feedback can't be linked to
 this user's; clears My feedback and its thumbnails; and starts the intro tour over. See "What the
 SDK keeps on the device" for what it leaves.
@@ -399,13 +433,21 @@ All requests go over HTTPS to the host picked with `apiHost`, with no cookies, n
 redirects followed. Every request to pintiv's API carries the project key and the installation's
 random install ID. Like any request an app makes, each one also carries iOS's standard headers:
 the user agent (the app's name and build, and the iOS networking and Darwin versions) and the app's
-preferred languages. Nothing is sent at `configure`.
+preferred languages. `configure` sends nothing of its own: only reports saved offline earlier,
+when some wait (below).
 
-- **Project settings**, when feedback opens and they aren't known yet or are older than pintiv says
-  to keep them (10 minutes at most); on a shake or system screenshot while they aren't known or are
-  out of date; and for the intro tour (from the second visit, until its first tip has shown, only
-  when the app set no tour anchor; at most once a launch, and once a day after a fetch that worked).
-  They carry the platform (`ios`), the SDK version and the app's bundle ID. Nothing about the user.
+- **Project settings** (`GET /v1/sdk/config`), every time feedback opens (`open()`, `pointOut`,
+  `pinHere`, shake and the screenshot prompt), and on a shake or system screenshot that may open
+  feedback (not on an excluded screen, while feedback is open, or for the system's shake to undo;
+  even when shake or the prompt then turns out to be off); when the app comes back to the foreground
+  with settings a minute old or more (never before feedback was first asked to open in this launch);
+  and for the intro tour (from the second visit, until its first tip has shown, only when the app
+  set no tour anchor; at most once a launch, and once a day after a fetch that worked). Bounded as
+  under "Open feedback" (once settings are cached, none within 5 seconds of the last and 60 an hour
+  at most; one at a time). Besides the project key and the install ID, its headers are the platform
+  (`X-Pintiv-Platform: ios`), the SDK version (`X-Pintiv-Sdk-Version`) and the app's bundle ID
+  (`X-Pintiv-App-Id`, left out when it isn't a plain bundle ID). Nothing about the user, the device
+  or the OS.
 - **A submission**, when the user sends:
   - the comment, and the feedback type when the user picked one;
   - the screen name from `setScreen(_:)`, or null;
@@ -423,6 +465,10 @@ preferred languages. Nothing is sent at `configure`.
     their own;
   - a random key per draft, so a retried send is never counted twice;
   - the identity token from `identify(token:)` and the sign-in session, when there are any.
+- **A report saved offline**, later (see "Offline"): the same submission, byte for byte, with its
+  own idempotency key and the install ID it was saved with. It goes only to the host it was saved
+  for, while the same user is identified, with that user's current identity token and sign-in
+  session.
 - **Pins, threads, replies and upvotes**: with pins on, while pin mode is open, the screen name and
   the filters chosen (Mine or All, app versions, time range, statuses, type) to list the screen's
   pins. Then, from a pin or from an item in My feedback (even with pins off): the thread the person
@@ -457,7 +503,8 @@ The user can hide more areas of the screenshot before sending, or remove it and 
   hidden areas.
 - Files, photos, contacts, location, motion data, the pasteboard, the advertising identifier or
   `identifierForVendor`: the SDK uses none of these APIs.
-- Events: `onEvent` and `onEventWithProperties` are for your app only. pintiv has no tracking or
+- Events beyond the anonymous counts below ("What pintiv counts"): `onEvent` and
+  `onEventWithProperties` hand them to your app as they are. pintiv has no tracking or
   advertising code.
 - Anything to the ideas board: with "Let them choose", its link opens in a Safari view
   (`SFSafariViewController`) exactly as set in the dashboard. pintiv adds no parameters, cookies
@@ -466,13 +513,62 @@ The user can hide more areas of the screenshot before sending, or remove it and 
   pintiv" opens pintiv's website in Safari with fixed campaign tags only, nothing about the app or
   the person.
 
+### What pintiv counts
+
+Unless the app opts out, the SDK sends pintiv anonymous counts of its own feedback flow, so pintiv
+can see where people stop and how long each step takes (`POST /v1/sdk/events`, to the `apiHost`
+host). The `configure` call itself sends none (counts about saved reports it sends or deletes go
+in the next batch), and no counts at all are sent while `isEnabled` is false.
+
+- **Which steps:** the events `onEvent` gives the app (feedback opened, pin placed, comment sheet
+  shown, Send tapped, sent, cancelled, a report saved offline, a tour tip shown, …), each with the
+  time it happened. While feedback is open, each also says how many milliseconds since it opened,
+  how it was opened (`button`, `shake`, `pin_here`, `point_out` or `other`) and whether it has a
+  screenshot (`0` or `1` screens); "Go to the screen" showing says how it was opened too. Cancel and
+  Discard say the step feedback was left at (`pin`, `comment`, `draw` or `sending`). A few events
+  carry a count, a yes/no or a fixed value: on `opened`, whether the app turned haptics on; the pins
+  shown (and how they were placed); the pin scope (mine or all) and the number of filters; the
+  similar feedback found; the drawing tool; the side "Go to the screen"'s pin moved to, and how many
+  reports were sent while it was open; the tour tip; how long a saved report waited; why one was
+  deleted.
+- **The random install ID:** each batch carries the project key, the platform, the SDK version, the
+  app's bundle ID and the same random install ID as every other request (a UUID made by the SDK,
+  not a device or advertising identifier). pintiv's analytics get only a one-way hash of it with
+  the app's ID, so one installation's counts can be grouped without saying whose they are; no IP
+  address or location is passed on. `reset()` gives the install a new ID and drops the counts not
+  yet sent.
+- **Never:** comment or reply text, screenshots, screen names, the context, user IDs, the identity
+  token, email addresses or names.
+- **How:** kept in memory only (at most 100 waiting; past that the oldest go), sent in batches every
+  10 seconds while some wait (while feedback is open, at its close unless 50 wait), when feedback
+  closes and when the app goes to the background (a short background task: no background mode). A
+  batch that fails with no connection, `408`, `429` or `5xx` is tried once more, then dropped (when
+  the server asks for a wait over 30 seconds, it is dropped at once and no counts are sent until
+  then, an hour at most); any other refusal drops it at once. At most 60 requests an hour.
+- **The opt-out:** `Pintiv.configure(projectKey: key, usageAnalytics: false)` sends none. On by
+  default.
+
 ### What the SDK keeps on the device
 
-The SDK writes no files.
+The SDK writes files only for reports saved offline.
 
+- **Reports saved offline** (`Application Support/pintiv/outbox` in your app's container), only
+  after a send that found no connection: each report's submission as it would have been sent (the
+  comment, the masked JPEG, the pin and what it points at, the drawn marks, the screen name, the
+  context and the device details listed above), its idempotency key, when it was saved, the project
+  key, the API host, the install ID, the screenshot's size, a random mark of the app launch that
+  saved it (so `reset()` can tell older reports apart), and one-way hashes (HMAC-SHA256 with the key
+  below) of the identified user's ID and of the sign-in session. Never a token, and never an
+  unmasked screenshot. At most 10 reports or 50 MB (past that the oldest goes), each for 7 days at
+  most. Excluded from backups, with iOS file protection (until the device is first unlocked),
+  written and read off the main thread. Each report is deleted when it is sent, when the server
+  refuses it for good, on Discard, after 7 days, when the app sends to another host, and on
+  `reset()`, which deletes them all.
 - **Keychain:** the sign-in session token, only after the user signs in, one per project and host
   (this app only, this device, never synced). `reset()` deletes them all; pintiv's server is asked
-  to end only the one for the project and host in use.
+  to end only the one for the project and host in use. With the first report saved offline, a
+  random key for its one-way hashes (so a hash can't be matched against guessed user IDs off the
+  device); `reset()` deletes it.
 - **UserDefaults:**
   - the random install ID (a UUID, one per host; not a device or advertising identifier).
     `reset()` replaces the current host's;
@@ -481,9 +577,10 @@ The SDK writes no files.
     when they were read, and the project key and host they belong to). `reset()` starts it over;
   - where the person left "Go to the screen"'s pin (its side and height). `reset()` keeps it.
 - **In memory only:** the screenshot, the unsent draft (until it is sent, discarded or 24 hours
-  old), the identity token, the context, the cached project settings, the pin filters chosen, the
-  similar feedback found, the My feedback list and its thumbnails (at most 60). All of it goes
-  when the app is terminated.
+  old; a send that finds no connection moves it to the reports saved offline), the identity token,
+  the context, the cached project settings, the pin filters chosen, the similar feedback found,
+  the My feedback list and its thumbnails (at most 60), and the anonymous counts not yet sent (at
+  most 100). All of it goes when the app is terminated.
 - **The ideas board's website data:** when someone opens the board, iOS keeps that site's
   cookies and website data for the app's Safari views (in the app's container, apart from
   Safari's). iOS manages it, not the SDK, and `reset()` doesn't remove it.
@@ -500,11 +597,20 @@ which Xcode adds to your app's privacy report:
   (only when your app passes an identity token), device ID (the random install ID), product
   interaction (the screen name, the pin's position and what it points at, upvotes and filters) and
   other diagnostic data (device model, OS version, locale, app and SDK version, build kind);
+- collected, not linked to the user, for Analytics, never for tracking: product interaction
+  (pintiv's anonymous counts of the feedback flow, "What pintiv counts" above; none with
+  `usageAnalytics: false`);
 - one required-reason API: UserDefaults, reason `CA92.1` (the SDK's own keys in your app's
   defaults).
 
 How you answer Apple's App Privacy questions is your call; the facts above are what the SDK
 collects. Context you pass with `setContext(_:)` is yours to declare.
+
+For the counts, App Store Connect's **Product Interaction** gets the **Analytics** purpose, not
+linked to the user and not used for tracking. App Store Connect asks once per data type whether it
+is linked: the product interaction sent with feedback (the screen name and the pin) is linked, so
+Product Interaction as a whole stays linked, with App Functionality and Analytics. With
+`usageAnalytics: false`, Analytics isn't a purpose.
 
 ## Support
 

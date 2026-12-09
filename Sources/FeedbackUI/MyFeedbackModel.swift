@@ -1,3 +1,4 @@
+import Combine
 import FeedbackNetwork
 import Foundation
 
@@ -39,8 +40,14 @@ final class MyFeedbackModel: ObservableObject {
     private let projectKey: String?
     private let apiHost: PintivAPIHost
 
+    /// O3: the reports saved offline, shown above the server's list.
+    let saved: SavedReportsModel
+    private var savedChange: AnyCancellable?
+
     init(setup: FeaturesSetup, client: FeaturesClient?, pins: PinsClient?,
-         runningVersion: String? = AppVersion.running) {
+         runningVersion: String? = AppVersion.running, saved: SavedReportsModel? = nil) {
+        let saved = saved ?? SavedReportsModel.live()
+        self.saved = saved
         self.setup = setup
         self.client = client
         self.pins = pins
@@ -48,6 +55,8 @@ final class MyFeedbackModel: ObservableObject {
         let store = PintivStore.shared
         projectKey = store.read(\.projectKey)
         apiHost = store.read(\.apiHost)
+        // The sheet redraws when the saved reports change, as when the server's list does.
+        savedChange = saved.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     /// Whether the app is still configured for the project and host the list belongs to.
@@ -113,6 +122,7 @@ final class MyFeedbackModel: ObservableObject {
 
     /// The chooser or the sheet went: the fetch and the thread are dropped and nothing new starts.
     func close() {
+        saved.clear()
         isClosed = true
         loadTask?.cancel()
         loadTask = nil

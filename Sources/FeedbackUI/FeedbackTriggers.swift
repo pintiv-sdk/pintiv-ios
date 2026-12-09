@@ -12,11 +12,14 @@ import UIKit
 //   capture anyway). The system's screenshot is never read: nothing here touches Photos.
 // - Shaking the device opens feedback as `Pintiv.open()` does.
 //
-// Cost: `configure` (and `isEnabled`) only add one notification observer and, once, a hook on
+// Cost: `configure` (and `isEnabled`) only add two notification observers and, once, a hook on
 // `UIWindow.motionEnded(_:with:)` (see `ShakeHook`). Neither does anything until a screenshot or a
-// shake happens; then the cached config decides, or, with none cached yet, one fetch off the main
-// thread (the one `open()` makes). A feature that is off does nothing at all. No polling, no
-// CoreMotion. Main thread only.
+// shake happens; then the config decides as for an open: asked for again (600 ms at most, off the
+// main thread, within the config requests' bounds), or, with none cached yet, one fetch off the
+// main thread (the one `open()` makes). Coming back to the foreground, a config in use a minute
+// old or more is asked for again in the background (nothing before feedback was first asked to
+// open in the process). A feature that is off
+// does nothing at all. No polling, no CoreMotion. Main thread only.
 
 @MainActor
 final class FeedbackTriggers {
@@ -37,6 +40,14 @@ final class FeedbackTriggers {
     var immediateDecision: @MainActor () -> OpenDecision? = { FeedbackSession.shared.immediateDecision() }
     /// The same after fetching the config (off the main thread; 3 seconds at most).
     var awaitedDecision: @MainActor () -> @Sendable () async -> OpenDecision = { FeedbackSession.shared.awaitedDecision }
+    /// With a config in use: the wait for the fresh one (600 ms at most), or nil when no request
+    /// is due. As an open's.
+    var freshDecision: @MainActor () -> (@Sendable () async -> OpenDecision?)? = { FeedbackSession.shared.freshDecision() }
+    /// The app came back to the foreground: a config in use a minute old or more is asked for
+    /// again, off the main thread (nothing without one). Never from a unit-test process.
+    var foregroundRefresh: @MainActor () -> Void = { FeedbackTriggers.liveForegroundRefresh() }
+    /// Whether feedback was asked to open in this process: before that, the foreground asks nothing.
+    var feedbackAskedToOpen: @MainActor () -> Bool = { FeedbackSession.shared.hasAskedToOpen }
     /// The config's feature levels (nil: no features client, so every feature is off).
     var featuresSetup: @MainActor () -> FeaturesSetup? = { FeedbackSession.shared.servicesProvider().features?.featuresSetup() }
     var environment: @MainActor () -> PinsGate.Environment = { PinsGate.currentEnvironment }
@@ -59,6 +70,7 @@ final class FeedbackTriggers {
     /// Listening for screenshots and shakes (configured and enabled).
     private(set) var isArmed = false
     private var screenshotObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
     private var presenter: ScreenshotPromptPresenting?
     private var timeout: EntryCancellable?
     /// The banner is on screen.
@@ -100,12 +112,28 @@ final class FeedbackTriggers {
             forName: UIApplication.userDidTakeScreenshotNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { FeedbackTriggers.shared.screenshotTaken() }
         }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                let triggers = FeedbackTriggers.shared
+                if triggers.feedbackAskedToOpen() { triggers.foregroundRefresh() }
+            }
+        }
         ShakeHook.installOnce()
+    }
+
+    /// The live foreground refresh: the bounds' check and the request start off the main thread.
+    static func liveForegroundRefresh() {
+        guard !NetworkBridge.isUnitTestProcess else { return }
+        let network = NetworkBridge.network
+        Task.detached(priority: .utility) { network.refreshConfigOnForeground() }
     }
 
     private func disarm() {
         if let screenshotObserver { NotificationCenter.default.removeObserver(screenshotObserver) }
         screenshotObserver = nil
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        foregroundObserver = nil
         isArmed = false
         pending = []
         lastShake = nil
@@ -133,22 +161,34 @@ final class FeedbackTriggers {
         return FeatureGate.isOn(feature, setup, environment: environment())
     }
 
-    /// Runs `action` when `feature` is on: at once from the cached config, or after one fetch off
-    /// the main thread when none is cached (then the state is checked again).
+    /// Runs `action` when `feature` is on, as an open decides: with a config in use, after asking
+    /// for it again (600 ms at most; at once when no request is due), from the newest config; with
+    /// none, after one fetch. Both off the main thread; then the state is checked again.
     private func whenOn(_ feature: PintivFeature, _ action: @escaping @MainActor () -> Void) {
+        let provider: @Sendable () async -> OpenDecision
+        let usesNewest: Bool
         if let decision = immediateDecision() {
-            if allows(feature, decision) { action() }
-            return
+            guard let fresh = freshDecision() else {
+                if allows(feature, decision) { action() }
+                return
+            }
+            provider = { await fresh() ?? decision }
+            usesNewest = true
+        } else {
+            provider = awaitedDecision()
+            usesNewest = false
         }
         guard !pending.contains(feature) else { return }
         pending.insert(feature)
         let generationAtStart = armGeneration
-        let provider = awaitedDecision()
         Task { @MainActor [weak self] in
-            let decision = await provider()
+            let awaited = await provider()
             guard let self, self.armGeneration == generationAtStart else { return }
             self.pending.remove(feature)
-            guard self.canTrigger(), self.allows(feature, decision) else { return }
+            // The newest config now (with none for the project and host in use any more, a switch
+            // during the wait: nothing).
+            guard let decision = usesNewest ? self.immediateDecision() : awaited,
+                  self.canTrigger(), self.allows(feature, decision) else { return }
             action()
         }
     }
@@ -282,6 +322,9 @@ final class FeedbackTriggers {
         scheduleTimeout = { delay, action in MainQueueTimeout(delay: delay, action: action) }
         immediateDecision = { FeedbackSession.shared.immediateDecision() }
         awaitedDecision = { FeedbackSession.shared.awaitedDecision }
+        freshDecision = { FeedbackSession.shared.freshDecision() }
+        foregroundRefresh = { FeedbackTriggers.liveForegroundRefresh() }
+        feedbackAskedToOpen = { FeedbackSession.shared.hasAskedToOpen }
         featuresSetup = { FeedbackSession.shared.servicesProvider().features?.featuresSetup() }
         environment = { PinsGate.currentEnvironment }
         isFeedbackBusy = {

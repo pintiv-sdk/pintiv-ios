@@ -55,6 +55,8 @@ final class ComposerModel: ObservableObject {
     enum CloseReason: Equatable {
         /// Sent: the draft is gone.
         case sent
+        /// No connection: the report was saved on the device to send itself later (O2).
+        case savedOffline
         /// "Close" after a failure: the draft is kept for 24 hours.
         case keptDraft
         /// The draft went away under the composer (for example `Pintiv.reset()`), or was dropped
@@ -148,6 +150,8 @@ final class ComposerModel: ObservableObject {
             let signedIn = await client.hasSession()
             self?.isSignedIn = signedIn
         }
+        // O1: the path is watched while the sheet shows (the note above Send).
+        PintivReachability.shared.start("composer")
     }
 
     var hasScreenshot: Bool { screenshot != nil }
@@ -532,18 +536,23 @@ final class ComposerModel: ObservableObject {
             PintivAccessibility.announce(PintivStrings.stillSending)
         }
         sendTask = Task { [weak self] in
-            let result = await sending.submit(draftId: id)
+            let result = await sending.submitOrSave(draftId: id)
             self?.finishSend(result)
         }
     }
 
-    private func finishSend(_ result: Result<String?, APIFailure>) {
+    private func finishSend(_ result: SubmitOutcome) {
         sendTask = nil
         timerTask?.cancel()
         timerTask = nil
         guard !isClosed else { return }
         switch result {
-        case .success:
+        case .saved:
+            // O2: the sheet closes as it does when sent, and the pill says it was saved.
+            stage = .success
+            Haptics.feedbackSent()
+            finish(.savedOffline)
+        case .sent:
             stage = .success
             screen = .composer
             signIn = nil
@@ -559,9 +568,9 @@ final class ComposerModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 self.finish(.sent)
             }
-        case .failure(.cancelled):
+        case .failed(.cancelled):
             finish(.dropped)
-        case .failure:
+        case .failed:
             stage = .failure
             Haptics.sendFailed()
             PintivAccessibility.announce(PintivStrings.failure)
@@ -588,6 +597,7 @@ final class ComposerModel: ObservableObject {
     /// The session closed (any way): timers stop and late results are dropped. A send already
     /// running carries on in the network layer (it can't be taken back), but nothing is shown.
     func invalidate() {
+        if !isClosed { PintivReachability.shared.stop("composer") }
         isClosed = true
         isLowered = false
         // The images go at once (a kept draft's JPEG stays in the draft, in memory).

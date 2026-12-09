@@ -89,6 +89,21 @@
 				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
 			</array>
 		</dict>
+		<!-- pintiv's anonymous counts of the feedback flow (POST /v1/sdk/events): which steps
+		     happened and how long they took, with the random install ID only as a pseudonym; never
+		     text, screenshots, screen names or user IDs. Off with configure(usageAnalytics: false). -->
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeProductInteraction</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
+			</array>
+		</dict>
 		<!-- Sent with each submission: device model, OS version, locale, app version and build, SDK version, capture size and orientation. -->
 		<dict>
 			<key>NSPrivacyCollectedDataType</key>

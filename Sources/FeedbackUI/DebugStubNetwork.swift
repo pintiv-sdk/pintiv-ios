@@ -1,6 +1,7 @@
 #if DEBUG
 import FeedbackNetwork
 import Foundation
+import UIKit
 
 extension Pintiv {
     /// Debug builds only, for the sample apps' UI tests and screenshots: the feedback flow talks
@@ -15,6 +16,10 @@ extension Pintiv {
     ///   `scheme=` leaves it out). Google and Apple show only when the app also registers it in
     ///   its `CFBundleURLTypes`, as the samples do.
     /// - `delay=2`: seconds each submission takes (default 0.5).
+    /// - `offline=1`: the device has no connection (the path is reported unusable, and the
+    ///   submissions and My feedback routes fail as with no network; the config still answers, as
+    ///   the cached copy would) until the app next comes to the foreground: then it is back online,
+    ///   and the reports saved meanwhile send themselves.
     /// - `signedIn=1`: start with an end-user session.
     /// - `entry=choose`: the config's `entry` asks for the chooser (default `capture`, today's
     ///   behavior), with a capture option and an ideas-board link.
@@ -52,12 +57,23 @@ extension Pintiv {
             guard let script else {
                 DebugThumbnails.isOn = false
                 FeedbackSession.shared.resetServicesForDebug()
+                OutboxCoordinator.shared.network = { NetworkBridge.network }
+                OutboxCoordinator.shared.hasWaiting = OutboxCoordinator.defaultHasWaiting
+                StubConnectivity.shared.start(offline: false)
+                PintivReachability.shared.overrideForDebug(offline: nil)
                 return
             }
             DebugThumbnails.isOn = true
             let stub = StubScript(script)
+            // The stub's outbox is a folder of its own (never the real one, so nothing saved
+            // against the stub is ever sent to a pintiv host, and the other way round), kept across
+            // runs so a report saved in one run sends in the next. Its hashing key, likewise, is in
+            // the debug store kept for the stub's outbox.
+            let outboxDirectory = OutboxStore.defaultDirectory()?.deletingLastPathComponent()
+                .appendingPathComponent("outbox-debug-stub", isDirectory: true)
             let network = PintivNetwork(transport: { _ in StubTransport(script: stub) },
-                                        secureStore: InMemorySecureStoreForDebug())
+                                        secureStore: StubSecureStore(),
+                                        outboxDirectory: outboxDirectory)
             network.setProjectKeyProvider { PintivStore.shared.read(\.projectKey) ?? "pk_test_stub" }
             network.setBuildKindProvider { NetworkBridge.currentBuildKind }
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
@@ -78,6 +94,49 @@ extension Pintiv {
             }
             session.immediateDecision = { network.immediateOpenDecision() }
             session.awaitedDecision = { await network.openDecision() }
+            session.freshDecision = { network.freshOpenDecision() }
+            session.followOnFreshDecision = { network.freshOpenDecision(joinRunning: false) }
+            network.setOutboxEventSink(OutboxEvents.sink)
+            // `-pintivDebugOutboxClear YES`: a UI test starts with no saved report (debug only).
+            if UserDefaults.standard.bool(forKey: "pintivDebugOutboxClear") { network.outbox?.removeAll() }
+            OutboxCoordinator.shared.network = { network }
+            OutboxCoordinator.shared.hasWaiting = { network.hasSavedReports }
+            StubConnectivity.shared.start(offline: stub.offline)
+        }
+    }
+}
+
+/// `offline=1`: no connection until the app next comes to the foreground.
+final class StubConnectivity: @unchecked Sendable {
+    static let shared = StubConnectivity()
+    private let lock = NSLock()
+    private var offlineNow = false
+    /// Main thread only.
+    private var observer: NSObjectProtocol?
+
+    var isOffline: Bool { lock.pintivLocked { offlineNow } }
+
+    @MainActor
+    func start(offline: Bool) {
+        lock.pintivLocked { offlineNow = offline }
+        PintivReachability.shared.overrideForDebug(offline: offline)
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        guard offline else { return }
+        // Back online when the app returns after it went to the background (not at launch, when
+        // a scene-based app gets `willEnterForeground` too).
+        observer = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                                          object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { StubConnectivity.shared.wentToBackground() }
+        }
+    }
+
+    @MainActor
+    private func wentToBackground() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                                          object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { StubConnectivity.shared.start(offline: false) }
         }
     }
 }
@@ -87,6 +146,8 @@ extension FeedbackSession {
         servicesProvider = { .live }
         immediateDecision = { NetworkBridge.network.immediateOpenDecision() }
         awaitedDecision = { await NetworkBridge.network.openDecision() }
+        freshDecision = FeedbackSession.liveFreshDecision
+        followOnFreshDecision = FeedbackSession.liveFollowOnFreshDecision
     }
 }
 
@@ -97,6 +158,7 @@ struct StubScript: Sendable {
     var scheme: String? = "pintivsample"
     var delay: TimeInterval = 0.5
     var signedIn = false
+    var offline = false
     var chooses = false
     var behavior = "pick_screen"
     var board: String? = "https://127.0.0.1/ideas"
@@ -129,6 +191,8 @@ struct StubScript: Sendable {
                 scheme = parts[1].isEmpty ? nil : String(parts[1].prefix(63))
             case "delay":
                 if let seconds = TimeInterval(parts[1]), seconds.isFinite { delay = min(30, max(0, seconds)) }
+            case "offline":
+                offline = parts[1] == "1"
             case "signedIn":
                 signedIn = parts[1] == "1"
             case "entry":
@@ -234,6 +298,10 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             }
             let body = (try? JSONSerialization.data(withJSONObject: config)) ?? Data()
             return .success(HTTPResponse(status: 200, headers: json, body: body))
+        case (.post, "/v1/submissions") where StubConnectivity.shared.isOffline,
+             (_, _) where StubConnectivity.shared.isOffline && StubFeatures.handles(request):
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return .failure(.network)
         case (_, _) where !script.features.isEmpty && StubFeatures.handles(request):
             try? await Task.sleep(nanoseconds: 150_000_000)
             return .success(featuresStub.answer(request))
@@ -269,6 +337,35 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
 }
 
 /// A Keychain stand-in that keeps everything in memory (debug stub only).
+/// The stub's secure store: in memory (a session lasts one run), except the outbox's hashing
+/// key, kept in the app's user defaults (debug builds only) so a report the stub saved in one run
+/// is still the same user's in the next.
+final class StubSecureStore: SecureStoring, @unchecked Sendable {
+    private let memory = InMemorySecureStoreForDebug()
+    private static let defaultsKey = "pintivDebugStubOutboxKey"
+
+    func read(account: String) -> String? {
+        account == PintivNetwork.outboxKeyAccountForDebug
+            ? UserDefaults.standard.string(forKey: Self.defaultsKey) : memory.read(account: account)
+    }
+
+    func write(_ value: String, account: String) -> Bool {
+        guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.write(value, account: account) }
+        UserDefaults.standard.set(value, forKey: Self.defaultsKey)
+        return true
+    }
+
+    func delete(account: String) -> Bool {
+        guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.delete(account: account) }
+        UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+        return true
+    }
+
+    func deleteAll(prefix: String) {
+        memory.deleteAll(prefix: prefix)
+    }
+}
+
 final class InMemorySecureStoreForDebug: SecureStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: String] = [:]

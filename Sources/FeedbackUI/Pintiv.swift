@@ -42,15 +42,29 @@ public enum Pintiv {
     /// - Parameter haptics: whether pintiv plays its few haptic moments (a pin dropping, the pin
     ///   landing, feedback sent, …). `true` by default; they also follow the system's haptics
     ///   setting by themselves.
-    public static func configure(projectKey: String, apiHost: PintivAPIHost = .production, haptics: Bool = true) {
+    ///
+    /// - Parameter usageAnalytics: whether the SDK sends pintiv anonymous counts of its feedback flow
+    ///   (the events `onEvent` gets, with how long each step took and where feedback was left;
+    ///   never text, screenshots, screen names or user IDs). `true` by default; pass `false` to send
+    ///   none. See "What pintiv counts" in the SDK's docs.
+    public static func configure(projectKey: String, apiHost: PintivAPIHost = .production, haptics: Bool = true,
+                                 usageAnalytics: Bool = true) {
         let key = PintivLimits.clampedKey(projectKey)
         var switched = false
+        // Another project or host: the usage events waiting were the old one's, and go before the
+        // new key is stored (a send then never carries them with it).
+        let before = PintivStore.shared.snapshot
+        if before.projectKey != nil, before.projectKey != key || before.apiHost != apiHost {
+            UsageAnalytics.projectChanged()
+        }
         PintivStore.shared.update {
             switched = $0.projectKey != key || $0.apiHost != apiHost
             $0.projectKey = key
             $0.apiHost = apiHost
             $0.haptics = haptics
+            $0.usageAnalytics = usageAnalytics
         }
+        UsageAnalytics.settingsChanged()
         // Another project or host: the old one's thumbnails go, even with My feedback closed.
         if switched { PintivMain.run { MyFeedbackThumbnails.shared.clear() } }
         // The screenshot prompt and shake listen from here: one observer and a one-time hook,
@@ -60,6 +74,9 @@ public enum Pintiv {
         // counted as a visit (no network; see `TourCoordinator`). On the main queue's next turn,
         // so configure itself only stores settings.
         DispatchQueue.main.async { MainActor.assumeIsolated { TourCoordinator.shared.start() } }
+        // Reports saved offline: on the main queue's next turn, a look at the outbox's folder off
+        // the main thread, and a send only when something waits (see `OutboxCoordinator`).
+        DispatchQueue.main.async { MainActor.assumeIsolated { OutboxCoordinator.shared.start() } }
         // My feedback's list and similar feedback belong to one project: another key (on the same
         // host too) drops them.
         PintivMain.run {
@@ -92,6 +109,8 @@ public enum Pintiv {
         get { PintivStore.shared.read(\.isEnabled) }
         set {
             PintivStore.shared.update { $0.isEnabled = newValue }
+            // Off: the usage events waiting are dropped, and none are queued until it's on again.
+            UsageAnalytics.settingsChanged()
             PintivMain.run {
                 // Turned off: the chooser, its Safari view or its pin go too.
                 if !newValue { EntryCoordinator.shared.tearDown() }
@@ -154,28 +173,31 @@ public enum Pintiv {
     ///
     /// When the project's "Send feedback button" setting (in pintiv's dashboard) is "Let them
     /// choose", a sheet asks first: point at something in the app (pintiv's pin waits over the app
-    /// until the person taps it on the screen they mean, or capture starts on this screen), or open
+    /// until the person taps it on the screen they want, or capture starts on this screen), or open
     /// the project's ideas board in a Safari view. Nothing changes in the app's code.
     ///
-    /// The first call (and the first after 10 minutes) asks pintiv for the project's settings
-    /// first, waiting 3 seconds at most: when the project turned feedback off, nothing opens.
+    /// Every call asks pintiv for the project's settings again, so a change made in the dashboard
+    /// shows now: it waits 600 ms at most for them, then opens with the ones it has (newer ones
+    /// that come later are the next open's). The first call, with none yet, waits 3 seconds at
+    /// most. When the project turned feedback off, nothing opens. The requests are bounded (none
+    /// within 5 seconds of the last, 60 an hour at most): past them, an open uses what it has.
     public static func open() {
         PintivMain.run { FeedbackSession.shared.open() }
     }
 
     /// Opens "Go to the screen" straight away, with no sheet: pintiv's pin waits over the app,
-    /// with its hint, until the person taps it on the screen they mean (or ends it with its ×).
+    /// with its hint, until the person taps it on the screen they want (or ends it with its ×).
     /// For an app's own "Point out something" button; pintiv draws nothing for the button itself.
     ///
     /// - Parameter from: the app's button. The pin flies from that view's center, at its size, to
     ///   its spot (the side and height it was last left at, else bottom right); without it (or
     ///   with Reduce Motion on), the pin fades in at its spot.
     ///
-    /// The same rules as `open()`: the first call asks for the project's settings (3 seconds at
-    /// most), and nothing happens when `isEnabled` is false, the project turned feedback off, or
-    /// feedback is already open. While "Go to the screen" is open this does nothing. When the
-    /// project has pins off (and before `configure`, when there are no project settings to turn
-    /// them on), it does exactly what `open()` does. Never throws.
+    /// The same rules as `open()`: each call asks for the project's settings again (600 ms at
+    /// most; 3 seconds the first time), and nothing happens when `isEnabled` is false, the
+    /// project turned feedback off, or feedback is already open. While "Go to the screen" is open
+    /// this does nothing. When the project has pins off (and before `configure`, when there are no
+    /// project settings to turn them on), it does exactly what `open()` does. Never throws.
     public static func pointOut(from: UIView? = nil) {
         let view = WeakView(from)
         PintivMain.run {
@@ -194,12 +216,12 @@ public enum Pintiv {
     ///   without it, they spread from the window's middle and the prompt sits at the bottom. With
     ///   Reduce Motion on, pin mode fades in.
     ///
-    /// The same rules as `open()`: the first call asks for the project's settings (3 seconds at
-    /// most), and nothing happens when `isEnabled` is false, the project turned feedback off, or
-    /// feedback is already open. While "Go to the screen"'s pin waits, this acts as a tap on that
-    /// pin. When the project has pins off (and before `configure`, when there are no project
-    /// settings to turn them on), or on a screen excluded from screenshots, it does exactly what
-    /// `open()` does. The screenshot is the screen as it was, never with pintiv's tint or prompt.
+    /// The same rules as `open()`: each call asks for the project's settings again (600 ms at
+    /// most; 3 seconds the first time), and nothing happens when `isEnabled` is false, the
+    /// project turned feedback off, or feedback is already open. While "Go to the screen"'s pin
+    /// waits, this acts as a tap on that pin. When the project has pins off (and before
+    /// `configure`, when there are no project settings to turn them on), or on a screen excluded
+    /// from screenshots, it does exactly what `open()` does. The screenshot is the screen as it was, never with pintiv's tint or prompt.
     /// Never throws.
     public static func pinHere(from: UIView? = nil) {
         let view = WeakView(from)
@@ -239,6 +261,8 @@ public enum Pintiv {
     /// can't be linked to this user's. Each host (`apiHost`) has its own install ID; another
     /// host's isn't changed. Call it when the user signs out of the app.
     public static func reset() {
+        // The usage events waiting go first, before the install ID changes.
+        UsageAnalytics.reset()
         NetworkBridge.network.reset()
         PintivMain.run {
             // An open composer's draft is gone: it closes (a send running is cancelled above).
@@ -254,6 +278,11 @@ public enum Pintiv {
             FeedbackTriggers.shared.reset()
             // The intro tour starts over: no visits, no tips seen.
             TourCoordinator.shared.reset()
+            #if DEBUG
+            // The debug stub's own network (its saved reports and key) is reset too.
+            let outboxNetwork = OutboxCoordinator.shared.network()
+            if outboxNetwork !== NetworkBridge.network { outboxNetwork.reset() }
+            #endif
         }
     }
 
@@ -285,6 +314,10 @@ public enum Pintiv {
 /// Connects FeedbackNetwork to the public API: the project key and the API host come from
 /// `configure`, and its events go to the host's `onEvent` handler on the main thread.
 enum NetworkBridge {
+    /// Whether this process runs XCTest's unit tests: then the live config requests (an open's
+    /// fresh config, the foreground's) are left to the tests' own seams.
+    static let isUnitTestProcess = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
     static let network: PintivNetwork = {
         let network = PintivNetwork.shared
         network.setProjectKeyProvider { PintivStore.shared.read(\.projectKey) }
@@ -293,6 +326,7 @@ enum NetworkBridge {
             guard let mapped = PintivEvent(event) else { return }
             PintivMain.run { PintivStore.shared.emit(mapped) }
         }
+        network.setOutboxEventSink(OutboxEvents.sink)
         loadState.pintivLocked {
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
             loadState.isLoaded = true
@@ -461,6 +495,17 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case tourTipDone
     /// "Skip tips" ended the pin mode tips (property: `tip`, the one it was on).
     case tourSkipped
+    /// Send found no connection: the report (its screenshot already masked) was saved on the
+    /// device, to send itself when the connection is back.
+    case reportSavedOffline
+    /// A report saved offline was sent (property: `waitSeconds`, how long it waited).
+    case savedReportSent
+    /// A report saved offline was discarded from My feedback.
+    case savedReportDiscarded
+    /// A report saved offline was deleted unsent, once per report (property: `reason`: `age`
+    /// (7 days), `limit` (10 reports or 50 MB: the oldest went), `signOut` (`reset()` or signing
+    /// out), `hostChange` or `refused` (the server refused it for good)).
+    case savedReportExpired
 
     init?(_ event: NetworkEvent) {
         switch event {
@@ -506,13 +551,19 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// `tourTipShown`, `tourTipDone` and `tourSkipped`: the tip (`where_to_find`,
     /// `where_to_find_text`, `tap`, `adjust` or `after_send`).
     public let tip: String?
+    /// `savedReportSent`: the seconds the report waited on the device before it was sent.
+    public let waitSeconds: Int?
+    /// `savedReportExpired`: why the saved reports were deleted (`age`, `limit`, `signOut`,
+    /// `hostChange` or `refused`).
+    public let reason: String?
 
     /// No properties.
     public static let none = PintivEventProperties()
 
     init(count: Int? = nil, anchored: Int? = nil, byScroll: Int? = nil, byScreen: Int? = nil,
          offscreen: Int? = nil, scope: String? = nil, tool: String? = nil, sent: Int? = nil, side: String? = nil,
-         entry: String? = nil, haptics: Bool? = nil, tip: String? = nil) {
+         entry: String? = nil, haptics: Bool? = nil, tip: String? = nil, waitSeconds: Int? = nil,
+         reason: String? = nil) {
         self.count = count
         self.anchored = anchored
         self.byScroll = byScroll
@@ -525,6 +576,8 @@ public struct PintivEventProperties: Sendable, Equatable {
         self.entry = entry
         self.haptics = haptics
         self.tip = tip
+        self.waitSeconds = waitSeconds
+        self.reason = reason
     }
 }
 
@@ -561,6 +614,8 @@ final class PintivStore: @unchecked Sendable {
         var apiHost = PintivAPIHost.production
         /// `configure`'s `haptics`: whether pintiv plays haptic feedback.
         var haptics = true
+        /// `configure`'s `usageAnalytics`: whether the SDK sends pintiv anonymous usage counts.
+        var usageAnalytics = true
 
         /// Whether the screen on show is excluded from capture.
         var isCurrentScreenExcluded: Bool {
@@ -615,6 +670,9 @@ final class PintivStore: @unchecked Sendable {
         let propertiesHandler = eventPropertiesHandler
         lock.unlock()
         PintivUILog.debug("event \(event.rawValue)")
+        // Queued for pintiv's anonymous usage counts (unless the app opted out), before the app's
+        // handlers run, so the flow's state is the event's.
+        UsageAnalytics.shared.record(event, properties)
         handler?(event)
         propertiesHandler?(event, properties)
     }

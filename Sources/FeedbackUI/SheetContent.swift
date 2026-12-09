@@ -167,6 +167,8 @@ struct LoweredSheetBar: View {
 /// States 3 and 4 (and 6 and 8, which are the composer sending or failed).
 struct ComposerView: View {
     @ObservedObject var model: ComposerModel
+    /// O1: whether the device has no connection while the sheet shows.
+    @ObservedObject var reachability = PintivReachability.shared
     let theme: PintivTheme
     let scrollProxy: ScrollViewProxy
     let onReview: () -> Void
@@ -197,6 +199,9 @@ struct ComposerView: View {
             if model.isExpanded && !isFailure {
                 typeChips
                 getUpdatesRow
+            }
+            if reachability.isOffline && model.stage == .editing && model.screen == .composer {
+                OfflineNote(theme: theme)
             }
             actions
             if model.isExpanded && !isFailure && !model.isSending {

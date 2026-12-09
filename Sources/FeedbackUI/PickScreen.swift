@@ -34,7 +34,7 @@ enum PickScreenHintKind: Equatable, Sendable {
     case none
     /// "1. Navigate to the screen you want to give feedback on" / "2. Then tap this icon".
     case navigate
-    /// After a drag left pin mode to scroll (114:4571): "1. Scroll or go to the part you mean" /
+    /// After a drag left pin mode to scroll (114:4571): "1. Scroll or go to the part you want" /
     /// "2. Then tap this icon".
     case scroll
     /// The tour's T4, once, after the first send: "Sent! You're still giving feedback…" with

@@ -50,7 +50,7 @@ enum PintivStrings {
     static let pickScreenHintStep2 = "2. Then tap this icon"
     static let pickScreenHint = pickScreenHintStep1 + "\n" + pickScreenHintStep2
     /// After a drag left pin mode to scroll (114:4571).
-    static let pickScreenScrollHintStep1 = "1. Scroll or go to the part you mean"
+    static let pickScreenScrollHintStep1 = "1. Scroll or go to the part you want"
     static let pickScreenScrollHint = pickScreenScrollHintStep1 + "\n" + pickScreenHintStep2
     /// Pin mode's VoiceOver action: the same switch as a drag (114:4571).
     static let scrollAppFirst = "Scroll the app first"
@@ -117,6 +117,32 @@ enum PintivStrings {
     static let tryAgain = "Try again"
     static let close = "Close"
     static let closeHint = "Keeps your feedback for 24 hours to send later."
+
+    // Offline (O1 to O4).
+    static let offlineNote = "You're offline. Send saves this and sends it when you're back online."
+    static let savedOffline = "Saved. Sends when you're back online."
+    /// "2 saved reports sent", "1 saved report sent".
+    static func savedReportsSent(_ count: Int) -> String {
+        "\(count) saved \(count == 1 ? "report" : "reports") sent"
+    }
+    /// "Waiting to send · 2".
+    static func waitingToSendHeader(_ count: Int) -> String { "Waiting to send · \(count)" }
+    static let waitingToSendAccessibilityHeader = "Waiting to send"
+    static let sentHeader = "Sent"
+    static let waitingToSend = "Waiting to send"
+    static let sendsWhenOnline = "Sends when you're back online"
+    static let discard = "Discard"
+    static let discardSavedAccessibility = "Discard this saved report"
+    static let discardSavedTitle = "Discard this report?"
+    static let discardSavedMessage = "It hasn't been sent."
+    /// A saved report's age: "Just now", "5 min ago", "3 hr ago", "1 day ago", "2 days ago".
+    static let justNow = "Just now"
+    static func minutesAgo(_ minutes: Int) -> String { "\(minutes) min ago" }
+    static func hoursAgo(_ hours: Int) -> String { "\(hours) hr ago" }
+    static func daysAgo(_ days: Int) -> String { days == 1 ? "1 day ago" : "\(days) days ago" }
+    /// The same, as VoiceOver reads it: "5 minutes ago".
+    static func minutesAgoSpoken(_ minutes: Int) -> String { minutes == 1 ? "1 minute ago" : "\(minutes) minutes ago" }
+    static func hoursAgoSpoken(_ hours: Int) -> String { hours == 1 ? "1 hour ago" : "\(hours) hours ago" }
 
     // State 4b: sign-in for updates, and its code step.
     static let signInTitle = "Get updates on this"

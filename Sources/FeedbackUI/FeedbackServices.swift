@@ -18,6 +18,9 @@ protocol FeedbackSending: AnyObject, Sendable {
     func removeDraft(id: UUID)
     /// Sends the draft (retrying, with its own idempotency key). Success means a `2xx`.
     func submit(draftId: UUID) async -> Result<String?, APIFailure>
+    /// As `submit`, but a send that finds no connection is saved on the device (the outbox) to
+    /// send itself later: `.saved`. A refusal is never saved.
+    func submitOrSave(draftId: UUID) async -> SubmitOutcome
     /// Whether a send of the draft is still running (it is not offered back while it is).
     func isSubmitting(draftId: UUID) -> Bool
 }
@@ -38,7 +41,18 @@ protocol SignInClient: AnyObject, Sendable {
     func cancelWebSignIn()
 }
 
+extension FeedbackSending {
+    /// Without an outbox (test fakes): `submit`, never saved.
+    func submitOrSave(draftId: UUID) async -> SubmitOutcome {
+        switch await submit(draftId: draftId) {
+        case .success(let id): return .sent(id)
+        case .failure(let failure): return .failed(failure)
+        }
+    }
+}
+
 extension PintivNetwork: FeedbackSending {
+    func submitOrSave(draftId: UUID) async -> SubmitOutcome { await submitOrSave(draftId: draftId, saveOffline: true) }
     func updateDraft(id: UUID, _ change: (inout Draft) -> Void) -> Draft? { drafts.update(id: id, change) }
     func keepDraft(id: UUID) { drafts.keep(id: id) }
     func removeDraft(id: UUID) { drafts.remove(id: id) }

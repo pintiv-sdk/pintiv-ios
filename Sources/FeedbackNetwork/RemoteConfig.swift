@@ -128,15 +128,31 @@ package enum OpenDecision: Sendable, Equatable {
     case disabled
 }
 
-/// `GET /v1/sdk/config`, fetched on the first `open()` (never at launch) and kept in memory for
-/// 10 minutes (or `cacheSeconds`, when shorter). A failed fetch keeps using the last copy; with
-/// no copy at all, feedback opens with the app's own settings. One fetch at a time.
+/// `GET /v1/sdk/config`, fetched on the first `open()` (never at launch) and kept in memory.
+/// Every open asks for it again (`refresh`), so a change made in the dashboard shows the next
+/// time feedback opens; so does the app coming back to the foreground with a copy older than
+/// `PintivNetwork.foregroundRefreshAge`. A failed fetch (a network error, a timeout, a `429` or
+/// any other status) keeps using the last copy; with no copy at all, feedback opens with the
+/// app's own settings. One fetch at a time: concurrent asks share it.
+///
+/// The requests are bounded (as the web SDK's): none within `minFetchGap` of the last (or the
+/// config's `cacheSeconds`, when that's shorter), at most `maxFetchesPerHour` in any hour, and
+/// each dropped after `requestTimeout`. An ask past the bounds uses the copy it has. With no copy
+/// for the scope yet, the SDK always asks (its open waits for it).
 ///
 /// Kept per scope (`APIBase.scope(projectKey:)`: the project key for production, the host and
 /// key for any other API), so a config fetched from one host is never used with another.
 package final class ConfigStore: @unchecked Sendable {
-    /// The longest the SDK keeps a config before asking again.
+    /// The longest a copy counts as fresh for `load` (which only the first open and the tour's
+    /// fetch call: every other open asks again whatever its age).
     package static let maxAge: TimeInterval = 600
+    /// No request within this long of the last one (or `cacheSeconds`, when shorter).
+    package static let minFetchGap: TimeInterval = 5
+    /// At most this many requests in any hour: half the API's per-install limit (120 an hour).
+    package static let maxFetchesPerHour = 60
+    /// A request that hasn't answered by then is dropped (and cancelled), so a stalled one can't
+    /// hold up later asks.
+    package static let requestTimeout: TimeInterval = 10
 
     private struct Entry {
         var config: RemoteConfig
@@ -147,10 +163,18 @@ package final class ConfigStore: @unchecked Sendable {
     private let lock = NSLock()
     private var entry: Entry?
     private var inFlight: (key: String, id: UUID, task: Task<RemoteConfig?, Never>)?
+    /// When the requests went out, the last hour's (at most `maxFetchesPerHour`), oldest first.
+    private var fetchTimes: [Date] = []
     private let clock: PintivClock
+    /// Waits out `requestTimeout`: real time (not `clock`, whose fakes return at once). A seam for tests.
+    private let timeoutWait: @Sendable (TimeInterval) async throws -> Void
 
-    package init(clock: PintivClock) {
+    package init(clock: PintivClock,
+                 timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+                     try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                 }) {
         self.clock = clock
+        self.timeoutWait = timeoutWait
     }
 
     private func lifetime(of config: RemoteConfig) -> TimeInterval {
@@ -171,25 +195,60 @@ package final class ConfigStore: @unchecked Sendable {
         cached(scope: scope)?.config
     }
 
-    /// The config for the credentials' scope (their key and API): the fresh cached copy, or a new
-    /// fetch from that API (shared with any fetch already running for the scope). Falls back to
-    /// the last copy when the fetch fails; nil when there is none.
+    /// How long ago this scope's config was fetched (nil without one).
+    package func age(scope: String) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry, entry.scope == scope else { return nil }
+        return clock.now().timeIntervalSince(entry.fetchedAt)
+    }
+
+    /// The config for the credentials' scope: the fresh cached copy, or the API's (a request
+    /// within the bounds, or the one already running). Falls back to the last copy when the fetch
+    /// fails or the bounds refuse it; nil when there is none. (The first open and the tour's
+    /// fetch: an open with a copy asks again through `refresh`.)
     package func load(credentials: RequestCredentials, transport: HTTPTransporting) async -> RemoteConfig? {
         let scope = credentials.scope
         if let cached = cached(scope: scope), cached.isFresh { return cached.config }
-        let task = fetchTask(credentials: credentials, transport: transport)
+        guard let task = refresh(credentials: credentials, transport: transport) else { return current(scope: scope) }
         let fetched = await task.value
         return fetched ?? current(scope: scope)
     }
 
-    private func fetchTask(credentials: RequestCredentials, transport: HTTPTransporting) -> Task<RemoteConfig?, Never> {
+    /// Whether `refresh` would ask the API now for this scope: a request already running for it
+    /// (which `refresh` shares, unless `joinRunning` is false), no copy yet, or a new one within
+    /// the bounds.
+    package func wouldRefresh(scope: String, joinRunning: Bool = true) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let inFlight, inFlight.key == scope { return joinRunning }
+        return mayStartLocked(scope: scope, now: clock.now())
+    }
+
+    /// Asks the API for the scope's config again: the request already running for the scope, or
+    /// a new one when the bounds allow it (always, with no copy for the scope yet). Nil when the
+    /// bounds refuse (or a request is running and `joinRunning` is false): the copy in use stays.
+    /// The answer, when it's a config, replaces the copy.
+    package func refresh(credentials: RequestCredentials, transport: HTTPTransporting,
+                         joinRunning: Bool = true) -> Task<RemoteConfig?, Never>? {
         lock.lock()
         defer { lock.unlock() }
         let key = credentials.scope
-        if let inFlight, inFlight.key == key { return inFlight.task }
+        if let inFlight, inFlight.key == key { return joinRunning ? inFlight.task : nil }
+        let now = clock.now()
+        guard mayStartLocked(scope: key, now: now) else {
+            PintivNetLog.debug("config request skipped: within the bounds")
+            return nil
+        }
+        fetchTimes.append(now)
+        if fetchTimes.count > ConfigStore.maxFetchesPerHour {
+            fetchTimes.removeFirst(fetchTimes.count - ConfigStore.maxFetchesPerHour)
+        }
         let id = UUID()
-        let task = Task.detached(priority: .utility) { [weak self] () -> RemoteConfig? in
-            let result = await transport.send(APIRequests.config(credentials))
+        let request = APIRequests.config(credentials)
+        let timeoutWait = timeoutWait
+        let task = Task.detached(priority: .userInitiated) { [weak self] () -> RemoteConfig? in
+            let result = await ConfigStore.send(request, transport: transport, timeoutWait: timeoutWait)
             guard let self else { return nil }
             var config: RemoteConfig?
             if case .success(let response) = result, response.status == 200 {
@@ -199,6 +258,43 @@ package final class ConfigStore: @unchecked Sendable {
         }
         inFlight = (key, id, task)
         return task
+    }
+
+    /// Whether a new request may start now (the lock held). Trims the request times first.
+    private func mayStartLocked(scope: String, now: Date) -> Bool {
+        // The last hour's, and none from the future (a clock set back).
+        fetchTimes.removeAll { now.timeIntervalSince($0) >= 3600 || $0 > now }
+        guard let entry, entry.scope == scope else { return true }
+        let gap = min(ConfigStore.minFetchGap, TimeInterval(max(0, entry.config.cacheSeconds)))
+        if let last = fetchTimes.last, now.timeIntervalSince(last) < gap { return false }
+        return fetchTimes.count < ConfigStore.maxFetchesPerHour
+    }
+
+    /// The request, or `.network` once `requestTimeout` has passed (the request is cancelled then).
+    private static func send(_ request: APIRequest, transport: HTTPTransporting,
+                             timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void)
+        async -> Result<HTTPResponse, TransportFailure> {
+        let sending = Task { await transport.send(request) }
+        let result: Result<HTTPResponse, TransportFailure> = await withCheckedContinuation { continuation in
+            let once = ResumeOnce<Result<HTTPResponse, TransportFailure>>(continuation)
+            let timer = Task {
+                do {
+                    try await timeoutWait(ConfigStore.requestTimeout)
+                } catch {
+                    return
+                }
+                once.resume(.failure(.network))
+            }
+            Task {
+                let answer = await sending.value
+                timer.cancel()
+                once.resume(answer)
+            }
+        }
+        // Timed out: the request is cancelled (an answer already in has no effect).
+        sending.cancel()
+        if case .failure(.network) = result { PintivNetLog.debug("config request failed or timed out") }
+        return result
     }
 
     /// Stores the fetched config, unless the fetch was cleared meanwhile (a host switch): then
@@ -233,8 +329,15 @@ package final class ConfigStore: @unchecked Sendable {
         entry = Entry(config: config, fetchedAt: clock.now(), scope: scope)
     }
 
+    /// Forgets the request times (for tests).
+    package func resetBoundsForTests() {
+        lock.lock()
+        defer { lock.unlock() }
+        fetchTimes = []
+    }
+
     /// Forgets the cached config and drops the answer of any fetch still running (a host switch,
-    /// and tests).
+    /// and tests). The request times stay: the bounds hold across a host switch.
     package func clear() {
         lock.lock()
         defer { lock.unlock() }

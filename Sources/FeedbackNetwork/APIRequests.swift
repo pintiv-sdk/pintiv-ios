@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.3.0"
+    package static let version = "0.3.1"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -131,6 +131,11 @@ package struct APIBase: Sendable, Equatable {
         return "\(host):\(port.map(String.init) ?? "443")|\(projectKey)"
     }
 
+    /// The base as a URL string (`https://api.pintiv.com`), as saved with a report in the outbox.
+    package var urlString: String {
+        url(path: "")?.absoluteString ?? "\(scheme)://\(host)"
+    }
+
     /// The URL of an API path with an optional query. Nil only when the parts can't make a URL.
     package func url(path: String, query: [URLQueryItem] = []) -> URL? {
         var components = URLComponents()
@@ -254,12 +259,31 @@ package enum APIRequests {
                           headers: headers, body: nil, base: credentials.base)
     }
 
+    /// `POST /v1/sdk/events`: a batch of the SDK's usage events (`body`, `{"events": [...]}`),
+    /// with the config request's headers (the install report's included).
+    package static func sdkEvents(_ credentials: RequestCredentials, body: Data,
+                                  report: InstallReport = .current) -> APIRequest {
+        var headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
+        headers["Content-Type"] = jsonType
+        return APIRequest(operationId: "postSdkAnalyticsEvents", method: .post, path: "/v1/sdk/events",
+                          headers: headers, body: body, base: credentials.base)
+    }
+
     /// `POST /v1/submissions`: `meta` as JSON and, when there is one, the masked screenshot, as
     /// `multipart/form-data`. The identity token and the session go along when the SDK has them.
     package static func submission(_ credentials: RequestCredentials, idempotencyKey: String,
                                    meta: SubmissionMeta, screenshot: Data?,
                                    boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         guard let metaJSON = try? meta.jsonData() else { return nil }
+        return submission(credentials, idempotencyKey: idempotencyKey, metaJSON: metaJSON, screenshot: screenshot,
+                          boundary: boundary)
+    }
+
+    /// `POST /v1/submissions` with `meta` already as JSON (a saved report sends the bytes it
+    /// first sent, so the server sees the same request under the same key).
+    package static func submission(_ credentials: RequestCredentials, idempotencyKey: String,
+                                   metaJSON: Data, screenshot: Data?,
+                                   boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         var parts = [Multipart.Part(name: "meta", fileName: nil, contentType: jsonType, data: metaJSON)]
         if let screenshot, let type = ImageSignature.contentType(of: screenshot) {
             parts.append(Multipart.Part(name: "screenshot", fileName: type == "image/png" ? "screenshot.png" : "screenshot.jpg",

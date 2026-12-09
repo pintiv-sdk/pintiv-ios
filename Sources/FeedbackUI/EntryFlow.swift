@@ -293,7 +293,7 @@ final class EntryCoordinator {
     /// A drag in pin mode left the frozen screen (114:4571): "Go to the screen" opens (or, when
     /// pin mode opened from its pin, comes back), the pin flying from `origin` (where the finger
     /// lifted, in the screen's coordinate space; nil: it fades in), with the hint "1. Scroll or go
-    /// to the part you mean". `entry`: how the closing pin mode was opened. True when the pin shows.
+    /// to the part you want". `entry`: how the closing pin mode was opened. True when the pin shows.
     @discardableResult
     func leaveToScroll(from origin: CGRect?, scene: UIWindowScene?, entry: FeedbackEntry) -> Bool {
         let entrance: PickScreenEntrance = origin.map { .flight(from: $0) } ?? .fadeIn

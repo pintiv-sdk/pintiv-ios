@@ -165,6 +165,9 @@ package struct RetryPolicy: Sendable {
     /// A `Retry-After` longer than this isn't waited for in memory: the request fails at once
     /// (rate limits are hourly; the user can try again later).
     package var maxRetryAfter: TimeInterval = 60
+    /// Whether no answer at all (`TransportFailure.network`) is tried again. Off for a send that
+    /// the outbox saves when it finds no connection.
+    package var retriesNetworkFailures = true
     /// A number in 0...1 for the jitter. Tests pin it.
     package var jitter: @Sendable () -> Double = { Double.random(in: 0...1) }
 
@@ -189,6 +192,7 @@ package struct RetryPolicy: Sendable {
         guard retriesSoFar < maxRetries else { return .stop }
         switch outcome {
         case .failure(.network):
+            guard retriesNetworkFailures else { return .stop }
             return .retry(after: backoff(retry: retriesSoFar + 1))
         case .failure:
             return .stop

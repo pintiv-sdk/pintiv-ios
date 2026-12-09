@@ -175,12 +175,33 @@ final class FeedbackSession {
 
     // MARK: Opening
 
-    /// Asks the project's config what `open()` may do. The default: the cached config (a stale
-    /// one is refreshed in the background), or else a fetch that waits 3 seconds at most.
+    /// Asks the project's config what `open()` may do. The default: the config in use, or else a
+    /// fetch that waits 3 seconds at most.
     var immediateDecision: @MainActor () -> OpenDecision? = { NetworkBridge.network.immediateOpenDecision() }
     var awaitedDecision: @Sendable () async -> OpenDecision = { await NetworkBridge.network.openDecision() }
-    /// True while `open()` waits for the first config (nothing is on screen yet).
+    /// With a config in use, every open asks for it again: the wait for the fresh one (600 ms at
+    /// most, off the main thread), or nil when no request is due (the bounds): then the open goes
+    /// on at once. Never from a unit-test process, whose tests give their own (no test reaches a
+    /// pintiv host).
+    var freshDecision: @MainActor () -> (@Sendable () async -> OpenDecision?)? = FeedbackSession.liveFreshDecision
+    static let liveFreshDecision: @MainActor () -> (@Sendable () async -> OpenDecision?)? = {
+        guard !NetworkBridge.isUnitTestProcess else { return nil }
+        return NetworkBridge.network.freshOpenDecision()
+    }
+    /// The same for a capture that continues a flow whose open asked already (the chooser's pick,
+    /// the waiting pin's tap, the banner's accept): a request still running is that open's and
+    /// isn't waited for again; past the 5 s gap (the pin tapped again later) it asks, as an open.
+    var followOnFreshDecision: @MainActor () -> (@Sendable () async -> OpenDecision?)? = FeedbackSession.liveFollowOnFreshDecision
+    static let liveFollowOnFreshDecision: @MainActor () -> (@Sendable () async -> OpenDecision?)? = {
+        guard !NetworkBridge.isUnitTestProcess else { return nil }
+        return NetworkBridge.network.freshOpenDecision(joinRunning: false)
+    }
+    /// True while `open()` waits for a config (the first one, or the fresh one): nothing of
+    /// pintiv's is on screen yet, and the app stays usable.
     private(set) var isWaitingForConfig = false
+    /// Whether anything asked feedback to open in this process: until then, coming back to the
+    /// foreground asks the API nothing (nothing runs until feedback opens).
+    private(set) var hasAskedToOpen = false
 
     /// `Pintiv.open()`: what the project's config says comes first (`entry`): the chooser, or
     /// capture on the screen on show (today's behavior, and the fallback).
@@ -200,6 +221,9 @@ final class FeedbackSession {
     func startCapture(entry: FeedbackEntry? = nil) {
         open(allowsChooser: false, request: FeedbackOpenRequest(entry: entry ?? self.entry.flowEntry, origin: nil))
     }
+
+    /// Set while the session closes after Send saved the report offline.
+    private var closingSavedOffline = false
 
     /// How the session on show was opened (`opened`'s `entry`).
     private(set) var sessionEntry: FeedbackEntry = .open
@@ -228,21 +252,55 @@ final class FeedbackSession {
         guard settings.isEnabled, phase == .idle, !isWaitingForConfig, !entry.isShowingUI else { return }
         // A where-to-find tip on show goes: pintiv's own UI takes over.
         tour().feedbackWillOpen()
+        // Reports saved offline get another try (a folder listing off the main thread first).
+        OutboxCoordinator.shared.feedbackOpened()
+        hasAskedToOpen = true
+        let provider: @Sendable () async -> OpenDecision
+        let usesNewest: Bool
         if let decision = immediateDecision() {
-            open(decision: decision, allowsChooser: allowsChooser, request: request)
-            return
+            // A config in use: the open asks for it again, so a change made in the dashboard shows
+            // now. It waits 600 ms at most for the answer, then goes on with the newest config it
+            // has (the fresh one is kept when it comes later, for the next open). No request due
+            // (the bounds): it opens at once. One wait per action: a shake (`FeedbackTriggers` asked
+            // before deciding to open) opens with the newest config at once, and a capture that
+            // continues a flow (the chooser's pick, the waiting pin's tap, the screenshot banner's
+            // accept: `allowsChooser` false) doesn't wait again for its open's request.
+            let ask = allowsChooser ? freshDecision : followOnFreshDecision
+            guard request.entry != .shake, let fresh = ask() else {
+                open(decision: decision, allowsChooser: allowsChooser, request: request)
+                return
+            }
+            provider = { await fresh() ?? decision }
+            usesNewest = true
+        } else {
+            // No config yet (the first open, never at launch): ask for it first, so the remote off
+            // switch and the server's excluded screens hold from the first open.
+            provider = awaitedDecision
+            usesNewest = false
         }
-        // No config yet (the first open, never at launch): ask for it first, so the remote off
-        // switch and the server's excluded screens hold from the first open. The app stays
-        // usable meanwhile; a second open() while waiting does nothing.
+        // The app stays usable meanwhile; a second open() while waiting does nothing.
         isWaitingForConfig = true
         let generationAtStart = generation
-        let provider = awaitedDecision
+        let firstConfig = awaitedDecision
         Task { @MainActor [weak self] in
-            let decision = await provider()
+            var decision = await provider()
             guard let self else { return }
+            // A drop meanwhile (`reset()`, a host switch) cleared the wait already: a newer open's
+            // wait is left alone.
+            guard self.generation == generationAtStart else { return }
+            if usesNewest {
+                if let newest = self.immediateDecision() {
+                    // The newest config at the moment the UI shows: one that came after the wait is used.
+                    decision = newest
+                } else {
+                    // No config for the project and host in use any more (switched during the
+                    // wait): never the old one's; this open waits for a first config, as a first open.
+                    decision = await firstConfig()
+                    guard self.generation == generationAtStart else { return }
+                }
+            }
             self.isWaitingForConfig = false
-            guard self.generation == generationAtStart, self.phase == .idle, !self.entry.isShowingUI else {
+            guard self.phase == .idle, !self.entry.isShowingUI else {
                 if !allowsChooser, !self.isOpen { self.entry.feedbackClosed(sent: false) }
                 return
             }
@@ -440,6 +498,13 @@ final class FeedbackSession {
             guard let self, self.generation == session else { return }
             switch reason {
             case .sent: self.close(.sent)
+            case .savedOffline:
+                // Closes as when sent (it will be), then O2's pill. Not "sent" for "Go to the
+                // screen" (no "Sent!" tip, not counted as sent): it was only saved.
+                self.closingSavedOffline = true
+                self.close(.sent)
+                self.closingSavedOffline = false
+                OutboxCoordinator.shared.reportSaved()
             case .keptDraft: self.close(.keptDraft)
             case .dropped: self.close(.dropped)
             }
@@ -550,6 +615,31 @@ final class FeedbackSession {
         }
     }
 
+    // MARK: Usage analytics
+
+    /// While closing: the flow's state just before the close (so `cancelled` carries the step it
+    /// was left at).
+    private var closingUsageState: UsageFlowState?
+
+    /// The open flow's step and screens, for its usage events; nil when feedback is closed.
+    var usageState: UsageFlowState? { closingUsageState ?? liveUsageState() }
+
+    private func liveUsageState() -> UsageFlowState? {
+        guard phase != .idle else { return nil }
+        // Screenshot mode covers its screen even while the composer's copy is still being encoded;
+        // otherwise the composer says (text only, a removed screenshot, a restored draft's).
+        let screens = phase == .screenshot || composer?.hasScreenshot == true ? 1 : 0
+        return UsageFlowState(step: liveUsageStep(), screens: screens)
+    }
+
+    private func liveUsageStep() -> UsageStep {
+        if composer?.isSending == true { return .sending }
+        if overlayController?.drawing?.isOpen == true { return .draw }
+        if case .textOnly = phase { return .comment }
+        if composer != nil, composerShownGeneration == generation { return .comment }
+        return .pin
+    }
+
     // MARK: Closing
 
     func cancel() {
@@ -559,7 +649,20 @@ final class FeedbackSession {
     /// Closes the session: the overlay goes, the screenshot is freed, and the draft is dropped or
     /// kept as `kind` says. Back to where the person was (the app's key window and keyboard).
     func close(_ kind: CloseKind) {
-        guard phase != .idle else { return }
+        guard phase != .idle else {
+            // Nothing on screen, but an open may be waiting for its config: a drop (`reset()`, a
+            // host switch) drops it too, so it never opens afterwards.
+            if kind == .dropped {
+                generation += 1
+                // So a new open isn't turned away while the dropped one's wait runs out.
+                isWaitingForConfig = false
+            }
+            return
+        }
+        // Where the flow was, for the close's usage events (`cancelled`'s `step`), read before
+        // anything goes.
+        closingUsageState = liveUsageState()
+        let usageFlow = UsageAnalytics.shared.flowToken
         generation += 1
         phase = .idle
         pinHereEntrance = nil
@@ -572,10 +675,11 @@ final class FeedbackSession {
         // Sent, for "Go to the screen": the server took it (the Thanks stage, however the sheet
         // then closed), or a send still running that carries on in the network layer. A drop
         // (`reset()`, a host switch) never counts.
-        var delivered = kind == .sent
+        var delivered = kind == .sent && !closingSavedOffline
         var leftToScroll: CGRect??
         if case let .leftToScroll(origin) = kind { leftToScroll = .some(origin) }
-        if let model = composer, kind != .dropped, leftToScroll == nil, model.stage == .success || model.isSending {
+        if let model = composer, kind != .dropped, leftToScroll == nil, !closingSavedOffline,
+           model.stage == .success || model.isSending {
             delivered = true
         }
         let scene = overlay?.windowScene
@@ -623,6 +727,10 @@ final class FeedbackSession {
         restoreKey()
         FloatingButtonController.shared.refresh()
         if kind == .cancelled || kind == .appLeft { PintivStore.shared.emit(.cancelled) }
+        // The flow ends here, after its last event: what follows (the pick-screen pin coming back,
+        // a tour tip) isn't part of it.
+        closingUsageState = nil
+        UsageAnalytics.shared.feedbackClosed(token: usageFlow)
         if let leftToScroll {
             // "Go to the screen" opens (or its pin comes back), the pin flying from where the
             // finger lifted, with the hint to scroll first.
@@ -708,7 +816,10 @@ final class FeedbackSession {
         allowsWindowWithoutScene = false
         immediateDecision = { NetworkBridge.network.immediateOpenDecision() }
         awaitedDecision = { await NetworkBridge.network.openDecision() }
+        freshDecision = FeedbackSession.liveFreshDecision
+        followOnFreshDecision = FeedbackSession.liveFollowOnFreshDecision
         isWaitingForConfig = false
+        hasAskedToOpen = false
         pinsGate = { PinsGate.isOn($0, environment: PinsGate.currentEnvironment) }
         anchorCapture = { point, window in PinAnchorCapture.capture(atNormalized: point, in: window) }
         appWindowProvider = nil

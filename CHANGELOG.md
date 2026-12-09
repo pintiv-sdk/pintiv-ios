@@ -3,6 +3,46 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.3.1] - 2026-12-09
+
+Offline reports, fresh project settings on every open, and anonymous usage counts. No new
+permission, Info.plist key or background mode; still iOS 15.1 or later.
+
+- Offline reports: with no connection, Send saves the report (its screenshot already masked) on
+  the device and shows "Saved. Sends when you're back online."; while the comment sheet is open
+  offline, a note above Send says so. Saved reports send themselves, oldest first, when the
+  connection comes back, when the app comes to the foreground, at `configure` and when feedback
+  opens, even after the app was quit, and only for the same user; "2 saved reports sent" confirms
+  it. My feedback lists them under "Waiting to send", with Discard. At most 10 reports or 50 MB,
+  each kept 7 days at most. See "What the SDK keeps on the device" in the README.
+- Fresh settings: `open()`, `pointOut(from:)`, `pinHere(from:)`, shake and the screenshot prompt ask
+  for the project's settings on every open and wait up to 600 ms for them, so a change made in the
+  dashboard shows the next time feedback opens (3 seconds the first time, as before). Coming back to
+  the foreground, once something asked feedback to open in this launch, the app asks again when its
+  settings are a minute old or more.
+- Anonymous usage counts: the SDK sends pintiv counts of its own feedback flow (the events
+  `onEvent` gets, how long each step took and where feedback was left), with the random install
+  ID, and never text, screenshots, screen names or user IDs. `configure` takes
+  `usageAnalytics: false` to send none. The privacy manifest declares them as Product Interaction
+  for Analytics, not linked to the user and not used for tracking.
+
+Changed:
+
+- "Go to the screen"'s scroll hint now says "Scroll or go to the part you want".
+- `configure(projectKey:apiHost:haptics:usageAnalytics:)` has the new `usageAnalytics` parameter
+  (`true` by default), so existing calls compile unchanged.
+- `Pintiv.reset()` also deletes the reports saved offline.
+- A Send that finds no connection fires `reportSavedOffline` instead of `submitFailed`. A saved
+  report fires `savedReportSent` when it goes (not `submitted`), and `submitFailed` if pintiv
+  refuses it later.
+- `PintivEvent` has new cases, so a `switch` over it with no `default` no longer compiles. Nothing
+  is deprecated or removed.
+
+New events, counts only: `reportSavedOffline`, `savedReportSent`, `savedReportDiscarded` and
+`savedReportExpired`. `PintivEventProperties` adds `waitSeconds` (how long a sent report waited)
+and `reason` (why a saved report was deleted unsent: `age`, `limit`, `signOut`, `hostChange` or
+`refused`).
+
 ## [0.3.0] - 2026-12-08
 
 Pins on the screen, drawing, similar feedback, My feedback, new ways to open feedback, an intro

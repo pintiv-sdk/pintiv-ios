@@ -123,6 +123,9 @@ struct MyFeedbackSheetView: View {
     /// The sheet's bottom safe area (the home indicator's), read once laid out.
     @State private var bottomInset: CGFloat = 0
     @ObservedObject private var thumbnails = MyFeedbackThumbnails.shared
+    @ObservedObject private var outbox = OutboxCoordinator.shared
+    /// The saved report whose Discard waits for its confirmation.
+    @State private var discarding: SavedReportRow?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -155,8 +158,22 @@ struct MyFeedbackSheetView: View {
         .onPreferenceChange(MyFeedbackBottomInsetKey.self) { bottomInset = $0 }
         .ignoresSafeArea(.container, edges: model.thread == nil && showsPoweredBy ? .bottom : [])
         .background(Color(theme.surface).ignoresSafeArea())
-        .onAppear { model.loadIfNeeded() }
+        .onAppear {
+            model.loadIfNeeded()
+            model.saved.refresh(revision: outbox.revision)
+        }
+        .onChange(of: outbox.revision) { model.saved.refresh(revision: $0) }
         .onChange(of: model.thread != nil) { open in onThreadChange(open) }
+        .alert(PintivStrings.discardSavedTitle, isPresented: Binding(get: { discarding != nil },
+                                                                      set: { if !$0 { discarding = nil } })) {
+            Button(PintivStrings.discard, role: .destructive) {
+                if let row = discarding { model.saved.confirmDiscard(row) }
+                discarding = nil
+            }
+            Button(PintivStrings.cancel, role: .cancel) { discarding = nil }
+        } message: {
+            Text(PintivStrings.discardSavedMessage)
+        }
     }
 
     // MARK: Header
@@ -223,6 +240,19 @@ struct MyFeedbackSheetView: View {
 
     @ViewBuilder
     private var list: some View {
+        if model.saved.rows.isEmpty {
+            serverList
+        } else {
+            // O3: the saved reports on top, then the server's list (or its state) under "Sent".
+            SavedAndSentList(model: model, saved: model.saved, theme: theme, thumbnails: thumbnails,
+                             onDiscard: { discarding = $0 }, message: { title, text, retry in
+                                 AnyView(message(title: title, text: text, retry: retry).padding(.vertical, 12))
+                             })
+        }
+    }
+
+    @ViewBuilder
+    private var serverList: some View {
         switch model.loadState {
         case .idle, .loading:
             ProgressView()
@@ -442,4 +472,68 @@ enum MyFeedbackLayout {
 struct MyFeedbackBottomInsetKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// O3's list: "Waiting to send · N" and the saved reports, then "Sent" and the server's items (or
+/// a spinner, the failure or nothing, under the saved reports).
+private struct SavedAndSentList: View {
+    @ObservedObject var model: MyFeedbackModel
+    @ObservedObject var saved: SavedReportsModel
+    let theme: PintivTheme
+    @ObservedObject var thumbnails: MyFeedbackThumbnails
+    let onDiscard: (SavedReportRow) -> Void
+    let message: (String?, String, Bool) -> AnyView
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                MyFeedbackSectionHeader(text: PintivStrings.waitingToSendHeader(saved.rows.count),
+                                        accessibilityText: "\(PintivStrings.waitingToSendAccessibilityHeader), \(saved.rows.count)",
+                                        theme: theme, identifier: "pintiv.myFeedback.waitingHeader")
+                    .padding(.bottom, -4)
+                let now = saved.now()
+                ForEach(saved.rows) { row in
+                    SavedReportCard(row: row, thumbnail: saved.thumbnails[row.id], now: now, theme: theme,
+                                    onDiscard: { onDiscard(row) })
+                }
+                server
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+        }
+    }
+
+    @ViewBuilder
+    private var server: some View {
+        switch model.loadState {
+        case .idle, .loading:
+            ProgressView()
+                .progressViewStyle(CircularProgressViewStyle(tint: Color(theme.primary)))
+                .frame(maxWidth: .infinity, minHeight: 60)
+                .accessibilityLabel(Text(MyFeedbackStrings.loading))
+                .accessibilityIdentifier("pintiv.myFeedback.loading")
+        case .failed:
+            message(nil, model.isFeatureOff ? MyFeedbackStrings.offMessage : MyFeedbackStrings.failedMessage,
+                    !model.isFeatureOff)
+                .accessibilityIdentifier("pintiv.myFeedback.failed")
+        case .loaded where model.items.isEmpty:
+            EmptyView()
+        case .loaded:
+            MyFeedbackSectionHeader(text: PintivStrings.sentHeader, accessibilityText: PintivStrings.sentHeader,
+                                    theme: theme, identifier: "pintiv.myFeedback.sentHeader")
+                .padding(.top, 6)
+                .padding(.bottom, -4)
+            ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                Button { model.open(item) } label: {
+                    MyFeedbackRowView(info: model.rowInfo(item), theme: theme, thumbnails: thumbnails)
+                }
+                .buttonStyle(MyFeedbackPressStyle())
+                .accessibilityElement(children: .combine)
+                .accessibilityHint(Text(MyFeedbackStrings.itemHint))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityIdentifier("pintiv.myFeedback.item.\(index)")
+            }
+        }
+    }
 }
