@@ -83,6 +83,9 @@ package struct SubmissionMeta: Sendable, Equatable {
     /// The drawing's marks (with a screenshot only), already within the server's limits
     /// (`DrawAnnotations.sendable`). Nil or empty: `annotations` isn't sent.
     package var annotations: [DrawAnnotation]?
+    /// The person's choice about update emails for this feedback: `false` when they turned them
+    /// off, `true` when they turned them back on; nil (not sent) when they chose nothing.
+    package var updates: Bool?
 
     /// The JSON the spec asks for: `type` and `screenId` are always there (null when unknown),
     /// optional fields only when set.
@@ -106,6 +109,7 @@ package struct SubmissionMeta: Sendable, Equatable {
             if let anchor = anchor?.sendable { object["anchor"] = anchor.jsonObject() }
         }
         if let annotations, !annotations.isEmpty { object["annotations"] = annotations.map { $0.jsonObject() } }
+        if let updates { object["updates"] = updates }
         if let capture {
             object["capture"] = [
                 "width": capture.width,
@@ -170,12 +174,15 @@ package enum APIFailure: Error, Sendable, Equatable {
     /// Any other status.
     case unexpected(status: Int)
 
+    /// `400` `too_many_images` is `invalidRequest` (the SDK never sends more than 3), and `413`
+    /// `image_too_large` is `payloadTooLarge`, as every other refusal of those statuses.
     package static func from(_ response: HTTPResponse, now: Date) -> APIFailure {
         let code = response.errorCode
         switch response.status {
         case 400: return code == "invalid_code" ? .invalidCode : .invalidRequest
         case 401: return .unauthorized(code: code)
-        case 403: return code == "feature_off" ? .featureOff : .feedbackDisabled
+        case 403 where code == "feature_off": return .featureOff
+        case 403: return .feedbackDisabled
         case 404: return .signInMethodUnavailable
         case 409: return .conflict
         case 413: return .payloadTooLarge
@@ -253,9 +260,10 @@ package enum SubmissionBuilder {
         var screenshot = draft.screenshot
         if screenshot?.isEmpty == true { screenshot = nil }
         if let data = screenshot {
-            guard ImageSignature.contentType(of: data) != nil else { return .failure(.unsupportedMediaType) }
+            guard ImageSignature.screenshotType(of: data) != nil else { return .failure(.unsupportedMediaType) }
             guard data.count <= maxUploadBytes else { return .failure(.payloadTooLarge) }
         }
+        if case .failure(let failure) = checkImages(draft.images) { return .failure(failure) }
         var email = draft.contactEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = email, !(3...320).contains(value.unicodeScalars.count) || !value.contains("@") { email = nil }
         let screenId = draft.screenId.flatMap { $0.isEmpty ? nil : DeviceInfo.prefix($0, scalars: maxScreenIdLength) }
@@ -265,8 +273,23 @@ package enum SubmissionBuilder {
                                   capture: screenshot == nil ? nil : draft.capture.map(clamped),
                                   context: keptContext(context),
                                   anchor: screenshot == nil || draft.pin == nil ? nil : draft.anchor?.sendable,
-                                  annotations: screenshot == nil ? nil : sendableAnnotations(draft.annotations))
+                                  annotations: screenshot == nil ? nil : sendableAnnotations(draft.annotations),
+                                  updates: draft.updatesChoice)
         return .success((meta, screenshot))
+    }
+
+    /// The attached images as the server takes them: at most 3 (`invalidRequest`), each
+    /// non-empty (`invalidRequest`), at most 2,097,152 bytes (`payloadTooLarge`) and a JPEG, PNG
+    /// or WebP by its signature (`unsupportedMediaType`). Never trimmed: what is sent is what the
+    /// person attached, or nothing.
+    package static func checkImages(_ images: [Data]) -> Result<Void, APIFailure> {
+        guard images.count <= APIRequests.maxImages else { return .failure(.invalidRequest) }
+        for image in images {
+            guard !image.isEmpty else { return .failure(.invalidRequest) }
+            guard image.count <= APIRequests.maxImageBytes else { return .failure(.payloadTooLarge) }
+            guard ImageSignature.contentType(of: image) != nil else { return .failure(.unsupportedMediaType) }
+        }
+        return .success(())
     }
 
     /// The drawing's marks within the server's limits; nil when none is left.

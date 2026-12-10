@@ -103,6 +103,8 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
     private let onDone: ([CGRect]) -> Void
     private let onRemove: () -> Void
     private let onCancel: () -> Void
+    /// "Draw", when given: the customer's masks so far, then the drawing tools open.
+    private let onDraw: (([CGRect]) -> Void)?
 
     /// True while a drag across the image hides an area ("Hide an area" is on).
     private(set) var isHiding = false
@@ -121,6 +123,7 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
     private let actionStack = UIStackView()
     private let hideButton = UIButton(type: .system)
     private let removeButton = UIButton(type: .system)
+    private let drawButton = UIButton(type: .system)
     private var appMaskViews: [ReviewMaskView] = []
     private var customerMaskViews: [ReviewMaskView] = []
     private var previewView: ReviewMaskView?
@@ -137,8 +140,10 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
          onAreaHidden: @escaping () -> Void,
          onDone: @escaping ([CGRect]) -> Void,
          onRemove: @escaping () -> Void,
-         onCancel: @escaping () -> Void) {
+         onCancel: @escaping () -> Void,
+         onDraw: (([CGRect]) -> Void)? = nil) {
         self.theme = theme
+        self.onDraw = onDraw
         self.image = image
         self.pin = pin.flatMap { $0.x.isFinite && $0.y.isFinite ? $0 : nil }
         self.appMasks = appMasks.filter { $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite }
@@ -307,15 +312,24 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
         removeButton.accessibilityIdentifier = "pintiv.review.remove"
         removeButton.accessibilityHint = PintivStrings.removeScreenshotHint
         removeButton.addTarget(self, action: #selector(removeTapped), for: .touchUpInside)
-        for button in [hideButton, removeButton] {
+        drawButton.accessibilityIdentifier = "pintiv.review.draw"
+        drawButton.accessibilityHint = PintivStrings.reviewDrawHint
+        drawButton.addTarget(self, action: #selector(drawTapped), for: .touchUpInside)
+        for button in [hideButton, removeButton, drawButton] {
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         }
 
-        let row = UIStackView(arrangedSubviews: [hideButton, removeButton])
+        // With Draw, "Hide an area" and "Draw" share the row and "Remove screenshot" goes under
+        // them (three don't fit across a phone).
+        let row = UIStackView(arrangedSubviews: onDraw == nil ? [hideButton, removeButton] : [hideButton, drawButton])
         row.spacing = 16
         row.alignment = .center
         row.translatesAutoresizingMaskIntoConstraints = false
         actionStack.addArrangedSubview(row)
+        if onDraw != nil {
+            actionStack.addArrangedSubview(removeButton)
+            actionStack.spacing = 4
+        }
         actionStack.axis = .vertical
         actionStack.alignment = .center
         actionRow = row
@@ -370,7 +384,7 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
 
         var done = UIButton.Configuration.plain()
         done.title = PintivStrings.reviewDone
-        done.baseForegroundColor = theme.primary
+        done.baseForegroundColor = theme.accentText
         done.titleTextAttributesTransformer = font(.body)
         doneButton.configuration = done
 
@@ -391,9 +405,23 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
         hideButton.accessibilityHint = UIAccessibility.isVoiceOverRunning ? PintivStrings.hideAreaVoiceOver : PintivStrings.hideAreaHint
         hideButton.accessibilityTraits = isHiding ? [.button, .selected] : .button
 
+        // "Draw": the same tonal pill as "Hide an area", with a pencil.
+        var draw = UIButton.Configuration.filled()
+        draw.title = PintivStrings.reviewDraw
+        draw.image = UIImage(systemName: "pencil")
+        draw.imagePadding = 6
+        draw.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .callout)
+        draw.baseBackgroundColor = theme.primaryContainer
+        draw.baseForegroundColor = theme.onPrimaryContainer
+        draw.cornerStyle = .capsule
+        draw.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+        draw.titleTextAttributesTransformer = font(.subheadline)
+        draw.titleAlignment = .center
+        drawButton.configuration = draw
+
         var remove = UIButton.Configuration.plain()
         remove.title = PintivStrings.removeScreenshot
-        remove.baseForegroundColor = theme.primary
+        remove.baseForegroundColor = theme.accentText
         remove.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
         remove.titleTextAttributesTransformer = font(.subheadline)
         remove.titleAlignment = .center
@@ -451,8 +479,10 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
         let names = [PintivStrings.hideTopThird, PintivStrings.hideMiddleThird, PintivStrings.hideBottomThird]
         return names.enumerated().map { third, name in
             UIAccessibilityCustomAction(name: name) { [weak self] _ in
-                guard let self, let band = ReviewMaskList.band(third) else { return false }
-                return self.addMask(band)
+                PintivFailSafe.value(.mask, fallback: false) {
+                    guard let self, let band = ReviewMaskList.band(third) else { return false }
+                    return self.addMask(band)
+                }
             }
         }
     }
@@ -544,11 +574,53 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
         onDone(maskList.masks)
     }
 
+    /// "Remove screenshot" asks first: remove anyway, hide just a part, or keep it.
     @objc private func removeTapped() {
-        guard !finished else { return }
+        guard !finished, presentedViewController == nil else { return }
+        let confirm = RemoveScreenshotConfirm.make(
+            theme: theme,
+            onRemove: { [weak self] in self?.answerRemoveConfirm(.remove) },
+            onHidePart: { [weak self] in self?.answerRemoveConfirm(.hidePart) },
+            onKeep: { [weak self] in self?.answerRemoveConfirm(.keep) })
+        CommentEvents.screenshotRemoveAsked()
+        presentRemoveConfirm(confirm)
+    }
+
+    /// Shows the remove question. Tests replace it to catch the question.
+    lazy var presentRemoveConfirm: (RemoveScreenshotConfirmViewController) -> Void = { [weak self] confirm in
+        self?.present(confirm, animated: true)
+    }
+
+    /// "Draw": closes the review (keeping the areas hidden so far) and opens the drawing tools.
+    @objc private func drawTapped() {
+        guard !finished, let onDraw else { return }
         finished = true
         endPreview()
-        onRemove()
+        onDraw(maskList.masks)
+    }
+
+    /// The answers to the remove question.
+    enum RemoveConfirmAnswer {
+        case remove, hidePart, keep
+    }
+
+    /// Acts on the remove question's answer: "Remove anyway" drops the screenshot, "Hide part"
+    /// turns on Hide an area, "Keep it" does nothing. "Remove anyway" is counted as
+    /// `screenshotRemoved` where the screenshot goes (`ComposerModel.removeScreenshot`); the
+    /// others as `screenshotRemoveCancelled`.
+    func answerRemoveConfirm(_ answer: RemoveConfirmAnswer) {
+        guard !finished else { return }
+        switch answer {
+        case .remove:
+            finished = true
+            endPreview()
+            onRemove()
+        case .hidePart:
+            CommentEvents.screenshotRemoveCancelled(via: .hidePart)
+            setHiding(true)
+        case .keep:
+            CommentEvents.screenshotRemoveCancelled(via: .keep)
+        }
     }
 
     private func cancel() {
@@ -559,8 +631,10 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
     }
 
     override func accessibilityPerformEscape() -> Bool {
-        cancel()
-        return true
+        PintivFailSafe.value(.sheet, fallback: false) {
+            cancel()
+            return true
+        }
     }
 }
 
@@ -673,9 +747,11 @@ final class ReviewMaskView: UIView {
     }
 
     override func accessibilityActivate() -> Bool {
-        guard kind == .customer, let onUndo else { return false }
-        onUndo()
-        return true
+        PintivFailSafe.value(.sheet, fallback: false) {
+            guard kind == .customer, let onUndo else { return false }
+            onUndo()
+            return true
+        }
     }
 }
 

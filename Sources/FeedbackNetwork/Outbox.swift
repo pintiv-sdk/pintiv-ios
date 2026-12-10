@@ -33,9 +33,18 @@ package struct OutboxItem: Codable, Sendable, Equatable {
     /// report saved before it (by an earlier process, or under an earlier epoch).
     package var process: String
     package var epoch: Int
+    /// The attached images' sizes in bytes, in order (each in `<id>.<n>.img`, n from 1).
+    /// Nil (an item saved before images) or empty: none.
+    package var imageBytes: [Int]? = nil
+    /// A one-way hash of the signed-in customer at Send (`OutboxIdentity.customerHash`),
+    /// when the session's customer was known: a newer session of the same customer sends it
+    /// too. Nil (signed out, unknown, or an item saved before it): only that session does.
+    package var customerHash: String? = nil
 
+    /// The attached images' sizes, in order (empty without any).
+    package var imageSizes: [Int] { imageBytes ?? [] }
     /// What it counts for the 50 MB cap.
-    package var size: Int { meta.count + screenshotBytes }
+    package var size: Int { meta.count + screenshotBytes + imageSizes.reduce(0, +) }
     package var hasScreenshot: Bool { screenshotBytes > 0 }
 }
 
@@ -100,6 +109,14 @@ package enum OutboxIdentity {
         return hmacHex("\(scope):session:\(token)", key: key)
     }
 
+    /// The lowercase hex HMAC of `"<scope>:customer:<email>"` (the address trimmed and
+    /// lowercased); nil without an address. The address itself is never kept.
+    package static func customerHash(scope: String, email: String?, key: Data) -> String? {
+        guard let address = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !address.isEmpty else { return nil }
+        return hmacHex("\(scope):customer:\(address)", key: key)
+    }
+
     static func subject(of token: String) -> String? {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3, parts[1].count <= IdentityStore.maxTokenLength else { return nil }
@@ -129,10 +146,23 @@ package enum OutboxScreenshot: Equatable {
     case unreadable
 }
 
+/// A saved report's attached images, as read from the disk.
+package enum OutboxImages: Equatable {
+    /// The report has none.
+    case none
+    /// Every one, in order.
+    case data([Data])
+    /// One is gone or cut short: it can't be sent as saved.
+    case missing
+    /// One is there but can't be read now (before the first unlock): later.
+    case unreadable
+}
+
 /// The reports waiting to be sent, on disk: `Application Support/pintiv/outbox`, excluded from
 /// backup, each file written with `completeUntilFirstUserAuthentication` protection. One
-/// `<id>.json` (the item) and, with a screenshot, one `<id>.jpg` per report. At most 10 reports
-/// or 50 MB (the oldest goes first) and 7 days each.
+/// `<id>.json` (the item), with a screenshot one `<id>.jpg`, and with attached images one
+/// `<id>.<n>.img` each (n from 1, at most 3), per report. At most 10 reports or 50 MB, images
+/// counted (the oldest goes first), and 7 days each.
 ///
 /// Every member does file work: call it off the main thread. Members are serialised by a lock;
 /// failures are dropped (logged in debug builds), never thrown.
@@ -187,6 +217,24 @@ package final class OutboxStore: @unchecked Sendable {
         }
     }
 
+    /// The saved images of `item`, in order (`.none` without any). Any one gone or cut short
+    /// makes it `.missing`: the report can't be sent as it was.
+    package func images(for item: OutboxItem) -> OutboxImages {
+        let sizes = item.imageSizes
+        guard !sizes.isEmpty, OutboxStore.isSafeName(item.id) else { return .none }
+        return lock.pintivLocked {
+            var images: [Data] = []
+            for (index, size) in sizes.enumerated() {
+                let url = attachmentURL(item.id, index: index + 1)
+                guard fileManager.fileExists(atPath: url.path) else { return .missing }
+                guard let data = try? Data(contentsOf: url) else { return .unreadable }
+                guard data.count == size else { return .missing }
+                images.append(data)
+            }
+            return .data(images)
+        }
+    }
+
     /// The item `id` as it is on disk now (nil when it's gone or can't be read).
     package func item(id: String) -> OutboxItem? {
         guard OutboxStore.isSafeName(id) else { return nil }
@@ -198,19 +246,28 @@ package final class OutboxStore: @unchecked Sendable {
 
     // MARK: Writing
 
-    /// Saves `item` (and its screenshot), then keeps the outbox within 10 items and 50 MB by
-    /// deleting the oldest others. Returns whether it was saved, and the items deleted for room.
-    /// `keeping`: items never deleted for room (the one a flush is sending).
+    /// Saves `item` (with its screenshot and attached images), then keeps the outbox within 10
+    /// items and 50 MB by deleting the oldest others. Returns whether it was saved, and the items
+    /// deleted for room. `keeping`: items never deleted for room (the one a flush is sending).
+    /// More than 3 images, or an empty or oversized one, saves nothing.
     @discardableResult
-    package func add(_ item: OutboxItem, screenshot: Data?, keeping: Set<String> = []) -> (saved: Bool, dropped: [OutboxItem]) {
+    package func add(_ item: OutboxItem, screenshot: Data?, images: [Data] = [],
+                     keeping: Set<String> = []) -> (saved: Bool, dropped: [OutboxItem]) {
         lock.pintivLocked {
             var item = item
             item.screenshotBytes = screenshot?.count ?? 0
+            item.imageBytes = images.isEmpty ? nil : images.map(\.count)
+            guard OutboxStore.isValidImageSizes(item.imageBytes) else { return (false, []) }
             guard item.size <= OutboxStore.maxBytes, OutboxStore.isSafeName(item.id) else { return (false, []) }
             guard prepareDirectory() else { return (false, []) }
             do {
                 if let screenshot, !screenshot.isEmpty {
                     try screenshot.write(to: imageURL(item.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
+                // The same protection as the screenshot (and the same folder, excluded from backup).
+                for (index, image) in images.enumerated() {
+                    try image.write(to: attachmentURL(item.id, index: index + 1),
+                                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .millisecondsSince1970
@@ -290,17 +347,39 @@ package final class OutboxStore: @unchecked Sendable {
 
     private func itemURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).json") }
     private func imageURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).jpg") }
+    /// An attached image's file (`index` from 1).
+    private func attachmentURL(_ id: String, index: Int) -> URL { directory.appendingPathComponent("\(id).\(index).img") }
 
     /// Only names the store made (a UUID's characters).
     static func isSafeName(_ id: String) -> Bool {
         !id.isEmpty && id.count <= 64 && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
     }
 
+    /// The item a file other than `<id>.json` belongs to: `<id>.jpg` or `<id>.<1...3>.img`
+    /// ("" for anything else).
+    static func stem(ofFile name: String) -> String {
+        if name.hasSuffix(".jpg") { return String(name.dropLast(4)) }
+        guard name.hasSuffix(".img") else { return "" }
+        let base = name.dropLast(4)
+        guard let dot = base.lastIndex(of: "."), let index = Int(base[base.index(after: dot)...]),
+              (1...APIRequests.maxImages).contains(index) else { return "" }
+        return String(base[base.startIndex..<dot])
+    }
+
+    /// At most 3 sizes, each 1 byte to 2 MB (nil is none).
+    static func isValidImageSizes(_ sizes: [Int]?) -> Bool {
+        guard let sizes else { return true }
+        return sizes.count <= APIRequests.maxImages && sizes.allSatisfy { (1...APIRequests.maxImageBytes).contains($0) }
+    }
+
     private func decode(_ data: Data, stem: String) -> OutboxItem? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
+        // Sizes are checked before they are added up (a file that isn't ours can't overflow them).
         guard data.count <= OutboxStore.maxMetaBytes * 2, let item = try? decoder.decode(OutboxItem.self, from: data),
-              item.id == stem, item.meta.count <= OutboxStore.maxMetaBytes else { return nil }
+              item.id == stem, item.meta.count <= OutboxStore.maxMetaBytes,
+              (0...OutboxStore.maxBytes).contains(item.screenshotBytes),
+              OutboxStore.isValidImageSizes(item.imageBytes) else { return nil }
         return item
     }
 
@@ -335,23 +414,39 @@ package final class OutboxStore: @unchecked Sendable {
                     continue
                 }
             }
+            let imagesIntact = item.imageSizes.enumerated().allSatisfy { index, expected in
+                (try? attachmentURL(stem, index: index + 1).resourceValues(forKeys: [.fileSizeKey]))?.fileSize == expected
+            }
+            guard imagesIntact else {
+                // An image is gone or cut short: likewise.
+                removeFilesLocked(stem)
+                continue
+            }
             stems.insert(stem)
             found.append(item)
         }
-        // Anything else: a screenshot whose item is gone (a save cut short), or what an atomic
-        // write cut short left behind.
+        // Anything else: a screenshot or image whose item is gone (a save cut short), an image
+        // the item doesn't list, or what an atomic write cut short left behind.
         for name in names where !name.hasSuffix(".json") {
-            let stem = name.hasSuffix(".jpg") ? String(name.dropLast(4)) : ""
-            if stems.contains(stem) || unreadable.contains(stem) { continue }
+            let stem = OutboxStore.stem(ofFile: name)
+            if unreadable.contains(stem) { continue }
+            if stems.contains(stem), let item = found.first(where: { $0.id == stem }), listed(name, in: item) { continue }
             try? fileManager.removeItem(at: directory.appendingPathComponent(name))
         }
         return found.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+    }
+
+    /// Whether `name` is one of `item`'s own files.
+    private func listed(_ name: String, in item: OutboxItem) -> Bool {
+        if name == "\(item.id).jpg" { return item.hasScreenshot }
+        return (0..<item.imageSizes.count).contains { name == "\(item.id).\($0 + 1).img" }
     }
 
     private func removeFilesLocked(_ id: String) {
         guard OutboxStore.isSafeName(id) else { return }
         try? fileManager.removeItem(at: itemURL(id))
         try? fileManager.removeItem(at: imageURL(id))
+        for index in 1...APIRequests.maxImages { try? fileManager.removeItem(at: attachmentURL(id, index: index)) }
     }
 
     /// Makes the folder (protected, and excluded from backup with its parent `pintiv` folder).

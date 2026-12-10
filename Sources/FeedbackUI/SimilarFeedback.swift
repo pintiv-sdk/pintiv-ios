@@ -1,7 +1,7 @@
 import FeedbackNetwork
 import Foundation
 
-// Similar feedback in the comment sheet (§5, feature `similar`, frame 2): as the person types,
+// Similar feedback in the comment sheet (feature `similar`): as the person types,
 // feedback already left on this screen that sounds alike, each with an upvote button. The draft
 // text goes to the server only for this (`POST /v1/sdk/similar`); it is never logged or put in an
 // event. Failures stay quiet: no list and no error.
@@ -37,6 +37,8 @@ final class SimilarLookup {
     /// The lists already counted by `similarShown` (their IDs, in order).
     private var shownLists: [[String]] = []
     private var isStopped = false
+    /// The dock's comment was sent and is held for Undo: nothing is asked or shown until `resume`.
+    private var isPaused = false
     /// The project and host the lookup was made under: its answers and items belong to them.
     private let scope: Scope
 
@@ -82,7 +84,7 @@ final class SimilarLookup {
 
     /// The comment changed: the pending call (if any) is dropped and a new pause starts.
     func textChanged(_ text: String) {
-        guard !isStopped, isStillInScope() else { return }
+        guard !isStopped, !isPaused, isStillInScope() else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed != current else { return }
         current = trimmed
@@ -104,7 +106,7 @@ final class SimilarLookup {
             } catch {
                 return
             }
-            guard let self, !Task.isCancelled, !self.isStopped, self.current == trimmed else { return }
+            guard let self, !Task.isCancelled, !self.isStopped, !self.isPaused, self.current == trimmed else { return }
             self.waitTask = nil
             self.ask(trimmed)
         }
@@ -120,7 +122,28 @@ final class SimilarLookup {
         queued = nil
     }
 
+    /// The dock's comment was sent (held for Undo): the line hides, the pending pause is dropped and
+    /// nothing more is asked. A request already in flight finishes and is remembered, not shown.
+    func pause() {
+        guard !isStopped, !isPaused else { return }
+        isPaused = true
+        waitTask?.cancel()
+        waitTask = nil
+        queued = nil
+        show([])
+    }
+
+    /// Undo brought the dock's comment back: the lookup goes on with `text` (a remembered answer
+    /// shows at once; otherwise the usual pause, then one request).
+    func resume(_ text: String) {
+        guard !isStopped, isPaused else { return }
+        isPaused = false
+        current = ""
+        textChanged(text)
+    }
+
     private func ask(_ text: String) {
+        guard !isPaused else { return }
         if let known = answers[text] {
             show(known)
             return
@@ -152,6 +175,7 @@ final class SimilarLookup {
             list = []
         }
         remember(text, list)
+        guard !isPaused else { return }
         if text == current { show(list) }
         if let next = queued {
             queued = nil
@@ -179,7 +203,7 @@ final class SimilarLookup {
     }
 }
 
-/// Similar feedback's events (§10), counts only.
+/// Similar feedback's events, counts only.
 enum SimilarUIEvent: Equatable {
     /// A list showed: how many items.
     case shown(count: Int)

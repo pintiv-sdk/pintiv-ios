@@ -200,7 +200,10 @@ extension PinSummary {
                           mine: PinsJSON.bool(object["mine"]) ?? false,
                           upvoted: PinsJSON.bool(object["upvoted"]) ?? false,
                           preview: PinsJSON.text(object["preview"], max: maxPreviewLength) ?? "",
-                          anchor: PinAnchor.parse(object["anchor"]))
+                          anchor: PinAnchor.parse(object["anchor"]),
+                          reactions: PinReaction.parseList(object["reactions"]),
+                          editedAt: PinsJSON.date(object["editedAt"]),
+                          byline: PinByline.parse(object["byline"]))
     }
 }
 
@@ -232,6 +235,31 @@ extension PinsPage {
     }
 }
 
+extension PinByline {
+    /// `byline` (`SdkByline`): nil when it isn't an object with a known `kind`, a `name` of 1 to
+    /// 160 code points and an `initial` of 1 to 16 (then the model's `author` decides, as with an
+    /// older server). Control characters (`Cc`: line breaks, NUL) are dropped from both (the server
+    /// drops them already); nothing else is changed, so an emoji's joiners stay: the SDK shows
+    /// them as the server gives them.
+    package static func parse(_ value: Any?) -> PinByline? {
+        guard let object = value as? [String: Any],
+              let kind = (object["kind"] as? String).flatMap(Kind.init(rawValue:)),
+              let name = shown(object["name"], max: maxNameScalars),
+              let initial = shown(object["initial"], max: maxInitialScalars) else { return nil }
+        return PinByline(kind: kind, name: name, initial: initial)
+    }
+
+    /// The string without control characters, trimmed; nil when it isn't a string, is over
+    /// `max` code points, or nothing is left.
+    private static func shown(_ value: Any?, max: Int) -> String? {
+        guard let text = value as? String, text.unicodeScalars.count <= max else { return nil }
+        let kept = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            $0.properties.generalCategory != .control
+        })).trimmingCharacters(in: .whitespacesAndNewlines)
+        return kept.isEmpty ? nil : kept
+    }
+}
+
 extension PinAuthor {
     /// A reply's author: `you`, `team` or `tester`; anything else (unknown or missing) is `tester`.
     package static func parse(_ value: Any?) -> PinAuthor {
@@ -247,18 +275,28 @@ extension PinAuthor {
 extension PinReply {
     static let maxIdLength = 64
 
-    /// One reply; nil when its ID is missing or its text empty.
-    package static func parse(_ value: Any?) -> PinReply? {
+    static let maxRefusalCodeLength = 64
+
+    /// One reply; nil when its ID is missing or its text empty. Its images are kept only when
+    /// their links are on `imageBase`'s host (none without one); `imagesRefused`'s `code` is
+    /// kept as a short string.
+    package static func parse(_ value: Any?, imageBase: APIBase? = nil) -> PinReply? {
         guard let object = value as? [String: Any],
               let id = PinsJSON.string(object["id"], max: maxIdLength),
               let text = PinsJSON.text(object["text"], max: PinThread.maxReplyLength), !text.isEmpty else { return nil }
+        let refused = (object["imagesRefused"] as? [String: Any]).flatMap {
+            PinsJSON.string($0["code"], max: maxRefusalCodeLength)
+        }
         return PinReply(id: id, author: PinAuthor.parse(object["author"]), text: text,
-                        createdAt: PinsJSON.date(object["createdAt"]))
+                        createdAt: PinsJSON.date(object["createdAt"]),
+                        images: PinImage.parseList(object["images"], base: imageBase),
+                        imagesRefused: refused, editedAt: PinsJSON.date(object["editedAt"]),
+                        byline: PinByline.parse(object["byline"]))
     }
 
     /// `POST /v1/sdk/feedback/{id}/replies`'s answer.
-    package static func parse(json data: Data) -> PinReply? {
-        parse(PinsJSON.object(data, maxBytes: HTTPTransport.maxResponseBytes))
+    package static func parse(json data: Data, imageBase: APIBase? = nil) -> PinReply? {
+        parse(PinsJSON.object(data, maxBytes: HTTPTransport.maxResponseBytes), imageBase: imageBase)
     }
 }
 
@@ -266,11 +304,12 @@ extension PinThread {
     package static let maxCommentLength = 5000
 
     /// `GET /v1/sdk/feedback/{id}/thread`'s answer; nil when it isn't an object with an ID. Bad
-    /// replies are dropped; the newest `maxReplies` are kept, oldest first.
-    package static func parse(_ data: Data) -> PinThread? {
+    /// replies are dropped; the newest `maxReplies` are kept, oldest first. Images are kept only
+    /// when their links are on `imageBase`'s host (none without one).
+    package static func parse(_ data: Data, imageBase: APIBase? = nil) -> PinThread? {
         guard let object = PinsJSON.object(data, maxBytes: APIRequests.maxThreadResponseBytes),
               let rawId = object["id"] as? String, let id = APIRequests.validFeedbackId(rawId) else { return nil }
-        let replies = ((object["replies"] as? [Any]) ?? []).compactMap(PinReply.parse)
+        let replies = ((object["replies"] as? [Any]) ?? []).compactMap { PinReply.parse($0, imageBase: imageBase) }
         return PinThread(id: id, author: PinAuthor.parseThreadAuthor(object["author"]),
                          comment: PinsJSON.text(object["comment"], max: maxCommentLength) ?? "",
                          statusId: PinsJSON.string(object["statusId"], max: PinStatus.maxIdLength),
@@ -279,7 +318,11 @@ extension PinThread {
                          createdAt: PinsJSON.date(object["createdAt"]),
                          upvotes: PinsJSON.integer(object["upvotes"], in: 0...PinSummary.maxCount) ?? 0,
                          upvoted: PinsJSON.bool(object["upvoted"]) ?? false,
-                         replies: Array(replies.suffix(maxReplies)))
+                         replies: Array(replies.suffix(maxReplies)),
+                         reactions: PinReaction.parseList(object["reactions"]),
+                         images: PinImage.parseList(object["images"], base: imageBase),
+                         editedAt: PinsJSON.date(object["editedAt"]),
+                         byline: PinByline.parse(object["byline"]))
     }
 }
 
@@ -292,3 +335,110 @@ extension UpvoteState {
         return UpvoteState(upvotes: upvotes, upvoted: upvoted)
     }
 }
+
+extension ReactionState {
+    /// The reaction routes' answer; nil without `upvotes` and `upvoted`, or without any valid
+    /// reaction.
+    package static func parse(_ data: Data) -> ReactionState? {
+        guard let object = PinsJSON.object(data, maxBytes: HTTPTransport.maxResponseBytes),
+              let upvotes = PinsJSON.integer(object["upvotes"], in: 0...PinSummary.maxCount),
+              let upvoted = PinsJSON.bool(object["upvoted"]) else { return nil }
+        let reactions = PinReaction.parseList(object["reactions"])
+        guard !reactions.isEmpty else { return nil }
+        return ReactionState(reactions: reactions, upvotes: upvotes, upvoted: upvoted)
+    }
+}
+
+extension PinReaction {
+    /// The most entries read from an answer's `reactions` (the rest are ignored).
+    static let maxEntriesRead = 20
+
+    /// `reactions` (`SdkReactions`): empty when missing, not a list or without a valid entry.
+    /// Otherwise all five, in the spec's order: unknown keys and repeats are dropped, and a
+    /// reaction the answer left out counts 0, not given.
+    package static func parseList(_ value: Any?) -> [PinReaction] {
+        guard let list = value as? [Any] else { return [] }
+        var found: [PinReactionKey: PinReaction] = [:]
+        for item in list.prefix(maxEntriesRead) {
+            guard let object = item as? [String: Any],
+                  let key = (object["reaction"] as? String).flatMap(PinReactionKey.init(rawValue:)),
+                  found[key] == nil else { continue }
+            found[key] = PinReaction(key: key, count: PinsJSON.integer(object["count"], in: 0...PinSummary.maxCount) ?? 0,
+                                     reacted: PinsJSON.bool(object["reacted"]) ?? false)
+        }
+        guard !found.isEmpty else { return [] }
+        return PinReactionKey.allCases.map { found[$0] ?? PinReaction(key: $0) }
+    }
+}
+
+extension PinImage {
+    static let maxIdLength = 64
+    static let maxURLLength = 2048
+    static let maxSide = 2048
+
+    /// `images`: at most `PinThread.maxImages`, each on `base`'s host; empty without a base.
+    package static func parseList(_ value: Any?, base: APIBase?) -> [PinImage] {
+        guard let base, let list = value as? [Any] else { return [] }
+        var seen = Set<String>()
+        var images: [PinImage] = []
+        for item in list.prefix(PinThread.maxImages * 4) {
+            guard let image = parse(item, base: base), !seen.contains(image.id) else { continue }
+            seen.insert(image.id)
+            images.append(image)
+            if images.count == PinThread.maxImages { break }
+        }
+        return images
+    }
+
+    /// One image (`SdkImage`); nil when its ID, link or size is missing or malformed, or its link
+    /// isn't on the API's own host (`url(_:base:)`).
+    package static func parse(_ value: Any?, base: APIBase) -> PinImage? {
+        guard let object = value as? [String: Any],
+              let id = PinsJSON.string(object["id"], max: maxIdLength),
+              let url = url(object["url"], base: base),
+              let width = PinsJSON.integer(object["width"], in: 0...maxSide), width >= 1,
+              let height = PinsJSON.integer(object["height"], in: 0...maxSide), height >= 1 else { return nil }
+        return PinImage(id: id, url: url, width: width, height: height)
+    }
+
+    /// An image link the SDK loads: absolute, at most 2,048 characters, no user, on `base`'s
+    /// scheme, host and port (so `https`, or `http` only when the API itself is on loopback);
+    /// in debug builds, also the debug stub's image host while it is on. Anything else is nil.
+    package static func url(_ value: Any?, base: APIBase) -> URL? {
+        guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxURLLength,
+              let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+        #if DEBUG
+        if let stub = debugImageHost, host == stub, scheme == "http" || scheme == "https" { return url }
+        #endif
+        guard scheme == base.scheme, host == base.host,
+              (url.port ?? defaultPort(scheme)) == (base.port ?? defaultPort(base.scheme)) else { return nil }
+        return url
+    }
+
+    private static func defaultPort(_ scheme: String) -> Int {
+        scheme == "http" ? 80 : 443
+    }
+}
+
+#if DEBUG
+extension PinImage {
+    /// Debug builds only: the debug stub's image host, accepted besides the API's own while the
+    /// stub network is on (set by FeedbackUI). Any thread.
+    package static var debugImageHost: String? {
+        get { debugImageHostBox.value }
+        set { debugImageHostBox.value = newValue }
+    }
+
+    private static let debugImageHostBox = PinImageHostBox()
+}
+
+private final class PinImageHostBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var host: String?
+    var value: String? {
+        get { lock.lock(); defer { lock.unlock() }; return host }
+        set { lock.lock(); host = newValue?.lowercased(); lock.unlock() }
+    }
+}
+#endif

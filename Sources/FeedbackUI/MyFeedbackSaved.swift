@@ -3,7 +3,7 @@ import ImageIO
 import SwiftUI
 import UIKit
 
-// O3 (Figma 173:6240): the reports saved offline, at the top of My feedback under
+// My feedback's saved reports: the reports saved offline, at the top of My feedback under
 // "Waiting to send · N", read from the device (so they show even when the server's list can't load).
 
 /// A saved report as My feedback shows it.
@@ -141,7 +141,7 @@ struct MyFeedbackSectionHeader: View {
     }
 }
 
-/// One saved report's card (O3): its thumbnail, the grey "Waiting to send" chip and its age, the
+/// One saved report's card: its thumbnail, the grey "Waiting to send" chip and its age, the
 /// comment, then "Sends when you're back online" and Discard. Tapping the card does nothing (there
 /// is no thread until it's sent).
 struct SavedReportCard: View {

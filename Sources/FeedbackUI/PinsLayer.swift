@@ -2,7 +2,7 @@ import FeedbackNetwork
 import SwiftUI
 import UIKit
 
-// Pin mode with pins on (frame 3): the pins already left on this screen, the edge markers,
+// Pin mode with pins on: the pins already left on this screen, the edge markers,
 // the ‹ n of N › stepper, the filter button (its sheet holds Mine/All), and the thread popover. All views live
 // in pintiv's overlay window (excluded from capture). The overlay owns one `PinsModeController`
 // while pins are on; with pins off, none of this exists and 0.2.0's pin mode is unchanged.
@@ -38,7 +38,7 @@ final class PinsLayerView: UIView {
     }
 }
 
-/// A numbered pin (frame 3): a 28 pt white circle with a pintiv-blue 2 pt ring and number; the
+/// A numbered pin: a 28 pt white circle with a pintiv-blue 2 pt ring and number; the
 /// person's own pins are filled blue. Its touch target is 44 pt.
 final class NumberedPinView: UIControl {
     static let diameter: CGFloat = 28
@@ -48,16 +48,21 @@ final class NumberedPinView: UIControl {
     let number: Int
     private let circle = UIView()
     private let label = UILabel()
+    /// The ring's color (the accent), resolved for the view's style.
+    private let ringColor: UIColor
 
-    init(pin: PinSummary, color: UIColor) {
+    /// Someone's pin is a white disc with an accent ring and the number in the accent (made
+    /// readable on white); the person's own is filled with the accent, its number in `onPrimary`
+    /// (white or near-black, whichever reads better on it).
+    init(pin: PinSummary, theme: PintivTheme) {
         pinId = pin.id
         number = pin.number
+        ringColor = theme.primary
         super.init(frame: CGRect(x: 0, y: 0, width: Self.touchSide, height: Self.touchSide))
         circle.isUserInteractionEnabled = false
         circle.layer.cornerRadius = Self.diameter / 2
         circle.layer.borderWidth = 2
-        circle.layer.borderColor = color.cgColor
-        circle.backgroundColor = pin.mine ? color : .white
+        circle.backgroundColor = pin.mine ? theme.primary : .white
         circle.layer.shadowColor = UIColor.black.cgColor
         circle.layer.shadowOpacity = 0.18
         circle.layer.shadowRadius = 3
@@ -68,8 +73,9 @@ final class NumberedPinView: UIControl {
         label.font = .systemFont(ofSize: pin.number >= 100 ? 10 : 13, weight: .semibold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
-        label.textColor = pin.mine ? .white : color
+        label.textColor = pin.mine ? theme.onPrimary : theme.pinNumberOnWhite
         circle.addSubview(label)
+        applyRingColor()
         isAccessibilityElement = true
         accessibilityTraits = .button
         accessibilityLabel = PintivStrings.pinThreadLabel(number: pin.number, preview: pin.preview)
@@ -79,6 +85,15 @@ final class NumberedPinView: UIControl {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    private func applyRingColor() {
+        circle.layer.borderColor = ringColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyRingColor() }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -172,11 +187,11 @@ final class PinsStepperValueLabel: UILabel {
     var onIncrement: (() -> Void)?
     var onDecrement: (() -> Void)?
 
-    override func accessibilityIncrement() { onIncrement?() }
-    override func accessibilityDecrement() { onDecrement?() }
+    override func accessibilityIncrement() { PintivFailSafe.run(.pins) { onIncrement?() } }
+    override func accessibilityDecrement() { PintivFailSafe.run(.pins) { onDecrement?() } }
 }
 
-/// ‹ n of N › (frame 3): a dark inverse-surface capsule at the bottom center.
+/// ‹ n of N ›: a dark inverse-surface capsule at the bottom center.
 final class PinsStepperView: UIView {
     static let height: CGFloat = 40
     let previousButton = UIButton(type: .system)
@@ -234,7 +249,7 @@ final class PinsStepperView: UIView {
     }
 }
 
-/// An edge marker (frame 3c): a pintiv-blue pill, "↑ n above" or "↓ n below".
+/// An edge marker: a pintiv-blue pill, "↑ n above" or "↓ n below".
 final class PinsEdgeMarker: UIButton {
     static let height: CGFloat = 32
     let isAbove: Bool
@@ -273,10 +288,29 @@ final class PinsEdgeMarker: UIButton {
     }
 }
 
-/// The thread popover (frame 3): a rounded card with a small arrow toward the pin.
+/// Where a pin's thread card sits across: the screen's width less 16 pt a side, as the design
+/// does; on wider screens (iPad) at most 560 pt, centered on the pin and kept inside the margins.
+/// Pure: pin mode's popover uses it.
+enum ThreadCardFrame {
+    static let sideMargin: CGFloat = 16
+    static let maxWidth: CGFloat = 560
+
+    /// The card's x and width in a container spanning `minX` to `minX + width`, for a pin at `pinMidX`.
+    static func horizontal(containerMinX minX: CGFloat, containerWidth width: CGFloat,
+                           pinMidX: CGFloat) -> (x: CGFloat, width: CGFloat) {
+        guard width.isFinite, minX.isFinite else { return (0, 0) }
+        let cardWidth = min(maxWidth, max(0, width - 2 * sideMargin))
+        let lowest = minX + sideMargin
+        let highest = max(lowest, minX + width - sideMargin - cardWidth)
+        let centered = (pinMidX.isFinite ? pinMidX : minX + width / 2) - cardWidth / 2
+        return (min(max(centered, lowest), highest), cardWidth)
+    }
+}
+
+/// The thread popover: a rounded card with a small arrow toward the pin, as wide as
+/// the screen less 16 pt a side (`ThreadCardFrame`).
 final class PinThreadPopoverView: UIView {
     static let arrowSize = CGSize(width: 16, height: 8)
-    static let width: CGFloat = 306
     let content = UIView()
     private let arrow = CAShapeLayer()
     /// The arrow's x in the popover's coordinates, and whether it points up (popover below the pin).
@@ -307,9 +341,11 @@ final class PinThreadPopoverView: UIView {
     required init?(coder: NSCoder) { nil }
 
     override func accessibilityPerformEscape() -> Bool {
-        guard let onEscape else { return false }
-        onEscape()
-        return true
+        PintivFailSafe.value(.pins, fallback: false) {
+            guard let onEscape else { return false }
+            onEscape()
+            return true
+        }
     }
 
     override func layoutSubviews() {
@@ -345,9 +381,11 @@ final class PinFiltersHostingController: UIHostingController<PinFiltersSheetView
     var onEscape: (() -> Void)?
 
     override func accessibilityPerformEscape() -> Bool {
-        guard let onEscape else { return false }
-        onEscape()
-        return true
+        PintivFailSafe.value(.pins, fallback: false) {
+            guard let onEscape else { return false }
+            onEscape()
+            return true
+        }
     }
 }
 
@@ -527,7 +565,7 @@ final class PinsModeController: NSObject {
         pinViews.forEach { $0.removeFromSuperview() }
         pinViews = pins.compactMap { pin in
             guard let placement = placements[pin.id], !Self.isOffscreen(placement.kind) else { return nil }
-            let view = NumberedPinView(pin: pin, color: theme.primary)
+            let view = NumberedPinView(pin: pin, theme: theme)
             view.addTarget(self, action: #selector(pinTapped(_:)), for: .touchUpInside)
             return view
         }
@@ -746,8 +784,11 @@ final class PinsModeController: NSObject {
 
     private func openThread(for pin: PinSummary, anchor: ThreadAnchor, movesFocus: Bool = true) {
         guard let overlay, !isTornDown else { return }
+        // A step to the pin already open reopens it in place: not another thread opened.
+        if threadModel?.pin.id != pin.id { CommentEvents.threadOpened(from: .pinMode) }
         closeThread()
         let model = PinThreadModel(pin: pin, statuses: context.setup.statuses, client: client)
+        model.onPickImages = ImagePickerPresenter.threadPicker { [weak overlay] in overlay }
         model.onPinChanged = { [weak self] changed in self?.pinChanged(changed) }
         // Nothing reports once pin mode ended (`tearDown` also cancels the model).
         model.onReplySent = { [weak self] in
@@ -758,10 +799,17 @@ final class PinsModeController: NSObject {
             guard let self, !self.isTornDown else { return }
             PinsEventLog.emit(on ? .upvoted : .unupvoted)
         }
+        model.onReactionToggled = { [weak self] key, on in
+            guard let self, !self.isTornDown else { return }
+            PinsEventLog.emit(.reacted(key, on: on))
+        }
         let host = UIHostingController(rootView: PinThreadView(model: model, theme: theme, onHeightChange: { [weak self] height in
             guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
             self.threadHeight = height
             self.layoutThread()
+        }, onClose: { [weak self] in self?.closeThread() }, onStep: { [weak self] delta in
+            // After the gesture (or VoiceOver's action) ends: stepping replaces this popover.
+            DispatchQueue.main.async { self?.step(by: delta) }
         }))
         host.view.backgroundColor = .clear
         let popover = PinThreadPopoverView(theme: theme)
@@ -825,7 +873,9 @@ final class PinsModeController: NSObject {
             return
         }
         let bounds = strip.bounds, safe = strip.safe
-        let width = min(PinThreadPopoverView.width, max(0, bounds.width - 32))
+        let across = ThreadCardFrame.horizontal(containerMinX: bounds.minX, containerWidth: bounds.width,
+                                                pinMidX: target.midX)
+        let width = across.width
         var natural = threadHeight
         if natural <= 0 {
             natural = host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
@@ -841,7 +891,7 @@ final class PinsModeController: NSObject {
         let wanted = max(80, natural.isFinite ? natural : 80) + arrow
         let pointsUp = wanted <= below || below >= above
         var height = min(wanted, max(arrow + 60, pointsUp ? below : above))
-        let x = min(max(target.midX - width / 2, bounds.minX + 16), bounds.maxX - 16 - width)
+        let x = across.x
         var y = pointsUp ? target.maxY + 4 : target.minY - 4 - height
         if keyboard > 0 {
             // Either way (above the pin too, when the pin is under the keyboard), the reply field
@@ -864,7 +914,7 @@ final class PinsModeController: NSObject {
 
     @objc private func filtersTapped() { presentFilters() }
 
-    /// The filters sheet (frames 4 and 4b), presented over the overlay.
+    /// The filters sheet, presented over the overlay.
     func presentFilters() {
         guard let overlay, !isTornDown, !isSuppressed, overlay.presentedViewController == nil else { return }
         closeThread()
@@ -988,6 +1038,8 @@ final class PinsModeController: NSObject {
         loadTask = nil
         // An upvote or reply in flight is dropped too: no events after the session ended.
         closeThread(dropWork: true)
+        // The thread's images live no longer than pin mode.
+        MyFeedbackThumbnails.pinImages.clear()
         // The overlay is going: the sheet goes with it at once.
         dismissFilters(animated: false)
         layer.removeFromSuperview()
@@ -1025,6 +1077,14 @@ final class PinsFeatureOffWatcher: PinsClient {
 
     func setUpvote(feedbackId: String, on: Bool) async -> Result<UpvoteState, APIFailure> {
         await watched(await inner.setUpvote(feedbackId: feedbackId, on: on))
+    }
+
+    func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure> {
+        await watched(await inner.setReaction(feedbackId: feedbackId, reaction: reaction, on: on))
+    }
+
+    func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
+        await watched(await inner.reply(feedbackId: feedbackId, text: text, images: images))
     }
 
     private func watched<Value>(_ result: Result<Value, APIFailure>) async -> Result<Value, APIFailure> {

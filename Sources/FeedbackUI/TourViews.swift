@@ -1,12 +1,12 @@
 import UIKit
 
-// The intro tour's bubbles (section 99:3591, frames T1 99:3597, T1b 99:3637, T2 99:3702,
-// T3 99:3760, T4 99:3832): the dark tour tip (12 pt corners, 12/14/10/14 padding, 14 pt medium text
-// on a 20 pt line), and under the text one footer row: the step dots (T2 to T4, 1 to 3 of 3) at
-// its leading edge and the action ("Got it" or "Skip tips") at its trailing edge. A 14 × 8 pointer
-// aims at what the tip is about. Only the action takes touches: a tap anywhere else on the bubble
-// reaches what is under it. T1 also dims the app (black, 45%) around the anchored view, which
-// stays lit inside a 2 pt pintiv-blue outline.
+// The intro tour's bubbles (the where-to-find tips and the three step tips): the dark tour tip
+// (12 pt corners, 12/14/10/14 padding, 14 pt medium text on a 20 pt line), and under the text one
+// footer row: the step dots (step tips only, 1 to 3 of 3) at its leading edge and the action
+// ("Got it" or "Skip tips") at its trailing edge. A 14 × 8 pointer aims at what the tip is about.
+// Only the action takes touches: a tap anywhere else on the bubble reaches what is under it. The
+// anchored where-to-find tip also dims the app (black, 45%) around the anchored view, which stays
+// lit inside a 2 pt accent outline (pintiv blue, or Branding's accent).
 
 /// One tour tip's bubble.
 final class TourTipView: UIView {
@@ -25,7 +25,8 @@ final class TourTipView: UIView {
     static let dotSize: CGFloat = 6
     static let dotSpacing: CGFloat = 6
     static let stepCount = 3
-    /// The design's widths: 300 pt (T1 to T3), 280 pt (T4); T1b spans the screen less 16 pt a side.
+    /// The design's widths: 280 pt for the after-send tip, else 300 pt; the unanchored
+    /// where-to-find tip spans the screen less 16 pt a side.
     static func preferredWidth(for tip: TourTip) -> CGFloat? {
         switch tip {
         case .whereToFindText: return nil
@@ -34,7 +35,8 @@ final class TourTipView: UIView {
         }
     }
 
-    /// The step a pin mode tip is (1 to 3 of 3); nil for T1 and T1b, which have no dots.
+    /// The step a pin mode tip is (1 to 3 of 3); nil for the where-to-find tips, which have no
+    /// dots.
     static func step(for tip: TourTip) -> Int? {
         switch tip {
         case .tap: return 1
@@ -60,9 +62,9 @@ final class TourTipView: UIView {
     /// The pointer's center, in the view's own x.
     var pointerCenterX: CGFloat = 0 { didSet { setNeedsLayout() } }
     var onButton: (@MainActor () -> Void)?
+    /// The theme's accent (the anchored tip's spotlight outline).
+    var accent: UIColor { theme.primary }
 
-    /// The action's color: #BCBFFF on the dark bubble; pintiv blue on dark mode's light bubble.
-    static let buttonColor = PintivTheme.dynamic(light: 0xBCBFFF, dark: 0x2504FD)
 
     init(tip: TourTip, message: String, secondLine: String? = nil, button title: String, theme: PintivTheme) {
         self.tip = tip
@@ -141,8 +143,8 @@ final class TourTipView: UIView {
         ceil(label.sizeThatFits(CGSize(width: max(0, width), height: .greatestFiniteMagnitude)).height)
     }
 
-    /// The bubble's size (the pointer not included): the design's width (at most `maxWidth`; T1b
-    /// takes all of it), the text's height, the footer row.
+    /// The bubble's size (the pointer not included): the design's width (at most `maxWidth`; the
+    /// unanchored tip takes all of it), the text's height, the footer row.
     func bubbleSize(maxWidth: CGFloat) -> CGSize {
         let width = max(0, min(maxWidth, Self.preferredWidth(for: tip) ?? maxWidth))
         let inner = max(0, width - Self.padding.left - Self.padding.right)
@@ -219,7 +221,7 @@ final class TourTipView: UIView {
         }
         var title = AttributeContainer()
         title.font = font
-        title.foregroundColor = Self.buttonColor.resolvedColor(with: traitCollection)
+        title.foregroundColor = theme.tipAction.resolvedColor(with: traitCollection)
         button.configuration?.attributedTitle = AttributedString(buttonTitle, attributes: title)
         setNeedsLayout()
     }
@@ -234,13 +236,13 @@ final class TourTipView: UIView {
 enum TourTipLayout {
     static let margin: CGFloat = 16
     static let gap: CGFloat = 6
-    /// T1: the bubble's top 12 pt under the anchor (its pointer between them), the pointer 39 pt in
-    /// from the bubble's leading edge (frame 99:3597).
+    /// The anchored tip: the bubble's top 12 pt under the anchor (its pointer between them), the
+    /// pointer 39 pt in from the bubble's leading edge.
     static let spotlightGap: CGFloat = 4
     static let spotlightPointerInset: CGFloat = 39
-    /// T3: the pointer's tip 4 pt above the comment sheet's top (frame 99:3760).
+    /// The comment-box tip: the pointer's tip 4 pt above the comment sheet's top.
     static let sheetGap: CGFloat = 4
-    /// T1b: 8 pt above a tab bar, else 16 pt above the safe area's bottom (frame 99:3637).
+    /// The unanchored tip: 8 pt above a tab bar, else 16 pt above the safe area's bottom.
     static let tabBarGap: CGFloat = 8
 
     struct Placement: Equatable {
@@ -259,7 +261,7 @@ enum TourTipLayout {
         return Placement(frame: placement.frame, pointerX: placement.pointerX, pointer: placement.pointsUp ? .up : .down)
     }
 
-    /// T1 (frame 99:3597): under the spotlit view, its leading edge on the view's, the pointer 39 pt
+    /// The anchored tip: under the spotlit view, its leading edge on the view's, the pointer 39 pt
     /// in; above the view when there's no room under it. Inside the safe area less the margins.
     static func spotlight(_ anchor: CGRect, bubbleSize: CGSize, bounds: CGRect, safe: CGRect) -> Placement {
         let area = safe.insetBy(dx: margin, dy: 0)
@@ -276,7 +278,7 @@ enum TourTipLayout {
         return Placement(frame: CGRect(x: x, y: above, width: width, height: height), pointerX: pointerX, pointer: .down)
     }
 
-    /// T1b (frame 99:3637): the screen's width less 16 pt a side (inside the safe area), at the
+    /// The unanchored tip: the screen's width less 16 pt a side (inside the safe area), at the
     /// bottom: 8 pt above a tab bar (`bottomLimit`, its top), else 16 pt above the safe area's bottom.
     static func bottom(bubbleSize: CGSize, bounds: CGRect, safe: CGRect, bottomLimit: CGFloat? = nil) -> Placement {
         let area = safe.insetBy(dx: margin, dy: 0)
@@ -287,8 +289,8 @@ enum TourTipLayout {
                          pointerX: width / 2, pointer: .none)
     }
 
-    /// Centered on `center` (T2 in the hint pill's place), inside the safe area less the margins
-    /// and below `topLimit`.
+    /// Centered on `center` (the pin-mode tip in the hint pill's place), inside the safe area less
+    /// the margins and below `topLimit`.
     static func centered(on center: CGPoint, bubbleSize: CGSize, bounds: CGRect, safe: CGRect,
                          topLimit: CGFloat) -> Placement {
         let area = safe.insetBy(dx: margin, dy: 0)
@@ -301,7 +303,7 @@ enum TourTipLayout {
                          pointer: .none)
     }
 
-    /// T3 (frame 99:3760): centered over the comment sheet, right above it, pointing down at its
+    /// The comment-box tip: centered over the comment sheet, right above it, pointing down at its
     /// handle (`handleX`), kept under `topLimit`.
     static func aboveSheet(sheetTop: CGFloat, handleX: CGFloat, bubbleSize: CGSize, bounds: CGRect, safe: CGRect,
                            topLimit: CGFloat) -> Placement {
@@ -339,12 +341,13 @@ enum TourTipLayout {
     }
 }
 
-/// T1's spotlight: the anchored view's frame (in the screen's coordinates) and its corners.
+/// The anchored tip's spotlight: the anchored view's frame (in the screen's coordinates) and its
+/// corners.
 struct TourSpotlight: Equatable {
     var frame: CGRect
     var cornerRadius: CGFloat
 
-    /// The design's corners when the view has none of its own (frame 99:3597).
+    /// The design's corners when the view has none of its own.
     static let defaultCornerRadius: CGFloat = 12
 
     /// The radius `.pintivTourAnchor(cornerRadius:)` gave (0 included), else the view's own corner
@@ -357,9 +360,10 @@ struct TourSpotlight: Equatable {
     }
 }
 
-/// T1 and T1b's window: excluded from capture, under pintiv's own windows. For T1b it lets every
-/// touch through but the action's. For T1 it dims the app around the anchored view: a touch on the
-/// view goes through to it (and counts T1 done), a tap anywhere else closes the tip.
+/// The where-to-find tips' window: excluded from capture, under pintiv's own windows. For the
+/// unanchored tip it lets every touch through but the action's. For the anchored tip it dims the
+/// app around the anchored view: a touch on the view goes through to it (and counts the tip done),
+/// a tap anywhere else closes the tip.
 @MainActor
 final class TourWindowPresenter: TourPresenting {
     private var window: PintivPassThroughWindow?
@@ -384,6 +388,7 @@ final class TourWindowPresenter: TourPresenting {
         let controller = TourTipViewController(tipView: tipView, spotlight: spotlight, bottomLimit: bottomLimit,
                                                onOutsideTap: onTouchedOutside, onAnchorTouched: onAnchorTouched)
         window.rootViewController = controller
+        window.applyPintivAppearance(theme)
         window.isHidden = false
         self.window = window
         self.controller = controller
@@ -403,20 +408,22 @@ final class TourWindowPresenter: TourPresenting {
     }
 }
 
-/// T1's scrim: black at 45% over the app, with a cut-out (the anchored view, lit) and its 2 pt
-/// pintiv-blue outline. A touch in the cut-out goes through to the app; a tap elsewhere closes T1.
+/// The anchored tip's scrim: black at 45% over the app, with a cut-out (the anchored view, lit) and
+/// its 2 pt accent outline (pintiv blue, or Branding's accent). A touch in the cut-out goes through
+/// to the app; a tap elsewhere closes the tip.
 final class TourScrimView: UIView {
     static let opacity: Float = 0.45
     static let outlineWidth: CGFloat = 2
-    static let outlineColor = PintivTheme.defaultPrimary
+    /// The outline's color: the theme's accent (set by the tip's controller).
+    var outlineColor: UIColor = PintivTheme.defaultPrimary { didSet { applyOutlineColor() } }
 
     private let dim = CAShapeLayer()
     private let outline = CAShapeLayer()
     /// The cut-out, in the view's coordinates (nil: the whole screen is dimmed).
     var cutout: CGRect? { didSet { setNeedsLayout() } }
     var cornerRadius: CGFloat = TourSpotlight.defaultCornerRadius { didSet { setNeedsLayout() } }
-    /// A touch began outside the anchored view: T1 closes (not counted done), and the touch goes on
-    /// to the app.
+    /// A touch began outside the anchored view: the tip closes (not counted done), and the touch
+    /// goes on to the app.
     var onOutsideTap: (() -> Void)?
     /// A touch began on the anchored view (it goes on to the app).
     var onCutoutTouched: (() -> Void)?
@@ -431,7 +438,7 @@ final class TourScrimView: UIView {
         dim.opacity = Self.opacity
         layer.addSublayer(dim)
         outline.fillColor = UIColor.clear.cgColor
-        outline.strokeColor = Self.outlineColor.cgColor
+        outline.strokeColor = outlineColor.resolvedColor(with: traitCollection).cgColor
         outline.lineWidth = Self.outlineWidth
         layer.addSublayer(outline)
     }
@@ -440,8 +447,8 @@ final class TourScrimView: UIView {
     required init?(coder: NSCoder) { nil }
 
     /// The scrim never takes a touch (it doesn't block the app): a touch on the anchored view
-    /// closes T1 and goes on to the view; a touch anywhere else closes T1 and goes on to the app
-    /// too.
+    /// closes the tip and goes on to the view; a touch anywhere else closes the tip and goes on to
+    /// the app too.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard event?.type == .touches else { return false }
         if let cutout, cutout.contains(point) {
@@ -462,6 +469,15 @@ final class TourScrimView: UIView {
     /// The cut-out's path (its outline is drawn 1 pt outside it).
     static func cutoutPath(_ rect: CGRect, cornerRadius: CGFloat) -> UIBezierPath {
         UIBezierPath(roundedRect: rect, cornerRadius: cornerRadius)
+    }
+
+    private func applyOutlineColor() {
+        outline.strokeColor = outlineColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyOutlineColor() }
     }
 
     override func layoutSubviews() {
@@ -485,7 +501,8 @@ final class TourScrimView: UIView {
     }
 }
 
-/// Lays out one tip in its window: under the spotlit anchor (T1), or at the bottom (T1b).
+/// Lays out one tip in its window: under the spotlit anchor (anchored tip), or at the bottom
+/// (unanchored tip).
 final class TourTipViewController: UIViewController {
     let tipView: TourTipView
     private(set) var spotlight: TourSpotlight?
@@ -503,6 +520,7 @@ final class TourTipViewController: UIViewController {
         self.onOutsideTap = onOutsideTap
         self.onAnchorTouched = onAnchorTouched
         super.init(nibName: nil, bundle: nil)
+        scrim.outlineColor = tipView.accent
     }
 
     @available(*, unavailable)
@@ -521,14 +539,14 @@ final class TourTipViewController: UIViewController {
         // Once (hit-testing may ask more than once per touch), on the next turn of the main queue:
         // the touch itself goes on to the app.
         scrim.onOutsideTap = { [weak self] in
-            MainActor.assumeIsolated {
+            PintivFailSafe.onMain(.other) {
                 guard let self, !self.touchHandled else { return }
                 self.touchHandled = true
                 DispatchQueue.main.async { [weak self] in self?.onOutsideTap() }
             }
         }
         scrim.onCutoutTouched = { [weak self] in
-            MainActor.assumeIsolated {
+            PintivFailSafe.onMain(.other) {
                 guard let self, !self.touchHandled else { return }
                 self.touchHandled = true
                 DispatchQueue.main.async { [weak self] in self?.onAnchorTouched() }

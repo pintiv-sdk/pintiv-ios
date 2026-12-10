@@ -1,16 +1,30 @@
 import Foundation
 
-/// Similar feedback's strings (§5, frame 2).
+/// Similar feedback's strings.
 enum SimilarStrings {
-    static let title = "Similar on this screen"
-    static let subtitle = "Same thing? Upvote it instead of sending a new one."
-    static let upvotedTitle = "Upvoted. Thanks!"
-    static let upvotedBody = "Your vote was added to this feedback."
     static let upvotedAnnouncement = "Upvoted. Thanks!"
-    static let upvoteHint = "Adds your vote instead of sending a new one, and closes."
 
-    /// The upvote button's label: "Upvote, 12 votes".
-    static func upvoteLabel(_ count: Int) -> String {
-        "Upvote, \(count) \(count == 1 ? "vote" : "votes")"
+    // MARK: The dock's one line (as on the web)
+
+    /// Before the match's text: "Similar: The countdown numbers are too small".
+    static let dockPrefix = "Similar:"
+    static let upvote = "Upvote"
+    static let upvoted = "Upvoted"
+    static let dockUpvoteHint = "Adds your vote. Your comment stays."
+
+    /// "1 vote", "12 votes" (never negative).
+    static func votes(_ count: Int) -> String {
+        let n = max(0, count)
+        return "\(n) \(n == 1 ? "vote" : "votes")"
+    }
+
+    /// The dock's line for VoiceOver: "Similar: <text>, Planned, 12 votes".
+    static func dockLineLabel(preview: String, status: String?, count: Int) -> String {
+        ["\(dockPrefix) \(preview)", status, votes(count)].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    /// The dock's upvote button: "Upvote, 12 votes" or "Upvoted, 13 votes" (the web's label).
+    static func dockUpvoteLabel(_ count: Int, upvoted: Bool) -> String {
+        "\(upvoted ? Self.upvoted : upvote), \(votes(count))"
     }
 }

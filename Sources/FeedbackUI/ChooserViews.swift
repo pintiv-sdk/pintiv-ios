@@ -48,6 +48,7 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         window.accessibilityIdentifier = "pintiv.chooserWindow"
         let root = EntryRootViewController()
         window.rootViewController = root
+        window.applyPintivAppearance(theme)
         previousKeyWindow = scene.windows.first { $0.isKeyWindow && $0 !== window }
         window.isHidden = false
         window.makeKey()
@@ -148,8 +149,8 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         }
         controller.modalPresentationStyle = .pageSheet
         if let presentation = controller.sheetPresentationController {
-            // Frame 5: half height, and up to full by a drag or when a thread opens. At the
-            // accessibility text sizes it opens full.
+            // My feedback's sheet: half height, and up to full by a drag or when a thread opens.
+            // At the accessibility text sizes it opens full.
             presentation.prefersGrabberVisible = true
             presentation.detents = [.medium(), .large()]
             presentation.selectedDetentIdentifier = window.traitCollection.preferredContentSizeCategory
@@ -221,6 +222,7 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         }
         hidePin()
         let window = PintivPassThroughWindow(windowScene: scene)
+        window.pintivPart = .open
         // While it flies in, above the chooser's sheet as it slides away; once it lands, back
         // under pintiv's sheets.
         window.windowLevel = PickScreenWindowLevel.initial(for: entrance)
@@ -233,6 +235,7 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         controller.onCancel = onCancel
         controller.onMoved = onMoved
         window.rootViewController = controller
+        window.applyPintivAppearance(theme)
         window.isHidden = false
         pinWindow = window
         // VoiceOver moves to the pin once the sheet's window is gone (now, if it already is).
@@ -310,15 +313,15 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
 extension EntryWindowPresenter: UISheetPresentationControllerDelegate, SFSafariViewControllerDelegate {
     nonisolated func presentationControllerWillDismiss(_ presentationController: UIPresentationController) {
         // A swipe down started: no pick from here on (it could only race the dismissal).
-        MainActor.assumeIsolated {
+        PintivFailSafe.run(.open) { MainActor.assumeIsolated {
             if presentationController.presentedViewController === sheet {
                 (sheet as? ChooserSheetController)?.onPick = nil
             }
-        }
+        } }
     }
 
     nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        MainActor.assumeIsolated {
+        PintivFailSafe.run(.open) { MainActor.assumeIsolated {
             if let link = linkController, presentationController.presentedViewController === link {
                 linkFinished()
             } else if let mine = myFeedbackController, presentationController.presentedViewController === mine {
@@ -330,11 +333,11 @@ extension EntryWindowPresenter: UISheetPresentationControllerDelegate, SFSafariV
                 // The sheet went while a pick was closing it: its window goes too.
                 removeChooserWindow()
             }
-        }
+        } }
     }
 
     nonisolated func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
-        MainActor.assumeIsolated { linkFinished() }
+        PintivFailSafe.run(.open) { MainActor.assumeIsolated { linkFinished() } }
     }
 }
 
@@ -390,8 +393,10 @@ final class ChooserSheetController: UIHostingController<ChooserView> {
     }
 
     override func accessibilityPerformEscape() -> Bool {
-        onCancel?()
-        return true
+        PintivFailSafe.value(.open, fallback: false) {
+            onCancel?()
+            return true
+        }
     }
 
     func configureDetents(_ presentation: UISheetPresentationController) {
@@ -433,7 +438,7 @@ final class ChooserSheetController: UIHostingController<ChooserView> {
     }
 }
 
-/// The chooser's content (frame 46:2213): the title, the subtitle, one row per option and Cancel.
+/// The chooser's content: the title, the subtitle, one row per option and Cancel.
 struct ChooserView: View {
     let content: ChooserContent
     let theme: PintivTheme
@@ -457,7 +462,7 @@ struct ChooserView: View {
                     .foregroundColor(Color(theme.onSurfaceVariant))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
-                // Frame 6's order: Point out something, My feedback, Explore ideas.
+                // The chooser's order: Point at the app, My feedback, Open your ideas board.
                 VStack(spacing: 12) {
                     ForEach(ChooserContent.slots(rows: content.rows, showsMyFeedback: content.myFeedback != nil),
                             id: \.self) { slot in

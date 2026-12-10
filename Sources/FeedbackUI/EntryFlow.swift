@@ -22,7 +22,7 @@ struct ChooserContent: Equatable {
         var accessibilityHint: String
         /// The first capture option is highlighted (a pintiv-tint fill and a solid pintiv icon).
         var isHighlighted = false
-        /// My feedback's pill on the right (frame 6), "1 reply" / "N replies", when there are
+        /// My feedback's pill on the right, "1 reply" / "N replies", when there are
         /// replies not seen yet; nil: none.
         var replyPill: String?
     }
@@ -42,7 +42,7 @@ struct ChooserContent: Equatable {
     /// "{link title} opens the community feedback board.", under the options, when there is a
     /// link option (the first one's title).
     var linkNote: String?
-    /// My feedback's option, under the server's (frame 6), when the feature is on; it hides on
+    /// My feedback's option, under the server's, when the feature is on; it hides on
     /// `403 feature_off` and shows a badge for new replies.
     var myFeedback: MyFeedbackModel?
     /// "Powered by pintiv" at the bottom (the config's `branding.poweredBy`).
@@ -73,8 +73,8 @@ struct ChooserContent: Equatable {
             isLink: false, accessibilityHint: MyFeedbackStrings.optionHint, replyPill: replyPill)
     }
 
-    /// The chooser's order (frame 6): the capture options, then My feedback (when shown), then the
-    /// links (Explore ideas). A capture option the server lists after a link keeps its place
+    /// The chooser's order: the capture options, then My feedback (when shown), then the
+    /// links (Open your ideas board). A capture option the server lists after a link keeps its place
     /// among the options; My feedback goes just before the first link, or last without one.
     static func slots(rows: [Row], showsMyFeedback: Bool) -> [Slot] {
         var slots = rows.indices.map(Slot.option)
@@ -117,8 +117,8 @@ protocol EntryPresenting: AnyObject {
     func showPin(position: PickScreenPosition, showsHint: Bool, entrance: PickScreenEntrance, theme: PintivTheme,
                  onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
                  onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool
-    /// `showPin` with what shows beside the pin (`hint`: the hint in either wording, T4, or
-    /// nothing). `onTourTipDone`: T4's "Got it" was tapped.
+    /// `showPin` with what shows beside the pin (`hint`: the hint in either wording, the
+    /// after-send tip, or nothing). `onTourTipDone`: the after-send tip's "Got it" was tapped.
     func showPin(position: PickScreenPosition, hint: PickScreenHintKind, entrance: PickScreenEntrance,
                  theme: PintivTheme, onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
                  onMoved: @escaping @MainActor (PickScreenPosition) -> Void,
@@ -221,7 +221,7 @@ final class EntryCoordinator {
     private(set) var lastPinEntrance: PickScreenEntrance?
     /// What showed beside the last pin. For tests.
     private(set) var lastPinHint: PickScreenHintKind?
-    /// The tour (T4 beside the pin after the first send).
+    /// The tour (the after-send tip beside the pin after the first send).
     var tour: @MainActor () -> TourCoordinator = { TourCoordinator.shared }
     /// Bumped on every show and teardown, so a late callback from an old chooser or pin is dropped.
     private var generation = 0
@@ -248,7 +248,7 @@ final class EntryCoordinator {
         content.showsPoweredBy = PoweredBy.isShown(setup)
         let myFeedback = makeMyFeedback(services: services, setup: setup)
         content.myFeedback = myFeedback
-        let shown = presenter.showChooser(content, scene: scene, theme: PintivStore.shared.read(\.theme),
+        let shown = presenter.showChooser(content, scene: scene, theme: brandedTheme(),
                                           onPick: { [weak self] index in self?.pick(index, session: session) },
                                           onDismiss: { [weak self] in self?.chooserDismissed(session: session) })
         guard shown else {
@@ -265,18 +265,19 @@ final class EntryCoordinator {
         myFeedback?.load()
         observeSceneDisconnect(scene)
         FloatingButtonController.shared.refresh()
-        PintivStore.shared.emit(.chooserShown)
+        PintivStore.shared.emit(.chooserShown, properties: PintivEventProperties(placementNamed: opening == .placement))
     }
 
-    /// `Pintiv.pointOut(from:)`: "Go to the screen" straight away, with no sheet. The pin flies
-    /// from `origin` (the app's button, in the screen's coordinate space) to its spot, or fades in
-    /// there without one. Does nothing unless idle.
-    func pointOut(from origin: CGRect?, scene: UIWindowScene?) {
+    /// `Pintiv.pointOut(from:)` (or a Send feedback button set to `out`): "Go to the screen"
+    /// straight away, with no sheet. The pin flies from `origin` (the app's button, in the
+    /// screen's coordinate space) to its spot, or fades in there without one. Does nothing unless
+    /// idle. `opening`: how it was opened (`pickScreenShown`'s and the capture's `entry`).
+    func pointOut(from origin: CGRect?, scene: UIWindowScene?, entry opening: FeedbackEntry = .pointOut) {
         guard state == .idle else { return }
         let presenter = presenterProvider()
         presenter.usePinScene(scene)
         self.presenter = presenter
-        flowEntry = .pointOut
+        flowEntry = opening
         pickScreen = PickScreenState()
         pinPosition = positionStore().load() ?? .default
         state = .pinWaiting
@@ -290,7 +291,7 @@ final class EntryCoordinator {
         FloatingButtonController.shared.refresh()
     }
 
-    /// A drag in pin mode left the frozen screen (114:4571): "Go to the screen" opens (or, when
+    /// A drag in pin mode left the frozen screen: "Go to the screen" opens (or, when
     /// pin mode opened from its pin, comes back), the pin flying from `origin` (where the finger
     /// lifted, in the screen's coordinate space; nil: it fades in), with the hint "1. Scroll or go
     /// to the part you want". `entry`: how the closing pin mode was opened. True when the pin shows.
@@ -454,7 +455,7 @@ final class EntryCoordinator {
     private func openMyFeedback(session: Int) {
         guard session == generation, state == .chooser, let model = myFeedback, !model.isFeatureOff else { return }
         state = .myFeedback
-        let shown = presenter?.showMyFeedback(model, theme: PintivStore.shared.read(\.theme),
+        let shown = presenter?.showMyFeedback(model, theme: brandedTheme(),
                                               showsPoweredBy: PoweredBy.isShown(model.setup),
                                               onFinish: { [weak self] in self?.myFeedbackFinished(session: session) }) ?? false
         guard shown else {
@@ -468,6 +469,12 @@ final class EntryCoordinator {
     private func myFeedbackFinished(session: Int) {
         guard session == generation, state == .myFeedback else { return }
         finish()
+    }
+
+    /// The app's theme with the cached config's branding, from memory only.
+    private func brandedTheme() -> PintivTheme {
+        PintivBranding.apply(servicesProvider()?.features?.featuresSetup().branding ?? .none,
+                             to: PintivStore.shared.read(\.theme))
     }
 
     // MARK: The pin
@@ -486,7 +493,7 @@ final class EntryCoordinator {
         lastPinEntrance = entrance
         lastPinHint = hint
         let shown = presenter?.showPin(position: pinPosition, hint: hint, entrance: entrance,
-                                       theme: PintivStore.shared.read(\.theme),
+                                       theme: brandedTheme(),
                                        onTap: { [weak self] in self?.pinTapped(session: session) },
                                        onCancel: { [weak self] in self?.pinCancelled(session: session) },
                                        onMoved: { [weak self] in self?.pinMoved($0, session: session) },
@@ -514,7 +521,7 @@ final class EntryCoordinator {
     private func emitHintShownWhenActive(session: Int) {
         activeObserver = NotificationCenter.default.addObserver(forName: UIScene.didActivateNotification,
                                                                 object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
+            PintivFailSafe.onMain(.open) {
                 guard let self else { return }
                 self.stopWaitingForActive()
                 guard session == self.generation, self.state == .pinWaiting else { return }
@@ -588,7 +595,7 @@ final class EntryCoordinator {
         guard let scene else { return }
         sceneObserver = NotificationCenter.default.addObserver(forName: UIScene.didDisconnectNotification,
                                                                object: scene, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
+            PintivFailSafe.onMain(.open) {
                 PintivUILog.debug("chooser scene disconnected; closing")
                 self?.tearDown()
             }
@@ -624,8 +631,12 @@ final class EntryCoordinator {
 final class MainQueueTimeout: EntryCancellable {
     private var work: DispatchWorkItem?
 
-    init(delay: TimeInterval, action: @escaping @MainActor () -> Void) {
-        let work = DispatchWorkItem { MainActor.assumeIsolated { action() } }
+    /// `part`, `file`, `function` and `line`: the caller's, for a report when `action` fails.
+    init(delay: TimeInterval, part: DiagnosticsPart = .other, file: String = #fileID, function: String = #function,
+         line: Int = #line, action: @escaping @MainActor () -> Void) {
+        let work = DispatchWorkItem {
+            PintivFailSafe.onMain(part, file: file, function: function, line: line) { action() }
+        }
         self.work = work
         DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay, execute: work)
     }

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// The pin's outline (component "Feedback pin", 2:104): a teardrop with a speech-bubble cut out
+/// The pin's outline (the design's "Feedback pin"): a teardrop with a speech-bubble cut out
 /// of it (even-odd fill). The design's path, in its own 54 × 64 box with the tip at the bottom
 /// center; drawn scaled to any rect.
 enum PintivPinPath {
@@ -31,7 +31,7 @@ enum PintivPinPath {
         return outerPath.copy(using: &transform) ?? outerPath
     }
 
-    /// The SVG path of 2:104, moved so its box starts at (0, 0).
+    /// The SVG path of the design's pin, moved so its box starts at (0, 0).
     private static let designPath: CGPath = {
         let path = CGMutablePath()
         addOuter(to: path)

@@ -1,7 +1,7 @@
 import FeedbackNetwork
 import Foundation
 
-// My feedback's pure logic (§6): comparing app versions for "Update the app to get it", what each
+// My feedback's pure logic: comparing app versions for "Update the app to get it", what each
 // row shows, the session's `feature_off` record and the events. Unit-tested.
 
 /// App versions as numeric dot parts ("2.10.1"). Anything else can't be compared, and then the
@@ -47,7 +47,7 @@ enum AppVersion {
     }
 }
 
-/// What one card of My feedback shows (frame 5), worked out from the item, the config's statuses,
+/// What one card of My feedback shows, worked out from the item, the config's statuses,
 /// the running app's version and the time: the thumbnail, a chip (the status, or "Fixed in …" for a
 /// shipped fix) with a date, the comment and one summary line.
 struct MyFeedbackRowInfo: Equatable {
@@ -196,7 +196,7 @@ final class MyFeedbackSessionState {
     }
 }
 
-/// My feedback's events (§10), counts only: no IDs, text or versions.
+/// My feedback's events, counts only: no IDs, text or versions.
 enum MyFeedbackUIEvent: Equatable {
     /// The sheet opened from the chooser.
     case opened

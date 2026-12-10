@@ -1,7 +1,7 @@
 import FeedbackNetwork
 import Foundation
 
-// Pins' events (§10), counts only: each maps to a public `PintivEvent` and its properties, sent
+// Pins' events, counts only: each maps to a public `PintivEvent` and its properties, sent
 // to the host's `onEvent` and `onEventWithProperties` handlers.
 
 enum PinsUIEvent: Equatable {
@@ -15,17 +15,21 @@ enum PinsUIEvent: Equatable {
     case scopeChanged(PinsScope)
     case filtersApplied(count: Int)
     case screenshotRemoved
+    /// A reaction other than thumbs up (which is `upvoted`/`unupvoted`) was given or taken back.
+    /// For the tests' log only: the thread's model sends `reactionAdded`/`reactionRemoved` itself
+    /// (`CommentEvents.reaction`, in pin mode), so nothing is mapped here.
+    case reacted(PinReactionKey, on: Bool)
 }
 
 @MainActor
 enum PinsEvents {
     static func emit(_ event: PinsUIEvent) {
-        let (name, properties) = mapped(event)
+        guard let (name, properties) = mapped(event) else { return }
         PintivStore.shared.emit(name, properties: properties)
     }
 
-    /// The public event and its properties. Counts are never negative.
-    nonisolated static func mapped(_ event: PinsUIEvent) -> (PintivEvent, PintivEventProperties) {
+    /// The public event and its properties (nil: none on the wire yet). Counts are never negative.
+    nonisolated static func mapped(_ event: PinsUIEvent) -> (PintivEvent, PintivEventProperties)? {
         switch event {
         case let .shown(count, anchored, byScroll, byScreen, offscreen):
             return (.pinsShown, PintivEventProperties(count: max(0, count), anchored: max(0, anchored),
@@ -39,6 +43,7 @@ enum PinsEvents {
         case let .scopeChanged(scope): return (.pinsScopeChanged, PintivEventProperties(scope: scope.rawValue))
         case let .filtersApplied(count): return (.pinsFiltersApplied, PintivEventProperties(count: max(0, count)))
         case .screenshotRemoved: return (.screenshotRemoved, .none)
+        case .reacted: return nil
         }
     }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-/// The words the screenshot prompt (frame 7) shows and reads out. English only for now.
+/// The words the screenshot prompt shows and reads out. English only for now.
 enum ScreenshotPromptStrings {
     static let title = "Something to tell the team?"
     static let subtitle = "Send this screen as feedback."

@@ -1,6 +1,6 @@
 import Foundation
 
-/// The words pin mode's drawing tools (frames 1a and 1b) show and read out. English only for now.
+/// The words pin mode's drawing tools show and read out. English only for now.
 enum DrawingStrings {
     static let openTools = "Drawing tools"
     static let openToolsHint = "Shows the arrow, box, pen, highlight and hide tools."

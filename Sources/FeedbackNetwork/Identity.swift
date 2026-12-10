@@ -28,12 +28,17 @@ package final class IdentityStore: @unchecked Sendable {
 
     /// Keeps the token when it looks like a JWT (three base64url parts); otherwise, or for nil,
     /// clears it. The SDK can't check its signature (the host's backend signed it); the server does.
-    package func setIdentityToken(_ value: String?) {
+    /// Returns whether the person changed (another `sub`, or identified or not). A refreshed token
+    /// for the same person (tokens live an hour) is no change.
+    @discardableResult
+    package func setIdentityToken(_ value: String?) -> Bool {
         let kept = value.flatMap { IdentityStore.isPlausibleJWT($0) ? $0 : nil }
         lock.lock()
+        let changed = IdentityStore.personChanged(from: token, to: kept)
         token = kept
         lock.unlock()
         if value != nil && kept == nil { PintivNetLog.debug("identify: token ignored (not a JWT)") }
+        return changed
     }
 
     /// Whether the identity token's payload says `tester: true` (pins on the screen) and its
@@ -71,6 +76,16 @@ package final class IdentityStore: @unchecked Sendable {
                   now.timeIntervalSince1970 < seconds.doubleValue else { return false }
         }
         return true
+    }
+
+    /// Whether two identity tokens name different people: one is nil and the other isn't, or
+    /// their `sub`s differ (read, not verified). Without a `sub` on either, the tokens themselves.
+    package static func personChanged(from old: String?, to new: String?) -> Bool {
+        guard let old, let new else { return (old == nil) != (new == nil) }
+        if let before = OutboxIdentity.subject(of: old), let after = OutboxIdentity.subject(of: new) {
+            return before != after
+        }
+        return old != new
     }
 
     package static func isPlausibleJWT(_ value: String) -> Bool {
@@ -303,6 +318,8 @@ package struct KeychainStore: SecureStoring {
 package final class SessionStore: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: String?] = [:]
+    /// The memory copy of each session's customer fingerprint (`customer(projectKey:)`).
+    private var customerCache: [String: String?] = [:]
     private var clearMarks: [String: UUID] = [:]
     private var currentEpoch = 0
     /// Set by `markAllCleared` until `removeAll(ifEpoch:)` has run: meanwhile the Keychain still
@@ -320,6 +337,75 @@ package final class SessionStore: @unchecked Sendable {
 
     static func account(for projectKey: String) -> String {
         "session." + projectKey
+    }
+
+    /// Where the session's customer fingerprint is kept (beside the session, so every delete of
+    /// `session.*` takes it too).
+    static func customerAccount(for projectKey: String) -> String {
+        "session." + projectKey + ".customer"
+    }
+
+    /// A customer fingerprint as the store keeps it: a lowercase hex HMAC-SHA256 (64 characters).
+    package static func isValidCustomer(_ value: String) -> Bool {
+        value.count == 64 && value.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    /// The fingerprint of the customer the current session belongs to (a keyed one-way hash of
+    /// their address, saved with the session at sign-in; never the address), or nil without a
+    /// session or when none was saved with it. May read the Keychain: not on the main thread.
+    package func customer(projectKey: String) -> String? {
+        guard token(projectKey: projectKey) != nil else { return nil }
+        lock.lock()
+        if let cached = customerCache[projectKey] {
+            lock.unlock()
+            return cached
+        }
+        let readEpoch = currentEpoch
+        lock.unlock()
+        let result = secureStore.readResult(account: SessionStore.customerAccount(for: projectKey))
+        var stored: String?
+        if case .found(let value) = result, SessionStore.isValidCustomer(value) { stored = value }
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = customerCache[projectKey] { return cached }
+        if currentEpoch != readEpoch || cache[projectKey] == .some(nil) { return nil }
+        if result != .failed { customerCache[projectKey] = .some(stored) }
+        return stored
+    }
+
+    /// The session and its customer fingerprint, as one pair: the fingerprint is the one kept
+    /// with that very token (a sign-in or sign-out landing between the reads never pairs one
+    /// customer's fingerprint with another's session). The fingerprint is nil without a session,
+    /// without one saved, or when the session kept changes under every try (then the newest
+    /// token comes with none: strict). May read the Keychain: not on the main thread.
+    package func sessionAndCustomer(projectKey: String) -> (token: String?, customer: String?) {
+        for _ in 0..<3 {
+            guard let token = token(projectKey: projectKey) else { return (nil, nil) }
+            enum Step { case done(String?), changed, read(epoch: Int) }
+            let step: Step = lock.pintivLocked {
+                guard (cache[projectKey] ?? nil) == token else { return .changed }
+                if let cached = customerCache[projectKey] { return .done(cached) }
+                return .read(epoch: currentEpoch)
+            }
+            let readEpoch: Int
+            switch step {
+            case .done(let customer): return (token, customer)
+            case .changed: continue
+            case .read(let epoch): readEpoch = epoch
+            }
+            let result = secureStore.readResult(account: SessionStore.customerAccount(for: projectKey))
+            var stored: String?
+            if case .found(let value) = result, SessionStore.isValidCustomer(value) { stored = value }
+            let settled: String?? = lock.pintivLocked {
+                // The session changed during the read (a sign-in, sign-out or reset): try again.
+                guard currentEpoch == readEpoch, (cache[projectKey] ?? nil) == token else { return .none }
+                if let cached = customerCache[projectKey] { return .some(cached) }
+                if result != .failed { customerCache[projectKey] = .some(stored) }
+                return .some(stored)
+            }
+            if let customer = settled { return (token, customer) }
+        }
+        return (lock.pintivLocked { cache[projectKey] ?? nil }, nil)
     }
 
     package static func isValidToken(_ token: String) -> Bool {
@@ -361,31 +447,45 @@ package final class SessionStore: @unchecked Sendable {
     }
 
     /// Saves the session, unless a reset came after `epoch` (then nothing is saved and it
-    /// returns false). The check and the save happen under the reset's lock.
+    /// returns false). The check and the save happen under the reset's lock. `customer`: the
+    /// fingerprint of whose session it is (`OutboxIdentity.customerHash`), kept beside it; nil
+    /// keeps none (a fingerprint of an earlier session never stays with this one).
     @discardableResult
-    package func save(_ token: String, projectKey: String, epoch: Int? = nil) -> Bool {
+    package func save(_ token: String, projectKey: String, epoch: Int? = nil, customer: String? = nil) -> Bool {
         guard SessionStore.isValidToken(token) else { return false }
+        let fingerprint = customer.flatMap { SessionStore.isValidCustomer($0) ? $0 : nil }
         return storeLock.pintivLocked {
             let accepted: Bool = lock.pintivLocked {
                 if let epoch, epoch != currentEpoch { return false }
                 cache[projectKey] = .some(token)
+                customerCache[projectKey] = .some(fingerprint)
                 clearMarks[projectKey] = nil
                 return true
             }
-            if accepted { secureStore.write(token, account: SessionStore.account(for: projectKey)) }
+            if accepted {
+                // The old fingerprint goes first: if a write fails, the session has none (strict).
+                secureStore.delete(account: SessionStore.customerAccount(for: projectKey))
+                secureStore.write(token, account: SessionStore.account(for: projectKey))
+                if let fingerprint { secureStore.write(fingerprint, account: SessionStore.customerAccount(for: projectKey)) }
+            }
             return accepted
         }
     }
 
-    /// Clears the session if it is still `token` (or any session, for nil).
+    /// Clears the session (and its customer fingerprint) if it is still `token` (or any
+    /// session, for nil).
     package func clear(projectKey: String, ifToken token: String? = nil) {
         storeLock.pintivLocked {
             let cleared: Bool = lock.pintivLocked {
                 if let token, let cached = cache[projectKey], cached != token { return false }
                 cache[projectKey] = .some(nil)
+                customerCache[projectKey] = .some(nil)
                 return true
             }
-            if cleared { secureStore.delete(account: SessionStore.account(for: projectKey)) }
+            if cleared {
+                secureStore.delete(account: SessionStore.account(for: projectKey))
+                secureStore.delete(account: SessionStore.customerAccount(for: projectKey))
+            }
         }
     }
 
@@ -397,6 +497,7 @@ package final class SessionStore: @unchecked Sendable {
         defer { lock.unlock() }
         let token = cache[projectKey] ?? nil
         cache[projectKey] = .some(nil)
+        customerCache[projectKey] = .some(nil)
         clearMarks[projectKey] = mark
         currentEpoch += 1
         return (mark, token)
@@ -414,6 +515,7 @@ package final class SessionStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         for key in cache.keys { cache[key] = .some(nil) }
+        for key in customerCache.keys { customerCache[key] = .some(nil) }
         currentEpoch += 1
         wipePending = true
         return currentEpoch
@@ -440,6 +542,7 @@ package final class SessionStore: @unchecked Sendable {
             guard stillCleared else { return nil }
             let stored = secureStore.read(account: SessionStore.account(for: projectKey))
             secureStore.delete(account: SessionStore.account(for: projectKey))
+            secureStore.delete(account: SessionStore.customerAccount(for: projectKey))
             return stored.flatMap { SessionStore.isValidToken($0) ? $0 : nil }
         }
     }
@@ -448,6 +551,7 @@ package final class SessionStore: @unchecked Sendable {
     package func forgetCache() {
         lock.lock()
         cache = [:]
+        customerCache = [:]
         lock.unlock()
     }
 }

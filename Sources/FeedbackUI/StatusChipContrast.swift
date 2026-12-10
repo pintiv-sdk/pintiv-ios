@@ -107,15 +107,6 @@ enum StatusChipContrast {
         return textColor(for: RGB(status, traits: base), surfaces: surfaces).uiColor
     }
 
-    /// `text` drawn straight on `surface` (no wash), in `style`: a link in the brand color, such
-    /// as "Review" and "Remove" under the thumbnail. In dark mode, moved toward white as little as
-    /// needed to read at 4.5:1 on the surface at both levels; in light mode, `text` unchanged.
-    static func linkColor(_ text: UIColor, surface: UIColor, style: UIUserInterfaceStyle) -> UIColor {
-        guard style == .dark else { return text }
-        let (base, surfaces) = darkSurfaces(surface)
-        return readable(RGB(text, traits: base), on: surfaces).uiColor
-    }
-
     /// The dark base traits, and `surface` resolved at the system's base and elevated levels.
     private static func darkSurfaces(_ surface: UIColor) -> (UITraitCollection, [RGB]) {
         let base = UITraitCollection(traitsFrom: [UITraitCollection(userInterfaceStyle: .dark),

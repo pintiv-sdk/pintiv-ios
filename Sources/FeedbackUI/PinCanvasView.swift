@@ -108,7 +108,7 @@ final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
     }
 }
 
-/// The pin (component "Feedback pin", 2:104): the teardrop with the speech bubble cut out of it,
+/// The pin (the design's "Feedback pin"): the teardrop with the speech bubble cut out of it,
 /// so the screenshot shows through the bubble. Its tip marks the tapped spot.
 final class PinView: UIView {
     /// The pin's drawn size (the design's 27 × 32 pt); the view is larger, for a 44 pt touch

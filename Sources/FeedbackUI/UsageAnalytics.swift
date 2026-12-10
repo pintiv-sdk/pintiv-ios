@@ -133,11 +133,13 @@ final class UsageAnalytics {
 
     // MARK: The event as sent
 
-    /// The spec's `entry` for the SDK's (`FeedbackEntry`'s raw value): `Pintiv.open()` and the
-    /// floating button are `button`; the screenshot prompt, and anything unknown, `other`.
+    /// The spec's `entry` for the SDK's (`FeedbackEntry`'s raw value): `Pintiv.open()`,
+    /// `feedback()` without a name and the floating button are `button`; a named button
+    /// `placement` (never its name); the screenshot prompt, and anything unknown, `other`.
     nonisolated static func entry(_ sdkEntry: String?) -> String {
         switch sdkEntry.flatMap(FeedbackEntry.init(rawValue:)) {
         case .open: return "button"
+        case .placement: return "placement"
         case .pointOut: return "point_out"
         case .pinHere: return "pin_here"
         case .shake: return "shake"
@@ -175,7 +177,17 @@ final class UsageAnalytics {
         put("tip", properties.tip)
         put("waitSeconds", properties.waitSeconds)
         put("reason", properties.reason)
+        put("charsBucket", properties.charsBucket)
+        put("screenshot", properties.screenshot)
+        put("imagesCount", properties.imagesCount)
+        put("emoji", properties.emoji)
+        put("from", properties.from)
+        put("source", properties.source)
+        put("via", properties.via)
         if let haptics = properties.haptics { candidates["haptics"] = .bool(haptics) }
+        if let drew = properties.drew { candidates["drew"] = .bool(drew) }
+        if let updates = properties.updates { candidates["updates"] = .bool(updates) }
+        if let on = properties.on { candidates["on"] = .bool(on) }
         // `entry` as the spec spells it: the open feedback's, else the event's own
         // (`pickScreenShown`, before feedback opens).
         if let flow {
@@ -199,7 +211,7 @@ final class UsageAnalytics {
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
         ) { _ in
-            MainActor.assumeIsolated { UsageAnalytics.shared.appDidEnterBackground() }
+            PintivFailSafe.onMain(.other) { UsageAnalytics.shared.appDidEnterBackground() }
         }
     }
 
@@ -210,10 +222,9 @@ final class UsageAnalytics {
         guard let uploader = Self.uploader, uploader.hasPendingWork, backgroundFlush == nil else { return }
         let application = UIApplication.shared
         let task = application.beginBackgroundTask(withName: "pintiv.usage") {
-            MainActor.assumeIsolated {
-                UsageAnalytics.shared.backgroundFlush?.cancel()
-                UsageAnalytics.shared.endBackgroundTask()
-            }
+            // Two steps, each guarded: the task ends even when the cancel fails.
+            PintivFailSafe.onMain(.other) { UsageAnalytics.shared.backgroundFlush?.cancel() }
+            PintivFailSafe.onMain(.other) { UsageAnalytics.shared.endBackgroundTask() }
         }
         // No task granted (.invalid): the send is still tried, for as long as iOS lets it run.
         backgroundTask = task

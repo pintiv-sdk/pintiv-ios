@@ -26,89 +26,73 @@ struct ComposerScreenshot {
     }
 }
 
-/// The composer's state (core states 3 to 8 and 4b): the comment, the type, the screenshot and
-/// its review, sending, success and failure. One per feedback session; main thread only.
+/// The composer's state: the comment, the type, the screenshot and its review, and sign-in. One
+/// per feedback session; main thread only.
 ///
-/// Every change goes to the in-memory draft at once, so a failed send, Close, or the app leaving
-/// keeps what was written (for 24 hours, in memory only).
+/// The comment is written in the dock on the keyboard: one line that grows, Send inside, type
+/// under ⋯. Send hands the draft to the session, which holds it 5 seconds for Undo.
+///
+/// Similar feedback (as on the web): one line above the field with the top match and its upvote,
+/// once there's a match, from 12 characters. The draft text is asked about only while the line
+/// can show (editing in the dock); Send pauses the lookup and Undo resumes it.
+///
+/// Every change goes to the in-memory draft at once, so a failed send or the app leaving keeps
+/// what was written (for 24 hours, in memory only).
 @MainActor
 final class ComposerModel: ObservableObject {
-    enum Stage: Equatable {
-        case editing
-        /// Sending; `still` after 10 seconds.
-        case sending(still: Bool)
-        /// The server answered `2xx`. Closes on its own after `successCloseAfter`.
-        case success
-        /// The send failed after its retries; the draft is kept.
-        case failure
-        /// A similar item was upvoted instead of sending (§5): the draft is gone. Closes on its own
-        /// after `successCloseAfter`.
-        case upvoted
-    }
-
     enum Screen: Equatable {
         case composer
-        /// State 4b: "Get updates on this".
+        /// "Get updates on this": sign-in.
         case signIn
     }
 
-    enum CloseReason: Equatable {
-        /// Sent: the draft is gone.
-        case sent
-        /// No connection: the report was saved on the device to send itself later (O2).
-        case savedOffline
-        /// "Close" after a failure: the draft is kept for 24 hours.
-        case keptDraft
-        /// The draft went away under the composer (for example `Pintiv.reset()`), or was dropped
-        /// for an upvote on a similar item.
-        case dropped
-    }
-
     static let commentLimit = 2000
-    static let stillSendingAfter: TimeInterval = 10
-    static let successCloseAfter: TimeInterval = 1.5
 
     /// The comment (required), cut to `commentLimit` characters.
     @Published var comment: String = "" {
         didSet { commentDidChange() }
     }
     @Published private(set) var type: FeedbackType?
-    @Published private(set) var stage: Stage = .editing
     @Published private(set) var screen: Screen = .composer
-    @Published private(set) var screenshot: ComposerScreenshot?
+    @Published private(set) var screenshot: ComposerScreenshot? {
+        didSet { if screenshot != nil, !canHaveScreenshot { canHaveScreenshot = true } }
+    }
     /// The pin, normalized, when there is a screenshot.
     @Published private(set) var pin: CGPoint?
-    /// State 4 (the whole composer) rather than state 3 (title, comment and Send).
-    @Published private(set) var isExpanded: Bool
     @Published private(set) var isSignedIn = false
+    /// The app's identity covers the person's update emails (the config's `updates`, `via`
+    /// `app`): Updates starts on, its popover says where they go, and pintiv's own sign-in never
+    /// shows. Nil: pintiv's own sign-in, as before. Read when the composer opens, and again on a
+    /// tap of Updates (the app may have identified someone else meanwhile).
+    @Published private(set) var appUpdates: AppUpdates?
+    /// With `appUpdates`: update emails are on for this feedback (on by default; the popover turns
+    /// them off and on again). The choice is kept in the draft (`updatesChoice`), sent as
+    /// `meta.updates`.
+    @Published private(set) var appUpdatesOn = true
+    /// The Updates popover ("Updates go to …") shows above the dock.
+    @Published private(set) var showsUpdatesPopover = false
+    /// The Updates switch's frame in window coordinates, from the dock (for the popover's pointer).
+    var updatesChipFrame: CGRect? {
+        didSet { if updatesChipFrame != oldValue { onUpdatesChipMoved?() } }
+    }
+    /// The Updates switch moved: the overlay lays the popover out again.
+    var onUpdatesChipMoved: (() -> Void)?
     /// True while the customer's masks are painted into the JPEG: Send waits for it.
     @Published private(set) var isPreparingScreenshot = false
     @Published private(set) var signIn: SignInModel?
     /// Pins are on for this session. Set by the session.
     @Published var pinsOn = false
-    /// The sheet is lowered to its bar (frame 8) so the pin can be moved; everything written and
-    /// chosen stays as it was.
-    @Published private(set) var isLowered = false
-    /// The pin was moved during this lowering (`pinMovedBeforeSend` is counted once per lowering).
-    private var pinMovedWhileLowered = false
     /// What the pin points at (pins on), sent as `meta.anchor` with the pin.
     private(set) var anchor: PinAnchor?
-    /// Similar feedback on this screen (feature `similar`), at most 3; empty: no card.
+    /// Similar feedback on this screen (feature `similar`), at most 3; empty: no line.
     @Published private(set) var similarItems: [SimilarItem] = []
-    /// The similar item whose upvote is being sent.
-    @Published private(set) var upvotingId: String?
-    /// "Powered by pintiv" shows at the bottom of the comment sheet (`branding.poweredBy`).
-    let showsPoweredBy: Bool
     /// The config's statuses, for the similar items' status names.
     private let statuses: [PinStatus]
     private var similar: SimilarLookup?
-    private var upvoteTask: Task<Void, Never>?
 
     private(set) var draftId: UUID
     let services: FeedbackServices
 
-    /// Called when the composer is done: the session closes the overlay.
-    var onClose: ((CloseReason) -> Void)?
     /// Called after the screenshot was removed: the overlay drops it too.
     var onScreenshotRemoved: (() -> Void)?
 
@@ -116,68 +100,165 @@ final class ComposerModel: ObservableObject {
     /// here: painted into the JPEG the same way as the review's masks.
     private(set) var drawingMasks: [CGRect] = []
 
-    private var sendTask: Task<Void, Never>?
-    private var timerTask: Task<Void, Never>?
     private var paintTask: Task<Void, Never>?
     private var hasSent = false
-    private var isClosed = false
+    private(set) var isClosed = false
+
+    // MARK: The dock
+
+    /// The dock's similar line: the top match, while the dock is being written in; nil: no line.
+    var dockSimilarItem: SimilarItem? {
+        guard !isClosed else { return nil }
+        return similarItems.first
+    }
+    /// The similar item whose upvote the dock is sending.
+    @Published private(set) var dockUpvotingId: String?
+    /// The votes given from the dock (ID: count), so a list shown again keeps them. Bounded by
+    /// the items ever shown (3 per list, `SimilarLookup.maxRemembered` lists).
+    private var dockVotes: [String: Int] = [:]
+    private var dockUpvoteTask: Task<Void, Never>?
+    /// Up to 3 images, already shrunk and stripped; the draft holds the same.
+    @Published private(set) var images: [Data] = []
+    /// Small previews of `images`, decoded off the main thread.
+    @Published private(set) var imagePreviews: [UIImage] = []
+    static let maxImages = 3
+    /// Bumped to put the keyboard back on the field (after Undo, or the review closed).
+    @Published private(set) var focusRequest = 0
+    /// Whether this comment had a screenshot (the Screenshot switch shows, on or off).
+    @Published private(set) var canHaveScreenshot = false
+    /// The dock's Send: the session holds the draft for Undo, then sends it.
+    var onSendRequested: (() -> Void)?
+    private var previewTask: Task<Void, Never>?
+    /// `Pintiv.identify(token:)` named another person (or none), posted on the main thread.
+    static let identityChanged = Notification.Name("dev.pintiv.identityChanged")
+    private var identityObserver: NSObjectProtocol?
+    /// The masks of the paint still running (nil when none runs).
+    private var requestedMasks: [CGRect]?
+    /// This composer's hold on the connection watch (the dock keeps a sent comment's composer for
+    /// Undo while the next one is open: each holds its own).
+    private var reachabilityUser: String { "composer.\(draftId.uuidString)" }
+
+    /// Puts the keyboard back on the dock's field.
+    func requestFocus() { focusRequest &+= 1 }
+
+    /// Adds images (in order) up to the limit of 3; the draft gets them too.
+    func addImages(_ added: [Data]) {
+        guard !isClosed, !added.isEmpty else { return }
+        let room = Self.maxImages - images.count
+        // More than fit: the rest are refused (counted once per pick).
+        if added.count > room { CommentEvents.imageLimitReached() }
+        guard room > 0 else { return }
+        images += added.prefix(room)
+        syncImages()
+        CommentEvents.imagesAttached(count: min(room, added.count))
+    }
+
+    /// The dock's Images switch: the picker while there's room; at 3, the limit is said (and
+    /// counted) instead.
+    func imagesTapped(open: (() -> Void)?) {
+        guard images.count >= Self.maxImages else {
+            open?()
+            return
+        }
+        CommentEvents.imageLimitReached()
+        PintivAccessibility.announce(DockStrings.imagesLimit)
+    }
+
+    func removeImage(at index: Int) {
+        guard images.indices.contains(index) else { return }
+        images.remove(at: index)
+        syncImages()
+        CommentEvents.imageRemoved()
+    }
+
+    private func syncImages() {
+        let current = images
+        services.sending.updateDraft(id: draftId) { $0.images = current }
+        previewTask?.cancel()
+        previewTask = Task { [weak self] in
+            var previews: [UIImage] = []
+            for data in current {
+                if let preview = await ImageThumbnailStrip.thumbnail(from: data, maxPixel: 168) { previews.append(preview) }
+            }
+            guard let self, !Task.isCancelled, self.images == current else { return }
+            self.imagePreviews = previews
+        }
+    }
+
+    /// The dock's Send: the session holds it for Undo, then sends.
+    func sendFromDock() {
+        guard canSend else { return }
+        showsUpdatesPopover = false
+        PintivStore.shared.emit(.sendTapped)
+        // Held for Undo: the line can't show, so nothing more is asked (Undo resumes it).
+        similar?.pause()
+        hasSent = true
+        onSendRequested?()
+    }
+
+    /// Undo brought this comment back into the dock: similar feedback looks the text up again
+    /// (a remembered answer shows at once). The session calls it after the dock is back.
+    func resumeSimilarAfterUndo() {
+        guard !isClosed else { return }
+        similar?.resume(comment)
+    }
     private var isApplyingComment = false
-    private var closeWhenPainted = false
 
     /// - Parameters:
     ///   - draft: the draft this composer writes to (new, or restored).
-    ///   - expanded: start in state 4 (text-only and restored drafts do).
-    init(services: FeedbackServices, draft: Draft, screenshot: ComposerScreenshot?, expanded: Bool) {
+    init(services: FeedbackServices, draft: Draft, screenshot: ComposerScreenshot?) {
         self.services = services
         self.draftId = draft.id
         self.screenshot = screenshot
-        self.isExpanded = expanded
         self.type = draft.type
         if let pin = draft.pin { self.pin = CGPoint(x: pin.x, y: pin.y) }
-        // The config is read from memory; nil features: every feature off, the footer shown.
+        // The config is read from memory; nil features: every feature off.
         let setup = services.features?.featuresSetup()
-        showsPoweredBy = PoweredBy.isShown(setup)
         statuses = setup?.statuses ?? []
         isApplyingComment = true
         comment = String(draft.comment.prefix(Self.commentLimit))
         isApplyingComment = false
         similar = SimilarLookup.make(features: services.features, setup: setup, screen: draft.screenId,
                                      clock: services.clock)
-        similar?.onItems = { [weak self] items in self?.similarItems = items }
+        similar?.onItems = { [weak self] items in self?.showSimilar(items) }
         similar?.textChanged(comment)
+        canHaveScreenshot = screenshot != nil || draft.screenshot != nil
+        if !draft.images.isEmpty {
+            images = Array(draft.images.prefix(Self.maxImages))
+            syncImages()
+        }
         let client = services.signIn
+        appUpdates = client.appUpdates
+        appUpdatesOn = draft.updatesChoice != false
+        if appUpdates == nil, draft.updatesChoice != nil {
+            // A kept draft's choice was made under the app's identity: without it, the server
+            // decides again.
+            appUpdatesOn = true
+            services.sending.updateDraft(id: draft.id) { $0.updatesChoice = nil }
+        }
         Task { [weak self] in
             let signedIn = await client.hasSession()
             self?.isSignedIn = signedIn
         }
-        // O1: the path is watched while the sheet shows (the note above Send).
-        PintivReachability.shared.start("composer")
+        identityObserver = NotificationCenter.default.addObserver(forName: Self.identityChanged, object: nil,
+                                                                  queue: .main) { [weak self] _ in
+            PintivFailSafe.onMain(.identity) { self?.identityDidChange() }
+        }
+        // The path is watched while the composer shows, so Send knows whether it is offline.
+        PintivReachability.shared.start(reachabilityUser)
     }
 
     var hasScreenshot: Bool { screenshot != nil }
 
-    /// The composer's footer: about the screenshot when there is one, about the feedback when
-    /// it's text-only (opened without one, or the screenshot was removed).
-    var footer: String { PintivStrings.footer(hasScreenshot: hasScreenshot) }
+    /// Update emails are on for this feedback: covered by the app's identity and left on, or
+    /// signed in to pintiv.
+    var getsUpdates: Bool { appUpdates != nil ? appUpdatesOn : isSignedIn }
 
     var trimmedComment: String { comment.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    var isSending: Bool {
-        if case .sending = stage { return true }
-        return false
-    }
-
-    /// Done: sent, or a similar item was upvoted instead. Only the closing confirmation shows.
-    var isFinished: Bool { stage == .success || stage == .upvoted }
-
-    /// An upvote is being sent (it may already have reached the server) or was added: the draft
-    /// is never kept, so it can't be sent later.
-    var isUpvotingOrUpvoted: Bool { upvotingId != nil || stage == .upvoted }
-
-    /// Send (or Try again) can be tapped: a comment, no send running, the screenshot ready.
+    /// Send can be tapped: a comment, the composer still open, the screenshot ready.
     var canSend: Bool {
-        guard !trimmedComment.isEmpty, !isPreparingScreenshot, !isClosed, upvotingId == nil else { return false }
-        return stage == .editing || stage == .failure
+        !trimmedComment.isEmpty && !isPreparingScreenshot && !isClosed
     }
 
     // MARK: Editing
@@ -188,21 +269,15 @@ final class ComposerModel: ObservableObject {
             return
         }
         guard !isApplyingComment else { return }
+        // Typing closes the Updates popover.
+        hideUpdatesPopover()
         let text = comment
         services.sending.updateDraft(id: draftId) { $0.comment = text }
-        if !text.isEmpty { expand() }
         similar?.textChanged(text)
     }
 
-    /// From state 3 to state 4 (the comment field got focus, or text came in).
-    func expand() {
-        guard !isExpanded else { return }
-        isExpanded = true
-    }
-
-    /// Chooses a type chip; choosing the chosen one again clears it.
+    /// Chooses a type; choosing the chosen one again clears it.
     func choose(_ newType: FeedbackType) {
-        guard !isSending, !isFinished else { return }
         let chosen: FeedbackType? = type == newType ? nil : newType
         type = chosen
         services.sending.updateDraft(id: draftId) { $0.type = chosen }
@@ -230,46 +305,7 @@ final class ComposerModel: ObservableObject {
         services.sending.updateDraft(id: draftId) { $0.anchor = value }
     }
 
-    // MARK: Lowering (frame 8)
-
-    /// The sheet can be lowered to its bar: there is a screenshot to move the pin on, and the
-    /// feedback is still being written (not sending, failed, done or signing in).
-    var canLower: Bool {
-        hasScreenshot && stage == .editing && screen == .composer && !isClosed && upvotingId == nil
-            && !isPreparingScreenshot
-    }
-
-    /// Lowers the sheet to its bar. The comment, the type, the screenshot, the drawing and the
-    /// sign-in are kept as they are. False when it can't be lowered now.
-    @discardableResult
-    func lower() -> Bool {
-        guard !isLowered, canLower else { return false }
-        isLowered = true
-        pinMovedWhileLowered = false
-        ComposerSheetEvents.emit(.lowered)
-        return true
-    }
-
-    /// Back to the full sheet (Continue, a tap on the bar, or a drag up), as it was.
-    @discardableResult
-    func restore() -> Bool {
-        guard isLowered else { return false }
-        isLowered = false
-        if !isClosed { ComposerSheetEvents.emit(.restored) }
-        return true
-    }
-
-    /// The pin moved while the sheet was lowered: counted once per lowering.
-    func pinMovedBeforeSend() {
-        guard isLowered, !pinMovedWhileLowered else { return }
-        pinMovedWhileLowered = true
-        ComposerSheetEvents.emit(.pinMovedBeforeSend)
-    }
-
-    /// The one line the lowered bar shows.
-    var loweredPreview: String { ComposerSheetStrings.preview(comment) }
-
-    // MARK: Review (state 5)
+    // MARK: Review
 
     func reviewOpened() {
         PintivStore.shared.emit(.reviewOpened)
@@ -289,17 +325,15 @@ final class ComposerModel: ObservableObject {
         }
         isPreparingScreenshot = true
         paintTask?.cancel()
+        requestedMasks = masks
         let base = current.baseJPEG
         paintTask = Task { [weak self] in
             let painted = await CustomerMaskPainter.paint(jpeg: base, masks: masks)
             guard let self, !Task.isCancelled else { return }
             defer {
+                self.requestedMasks = nil
                 self.isPreparingScreenshot = false
                 completion?()
-                if self.closeWhenPainted {
-                    self.closeWhenPainted = false
-                    self.closeKeepingDraft()
-                }
             }
             guard self.screenshot != nil, let painted else {
                 // Painting failed: never send an image without the customer's masks. Drop it.
@@ -351,7 +385,7 @@ final class ComposerModel: ObservableObject {
     /// areas are painted black into the JPEG off the main thread, with the review's masks, and
     /// never sent as anything else. Without the screenshot yet, they are painted when it comes.
     func setDrawing(_ output: DrawingOutput) {
-        guard !isClosed, !isSending, !isFinished else { return }
+        guard !isClosed else { return }
         let annotations = Array(output.annotations.prefix(DrawingModel.maxMarks))
         services.sending.updateDraft(id: draftId) { $0.annotations = annotations }
         let hides = CustomerMaskPainter.capped(output.hideRects)
@@ -362,7 +396,9 @@ final class ComposerModel: ObservableObject {
         // The review's own masks stay; the drawing's are replaced by its current ones (first, so
         // the cap never drops one).
         let previous = drawingMasks
-        let reviewOnly = current.customerMasks.filter { !previous.contains($0) }
+        // The masks last asked for (a paint may still be running, e.g. the areas hidden for an
+        // earlier comment): never the painted ones only, or that paint's areas would be dropped.
+        let reviewOnly = (requestedMasks ?? current.customerMasks).filter { !previous.contains($0) }
         drawingMasks = hides
         applyReview(customerMasks: hides + reviewOnly)
     }
@@ -374,28 +410,16 @@ final class ComposerModel: ObservableObject {
         screenshot = restored
     }
 
-    /// The comment sheet's "Remove" under the thumbnail (every mode, frame 6b): the feedback goes on without
-    /// the screenshot. Emits pins' `screenshotRemoved` instead of the review's, so the public
-    /// `screenshotRemoved` is sent once.
-    func removeScreenshotFromComposer() {
-        guard screenshot != nil, !isSending, !isFinished, !isClosed else { return }
-        removeScreenshot(emit: false)
-        PinsEventLog.emit(.screenshotRemoved)
-    }
-
     /// "No screenshot" (or the overlay lost it): like Remove, without the review's event.
     func dropScreenshot() {
         removeScreenshot(emit: false)
     }
 
     private func removeScreenshot(emit: Bool) {
-        // Without the screenshot there is no pin to move: the full sheet comes back.
-        isLowered = false
         guard screenshot != nil else {
             pin = nil
             anchor = nil
             drawingMasks = []
-            isExpanded = true
             return
         }
         paintTask?.cancel()
@@ -404,7 +428,6 @@ final class ComposerModel: ObservableObject {
         pin = nil
         anchor = nil
         drawingMasks = []
-        isExpanded = true
         services.sending.updateDraft(id: draftId) { draft in
             draft.screenshot = nil
             draft.capture = nil
@@ -417,12 +440,128 @@ final class ComposerModel: ObservableObject {
         onScreenshotRemoved?()
     }
 
-    // MARK: Sign-in (state 4b)
+    // MARK: Updates
 
-    /// "Get updates on this": the sign-in sheet. Sending never waits on it. `codeFor` reopens its
-    /// code step (the person left the app to read the email).
+    /// The dock's Updates switch. When the app's identity covers the person: while updates are on,
+    /// the popover shows (or goes, on a second tap); while they're off, the tap turns them back on
+    /// and shows the popover. Never pintiv's sign-in. Otherwise, as before: sign-in when not
+    /// signed in, nothing when signed in.
+    func updatesTapped() {
+        guard !isClosed else { return }
+        syncAppUpdates()
+        guard appUpdates != nil else {
+            if !isSignedIn { openSignIn() }
+            return
+        }
+        if !appUpdatesOn {
+            // One announcement, so the popover's words don't cut "Updates on." off.
+            setAppUpdates(on: true, announce: false)
+            showUpdatesPopover(prefix: DockStrings.updatesOnAnnouncement + " ")
+            return
+        }
+        if showsUpdatesPopover {
+            showsUpdatesPopover = false
+        } else {
+            showUpdatesPopover()
+        }
+    }
+
+    private func showUpdatesPopover(prefix: String = "") {
+        showsUpdatesPopover = true
+        PintivStore.shared.emit(.updatesPopoverShown)
+        PintivAccessibility.announce(prefix + updatesPopoverTitle + " " + updatesPopoverDetail)
+    }
+
+    /// Turns update emails on or off for this feedback: the choice goes in the draft (sent as
+    /// `meta.updates`), counted as `updatesToggled` (`via` `app`).
+    private func setAppUpdates(on: Bool, announce: Bool = true) {
+        appUpdatesOn = on
+        services.sending.updateDraft(id: draftId) { $0.updatesChoice = on }
+        PintivStore.shared.emit(.updatesToggled, properties: PintivEventProperties(via: UpdatesVia.app, on: on))
+        if announce {
+            PintivAccessibility.announce(on ? DockStrings.updatesOnAnnouncement : DockStrings.updatesOffAnnouncement)
+        }
+    }
+
+    /// A tap in the sheet at `point` (window coordinates): anywhere but the Updates switch (which
+    /// toggles it itself) closes the popover.
+    func sheetTapped(at point: CGPoint) {
+        guard showsUpdatesPopover else { return }
+        if let chip = updatesChipFrame, chip.insetBy(dx: -4, dy: -8).contains(point) { return }
+        hideUpdatesPopover()
+    }
+
+    /// The popover closes without a change: a tap outside it, another switch, or typing.
+    func hideUpdatesPopover() {
+        if showsUpdatesPopover { showsUpdatesPopover = false }
+    }
+
+    /// The app identified someone else (or no one) while the composer is open.
+    private func identityDidChange() {
+        guard !isClosed else { return }
+        syncAppUpdates()
+    }
+
+    deinit {
+        if let identityObserver { NotificationCenter.default.removeObserver(identityObserver) }
+    }
+
+    /// A tap on the popover ("Tap to turn off"): update emails off for this feedback; the popover
+    /// closes and the switch shows plain "Updates". A tap on the switch turns them back on.
+    func updatesPopoverTapped() {
+        guard !isClosed, showsUpdatesPopover else { return }
+        syncAppUpdates()
+        // Another person since it showed: the popover went, and nothing is toggled for them.
+        guard appUpdates != nil, showsUpdatesPopover, appUpdatesOn else { return }
+        showsUpdatesPopover = false
+        setAppUpdates(on: false)
+    }
+
+    /// Follows the app's identity: when it no longer covers the person (signed out of the app, or
+    /// someone else identified since the composer opened), the popover goes and a choice made
+    /// under it is dropped (the server decides again; pintiv's own sign-in is offered). When the
+    /// person is now covered, Updates is on.
+    private func syncAppUpdates() {
+        let covered = services.signIn.appUpdates
+        guard covered != appUpdates else { return }
+        let wasCovered = appUpdates != nil
+        appUpdates = covered
+        if covered == nil || wasCovered {
+            showsUpdatesPopover = false
+            appUpdatesOn = true
+            services.sending.updateDraft(id: draftId) { $0.updatesChoice = nil }
+        }
+    }
+
+    /// The popover's first line: "Updates go to <email>" (it shows only while updates are on).
+    var updatesPopoverTitle: String {
+        guard let appUpdates else { return "" }
+        return DockStrings.updatesGoTo(appUpdates.email)
+    }
+
+    /// The popover's second line: "From your <app> account. Tap to turn off."
+    var updatesPopoverDetail: String {
+        DockStrings.updatesFromAccount(appName: Self.appName())
+    }
+
+    /// The app's name as people see it: its display name, else its bundle name; nil without one.
+    static func appName(bundle: Bundle = .main) -> String? {
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            if let name = (bundle.object(forInfoDictionaryKey: key) as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return String(name.prefix(60))
+            }
+        }
+        return nil
+    }
+
+    // MARK: Sign-in
+
+    /// "Get updates on this": sign-in, in its own container. Sending never waits on it. `codeFor`
+    /// reopens its code step (the person left the app to read the email). Never for a person the
+    /// app's identity covers.
     func openSignIn(resumingCodeFor codeFor: String? = nil) {
-        guard screen == .composer, !isSending, !isFinished, !isSignedIn else { return }
+        guard screen == .composer, !isSignedIn, appUpdates == nil, services.signIn.appUpdates == nil else { return }
         let model = SignInModel(client: services.signIn) { [weak self] signedIn in
             self?.finishSignIn(signedIn: signedIn)
         }
@@ -438,6 +577,7 @@ final class ComposerModel: ObservableObject {
         signIn = nil
         if signedIn {
             isSignedIn = true
+            PintivStore.shared.emit(.updatesToggled, properties: PintivEventProperties(via: UpdatesVia.pintiv, on: true))
             PintivAccessibility.announce(PintivStrings.signedInAnnouncement)
         } else {
             PintivStore.shared.emit(.signInSkipped)
@@ -451,12 +591,26 @@ final class ComposerModel: ObservableObject {
         }
     }
 
-    // MARK: Similar feedback (§5)
+    // MARK: Similar feedback
 
     /// `Pintiv.configure` with another project key (on the same host): another project's similar
     /// items leave the card at once, not only on the next keystroke or tap.
     func dropSimilarIfProjectChanged() {
         _ = similar?.isStillInScope()
+    }
+
+    private func showSimilar(_ items: [SimilarItem]) {
+        guard !dockVotes.isEmpty else {
+            similarItems = items
+            return
+        }
+        similarItems = items.map { item in
+            guard let count = dockVotes[item.id] else { return item }
+            var voted = item
+            voted.upvoted = true
+            voted.upvotes = max(count, item.upvotes)
+            return voted
+        }
     }
 
     /// The status name of a similar item, from the config's statuses; nil without one.
@@ -465,152 +619,67 @@ final class ComposerModel: ObservableObject {
         return statuses.first { $0.id == id }?.name
     }
 
-    /// A similar item's upvote: adds the person's vote (`PUT …/upvote`) instead of sending. On
-    /// success the draft is dropped, as Cancel would, "Upvoted" shows, and the sheet closes. A
-    /// failure stays quiet and the sheet stays open. Send still sends if tapped instead.
+    /// A similar item's upvote (as on the web): adds the person's vote (`PUT …/upvote`) and shows
+    /// the line as upvoted with the new count. The dock stays open and the comment stays as
+    /// written (Send still sends it). A failure stays quiet; an item already upvoted isn't sent
+    /// again.
     func upvoteSimilar(_ id: String) {
-        guard let client = services.features, upvotingId == nil, stage == .editing, sendTask == nil, !isClosed,
-              similarItems.contains(where: { $0.id == id }), similar?.isStillInScope() == true else { return }
-        upvotingId = id
-        upvoteTask = Task { [weak self] in
+        guard let client = services.features, dockUpvotingId == nil, !isClosed,
+              let item = similarItems.first(where: { $0.id == id }), !item.upvoted,
+              similar?.isStillInScope() == true else { return }
+        dockUpvotingId = id
+        dockUpvoteTask = Task { [weak self] in
             let result = await client.setUpvote(feedbackId: id, on: true)
             guard !Task.isCancelled else { return }
-            self?.finishUpvote(result)
+            self?.finishDockUpvote(id, result)
         }
     }
 
-    private func finishUpvote(_ result: Result<UpvoteState, APIFailure>) {
-        upvoteTask = nil
-        upvotingId = nil
-        guard !isClosed, stage == .editing, sendTask == nil else { return }
-        guard case .success = result else {
+    private func finishDockUpvote(_ id: String, _ result: Result<UpvoteState, APIFailure>) {
+        dockUpvoteTask = nil
+        dockUpvotingId = nil
+        guard !isClosed else { return }
+        guard case .success(let state) = result, state.upvoted else {
             PintivUILog.debug("similar upvote failed")
             return
         }
-        similar?.stop()
-        services.sending.removeDraft(id: draftId)
-        stage = .upvoted
-        screen = .composer
-        signIn = nil
+        // Another project's item never takes a vote's mark.
+        guard similar?.isStillInScope() == true else { return }
+        if dockVotes.count >= SimilarLookup.maxRemembered * SimilarItem.maxItems { dockVotes = [:] }
+        dockVotes[id] = max(0, state.upvotes)
+        showSimilar(similarItems)
         SimilarEvents.emit(.upvoted)
         Haptics.similarUpvoted()
         PintivAccessibility.announce(SimilarStrings.upvotedAnnouncement)
-        let clock = services.clock
-        timerTask?.cancel()
-        timerTask = Task { [weak self] in
-            do {
-                try await clock.sleep(seconds: Self.successCloseAfter)
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.finish(.dropped)
-        }
     }
 
-    // MARK: Sending (states 6 to 8)
-
-    /// Send, or Try again after a failure: the same draft, so the same idempotency key. Taps
-    /// while a send runs are ignored.
-    func send() {
-        guard canSend, sendTask == nil else { return }
-        PintivStore.shared.emit(hasSent ? .tryAgainTapped : .sendTapped)
-        hasSent = true
-        // Sent: the list can't be acted on any more (the card shows only while editing), so the
-        // draft text is not asked about again and no list is counted.
-        similar?.stop()
-        stage = .sending(still: false)
-        PintivAccessibility.announce(PintivStrings.sending)
-        let id = draftId
-        let clock = services.clock
-        let sending = services.sending
-        timerTask?.cancel()
-        timerTask = Task { [weak self] in
-            do {
-                try await clock.sleep(seconds: Self.stillSendingAfter)
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled, self.stage == .sending(still: false) else { return }
-            self.stage = .sending(still: true)
-            PintivAccessibility.announce(PintivStrings.stillSending)
-        }
-        sendTask = Task { [weak self] in
-            let result = await sending.submitOrSave(draftId: id)
-            self?.finishSend(result)
-        }
-    }
-
-    private func finishSend(_ result: SubmitOutcome) {
-        sendTask = nil
-        timerTask?.cancel()
-        timerTask = nil
-        guard !isClosed else { return }
-        switch result {
-        case .saved:
-            // O2: the sheet closes as it does when sent, and the pill says it was saved.
-            stage = .success
-            Haptics.feedbackSent()
-            finish(.savedOffline)
-        case .sent:
-            stage = .success
-            screen = .composer
-            signIn = nil
-            Haptics.feedbackSent()
-            PintivAccessibility.announce("\(PintivStrings.successTitle) \(PintivStrings.successBody)")
-            let clock = services.clock
-            timerTask = Task { [weak self] in
-                do {
-                    try await clock.sleep(seconds: Self.successCloseAfter)
-                } catch {
-                    return
-                }
-                guard let self, !Task.isCancelled else { return }
-                self.finish(.sent)
-            }
-        case .failed(.cancelled):
-            finish(.dropped)
-        case .failed:
-            stage = .failure
-            Haptics.sendFailed()
-            PintivAccessibility.announce(PintivStrings.failure)
-        }
-    }
-
-    /// "Close" after a failure: the draft is kept for 24 hours (memory only). While the review's
-    /// masks are still being painted, it waits for them (a kept draft never lacks one).
-    func closeKeepingDraft() {
-        guard !isSending, !isClosed else { return }
-        if isPreparingScreenshot {
-            closeWhenPainted = true
-            return
-        }
-        services.sending.keepDraft(id: draftId)
-        finish(.keptDraft)
-    }
-
-    private func finish(_ reason: CloseReason) {
-        guard !isClosed else { return }
-        onClose?(reason)
-    }
-
-    /// The session closed (any way): timers stop and late results are dropped. A send already
+    /// The session closed (any way): tasks stop and late results are dropped. A send already
     /// running carries on in the network layer (it can't be taken back), but nothing is shown.
     func invalidate() {
-        if !isClosed { PintivReachability.shared.stop("composer") }
+        if !isClosed { PintivReachability.shared.stop(reachabilityUser) }
         isClosed = true
-        isLowered = false
         // The images go at once (a kept draft's JPEG stays in the draft, in memory).
         screenshot = nil
-        timerTask?.cancel()
-        timerTask = nil
         paintTask?.cancel()
         paintTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        imagePreviews = []
+        showsUpdatesPopover = false
         signIn?.cancel()
         similar?.stop()
-        upvoteTask?.cancel()
-        upvoteTask = nil
+        dockUpvoteTask?.cancel()
+        dockUpvoteTask = nil
+        dockUpvotingId = nil
     }
+}
+
+/// `via` on `updatesToggled`.
+enum UpdatesVia {
+    /// The app's identity covers the person's update emails (the Updates popover).
+    static let app = "app"
+    /// pintiv's own sign-in.
+    static let pintiv = "pintiv"
 }
 
 /// VoiceOver announcements.

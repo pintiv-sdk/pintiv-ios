@@ -1,9 +1,9 @@
 import FeedbackNetwork
 import UIKit
 
-// Feedback mode's frame around the frozen screenshot (frame 6b) and the pin's magnifier
-// (frame 7). Both are views in pintiv's overlay window, which is excluded from capture: neither is
-// ever in the image that is sent.
+// Feedback mode's frame around the frozen screenshot and the pin's magnifier. Both are views in
+// pintiv's overlay window, which is excluded from capture: neither is ever in the image that is
+// sent.
 
 /// The faded pintiv border around the screen (about 3 pt at 75%), with a soft inner glow.
 final class ScreenBorderView: UIView {
@@ -131,7 +131,7 @@ enum MagnifierGeometry {
     }
 }
 
-/// The magnifier shown while the pin is dragged (frame 7): a 104 pt circle with the screenshot
+/// The magnifier shown while the pin is dragged: a 104 pt circle with the screenshot
 /// (masks included: they are in the bitmap) and the pin at 1.6×, the tip at its center, a thin
 /// pintiv ring and a soft shadow.
 final class PinMagnifierView: UIView {
@@ -204,7 +204,8 @@ final class PinMagnifierView: UIView {
     }
 }
 
-/// The top strip (frames 3 and 6b): × and, with pins on, the filter button with its badge. Only
+/// The top strip of pin mode and feedback mode: × and, with pins on, the filter button with its
+/// badge. Only
 /// these two 44 pt icon buttons go in it (each a 36 pt circle inside a 44 pt touch target).
 ///
 /// Beside a camera cutout they are laid out against its widest state: a Dynamic Island can widen

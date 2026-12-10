@@ -1,6 +1,6 @@
 import UIKit
 
-// The drawing tools' views (frames 1a and 1b): the marks over the screenshot, the dark tool bar
+// The drawing tools' views: the marks over the screenshot, the dark tool bar
 // with its pencil, the colors above it, and Next. All live in pintiv's overlay window, which is
 // excluded from capture: none of them is ever in the image that is sent ("hide" reaches the image
 // only by being painted into the JPEG, `CustomerMaskPainter`).
@@ -195,8 +195,11 @@ final class DrawingCanvasView: UIView {
 
 // MARK: Icons
 
-/// The tools' icons (design/…/icons), drawn in a 24 pt box as the frame places them.
+/// The tools' icons, drawn in a 24 pt box as the design places them.
 enum DrawingIcons {
+    /// The icons' light colors (white and #F6F7FB), drawn on the dark bar.
+    static func isLightIconColor(_ color: UIColor) -> Bool { color == .white || color == drawingIconColor }
+
     struct Part {
         var path: CGPath
         var stroke: UIColor?
@@ -233,7 +236,7 @@ enum DrawingIcons {
                      stroke: .white, lineWidth: 2.6)]
     }
 
-    /// The close icon (I59-2575): a filled ×.
+    /// The close icon: a filled ×.
     static var close: [Part] {
         let path = lines([[CGPoint(x: 2.8, y: 28), CGPoint(x: 0, y: 25.2), CGPoint(x: 11.2, y: 14), CGPoint(x: 0, y: 2.8),
                            CGPoint(x: 2.8, y: 0), CGPoint(x: 14, y: 11.2), CGPoint(x: 25.2, y: 0), CGPoint(x: 28, y: 2.8),
@@ -318,11 +321,19 @@ final class DrawingToolButton: UIControl {
     private let background = CAShapeLayer()
     private let iconLayer = CALayer()
     private let selectedColor: UIColor
+    /// With Branding colors: the icon's light strokes and fills on the selected accent
+    /// circle (`onPrimary`: white or near-black, whichever reads better), and its dark cut (the
+    /// hide tool's slash) in the accent. Nil: the icon keeps its own colors, as before.
+    private let selectedIconColor: UIColor?
+    /// Each icon layer with its own stroke and fill, to restore when it isn't selected.
+    private var iconShapes: [(layer: CAShapeLayer, part: DrawingIcons.Part)] = []
     /// How far the touch target reaches past the button (into the bar's padding).
     var touchOutsets = UIEdgeInsets(top: -6, left: -1, bottom: -6, right: -1)
 
-    init(icon: [DrawingIcons.Part], selectedColor: UIColor, label: String, hint: String, identifier: String) {
+    init(icon: [DrawingIcons.Part], selectedColor: UIColor, selectedIconColor: UIColor? = nil, label: String,
+         hint: String, identifier: String) {
         self.selectedColor = selectedColor
+        self.selectedIconColor = selectedIconColor
         super.init(frame: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
         background.path = UIBezierPath(ovalIn: bounds).cgPath
         background.fillColor = UIColor.clear.cgColor
@@ -337,6 +348,7 @@ final class DrawingToolButton: UIControl {
             shape.lineCap = .round
             shape.lineJoin = .round
             iconLayer.addSublayer(shape)
+            iconShapes.append((shape, part))
         }
         layer.addSublayer(iconLayer)
         isAccessibilityElement = true
@@ -371,6 +383,10 @@ final class DrawingToolButton: UIControl {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         background.fillColor = isSelected ? selectedColor.resolvedColor(with: traitCollection).cgColor : UIColor.clear.cgColor
+        for (shape, part) in iconShapes {
+            shape.fillColor = iconColor(part.fill)?.cgColor ?? UIColor.clear.cgColor
+            shape.strokeColor = iconColor(part.stroke)?.cgColor
+        }
         iconLayer.opacity = !isEnabled ? 0.35 : (isHighlighted ? 0.6 : 1)
         CATransaction.commit()
     }
@@ -380,12 +396,24 @@ final class DrawingToolButton: UIControl {
         applyState()
     }
 
+    /// A part's color as drawn now: on the selected accent with Branding colors, the light icon
+    /// colors become `selectedIconColor` and the bar's dark color the accent; else its own.
+    func iconColor(_ color: UIColor?) -> UIColor? {
+        guard let color, isSelected, let selectedIconColor else { return color }
+        let icon = selectedIconColor.resolvedColor(with: traitCollection)
+        // Clear: this style has no Branding accent, so the icon keeps its own colors.
+        guard icon.cgColor.alpha > 0 else { return color }
+        if DrawingIcons.isLightIconColor(color) { return icon }
+        if color == drawingBarColor { return selectedColor.resolvedColor(with: traitCollection) }
+        return color
+    }
+
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         bounds.inset(by: touchOutsets).contains(point)
     }
 }
 
-/// The dark bar bottom-left (frames 1a and 1b): closed, the pencil alone (52 pt); open, ×, arrow,
+/// The dark bar bottom-left: closed, the pencil alone (52 pt); open, ×, arrow,
 /// box, pen, highlight, hide, a divider and undo (307 pt).
 final class DrawingToolbarView: UIView {
     static let height: CGFloat = 52
@@ -403,18 +431,19 @@ final class DrawingToolbarView: UIView {
     private(set) var isOpen = false
 
     init(theme: PintivTheme) {
-        pencilButton = DrawingToolButton(icon: DrawingIcons.pencil, selectedColor: theme.primary, label: DrawingStrings.openTools,
+        pencilButton = DrawingToolButton(icon: DrawingIcons.pencil, selectedColor: theme.primary, selectedIconColor: theme.brandedOnPrimary, label: DrawingStrings.openTools,
                                          hint: DrawingStrings.openToolsHint, identifier: "pintiv.drawing.open")
-        closeButton = DrawingToolButton(icon: DrawingIcons.close, selectedColor: theme.primary, label: DrawingStrings.closeTools,
+        closeButton = DrawingToolButton(icon: DrawingIcons.close, selectedColor: theme.primary, selectedIconColor: theme.brandedOnPrimary, label: DrawingStrings.closeTools,
                                         hint: DrawingStrings.closeToolsHint, identifier: "pintiv.drawing.close")
         var buttons: [DrawTool: DrawingToolButton] = [:]
         for tool in DrawTool.allCases {
             buttons[tool] = DrawingToolButton(icon: DrawingIcons.icon(for: tool), selectedColor: theme.primary,
+                                              selectedIconColor: theme.brandedOnPrimary,
                                               label: DrawingStrings.tool(tool), hint: DrawingStrings.toolHint(tool),
                                               identifier: "pintiv.drawing.tool.\(tool.rawValue)")
         }
         toolButtons = buttons
-        undoButton = DrawingToolButton(icon: DrawingIcons.undo, selectedColor: theme.primary, label: DrawingStrings.undo,
+        undoButton = DrawingToolButton(icon: DrawingIcons.undo, selectedColor: theme.primary, selectedIconColor: theme.brandedOnPrimary, label: DrawingStrings.undo,
                                        hint: DrawingStrings.undoHint, identifier: "pintiv.drawing.undo")
         super.init(frame: CGRect(x: 0, y: 0, width: Self.closedWidth, height: Self.height))
         accessibilityIdentifier = "pintiv.drawing.toolbar"
@@ -474,7 +503,7 @@ final class DrawingToolbarView: UIView {
             x += side + Self.gap
             toolButtons[tool]?.frame = CGRect(x: x, y: y, width: side, height: side)
         }
-        // The divider (1 × 24 pt) and undo, as frame 1b spaces them.
+        // The divider (1 × 24 pt) and undo, as the design spaces them.
         x += side + Self.gap
         divider.frame = CGRect(x: x, y: (bounds.height - 24) / 2, width: 1, height: 24)
         undoButton.frame = CGRect(x: x + 3, y: y, width: side, height: side)
@@ -483,7 +512,7 @@ final class DrawingToolbarView: UIView {
 
 // MARK: The colors
 
-/// The chosen tool's colors above the bar (frame 1b): red, yellow, pintiv blue and white, 22 pt
+/// The chosen tool's colors above the bar: red, yellow, pintiv blue and white, 22 pt
 /// each on a dark capsule; the chosen one ringed.
 final class DrawingColorsView: UIView {
     static let size = CGSize(width: 142, height: 38)
@@ -525,7 +554,7 @@ final class DrawingColorsView: UIView {
             let circle = CGRect(x: (bounds.width - DrawingColorsView.swatch) / 2, y: (bounds.height - DrawingColorsView.swatch) / 2,
                                 width: DrawingColorsView.swatch, height: DrawingColorsView.swatch)
             dot.path = UIBezierPath(ovalIn: circle).cgPath
-            // The ring inside the circle's edge, as the frame draws it.
+            // The ring inside the circle's edge, as the design draws it.
             ring.path = UIBezierPath(ovalIn: circle.insetBy(dx: 1.5, dy: 1.5)).cgPath
         }
 

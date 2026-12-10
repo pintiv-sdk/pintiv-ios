@@ -1,10 +1,10 @@
 import FeedbackNetwork
 import UIKit
 
-// The intro tour (section 99:3591, Row 1: T1 to T4), built into the SDK. Every tip uses the dark
-// tip bubble, shows once per install (`Pintiv.reset()` starts over) and is counted, never its text.
-// The pure parts (the visit rule, each tip's gate, the events) live here so they are tested
-// without windows; the bubbles are in TourViews.swift.
+// The intro tour (the where-to-find tips and the three step tips), built into the SDK. Every tip
+// uses the dark tip bubble, shows once per install (`Pintiv.reset()` starts over) and is counted,
+// never its text. The pure parts (the visit rule, each tip's gate, the events) live here so they
+// are tested without windows; the bubbles are in TourViews.swift.
 //
 // Nothing here touches the network. At `configure` it only reads and writes its small state
 // (visits, tips seen) in the app's user defaults, off the main thread, and adds two app-lifecycle
@@ -13,18 +13,21 @@ import UIKit
 
 /// The tour's tips, by the name their events carry (`tip`).
 enum TourTip: String, CaseIterable, Sendable, Codable {
-    /// T1: a bubble pointing at the app's own Send feedback row (`Pintiv.tour.anchor(_:)`).
+    /// The anchored where-to-find tip: a bubble pointing at the app's own Send feedback row
+    /// (`Pintiv.tour.anchor(_:)`).
     case whereToFind = "where_to_find"
-    /// T1b: no anchor, the config's `whereToFindText`: a bubble at the bottom.
+    /// The unanchored where-to-find tip: no anchor, the config's `whereToFindText`: a bubble at
+    /// the bottom.
     case whereToFindText = "where_to_find_text"
-    /// T2: pin mode's first opening ("Tap the spot your feedback is about…").
+    /// The pin-mode tip: pin mode's first opening ("Tap the spot your feedback is about…").
     case tap
-    /// T3: the comment box's first opening ("Drag the pin to move it…").
+    /// The comment-box tip: the comment box's first opening ("Drag the pin to move it…").
     case adjust
-    /// T4: the pintiv pin back after the first send ("Sent! You're still giving feedback…").
+    /// The after-send tip: the pintiv pin back after the first send ("Sent! You're still giving
+    /// feedback…").
     case afterSend = "after_send"
 
-    /// T2 to T4: "Skip tips" ends them (not T1 or T1b).
+    /// The three step tips: "Skip tips" ends them (not the where-to-find tips).
     var isPinModeTip: Bool { self == .tap || self == .adjust || self == .afterSend }
 }
 
@@ -34,13 +37,14 @@ struct TourState: Equatable, Codable {
     var visits = 0
     /// The tips already shown.
     var seen: Set<TourTip> = []
-    /// "Skip tips" was tapped: T2 to T4 are over (until `Pintiv.tour.show()` or `reset()`).
+    /// "Skip tips" was tapped: the step tips are over (until `Pintiv.tour.show()` or `reset()`).
     var skipped = false
     /// The last config's `tour` (nil until a config was read), for the next launches: the
     /// where-to-find tips show before feedback ever opens, with no network. Used only for the
     /// project and host it was read for (`scope`).
     var config: StoredTourConfig?
-    /// The last config's `features.shake` let this install shake to open feedback (T1b's line).
+    /// The last config's `features.shake` let this install shake to open feedback (the unanchored
+    /// tip's line).
     var shakeOn = false
 
     struct StoredTourConfig: Equatable, Codable {
@@ -51,7 +55,8 @@ struct TourState: Equatable, Codable {
         var tips: Bool
         var whereToFind: Bool
         var whereToFindText: String?
-        /// When the config was read (nil: unknown): a day later it is fetched again for T1b.
+        /// When the config was read (nil: unknown): a day later it is fetched again for the
+        /// unanchored tip.
         var fetchedAt: Date?
 
         init(_ config: TourConfig, scope: String? = nil, enabled: Bool = true, fetchedAt: Date? = nil) {
@@ -110,9 +115,9 @@ enum TourRules {
     static let visitGap: TimeInterval = 30 * 60
     /// The where-to-find tips show from this visit on.
     static let whereToFindFromVisit = 3
-    /// T1b shows this long after the app comes to the foreground.
+    /// The unanchored where-to-find tip shows this long after the app comes to the foreground.
     static let textDelay: TimeInterval = 5
-    /// The anchored view must be at least this much on screen for T1.
+    /// The anchored view must be at least this much on screen for the anchored tip.
     static let minimumVisibleFraction: CGFloat = 0.5
     /// The most visits counted (the count only needs to reach 3).
     static let maxVisits = 1_000
@@ -131,8 +136,8 @@ enum TourRules {
         return state
     }
 
-    /// The where-to-find tip due now, if any: T1 with an anchor, else T1b with the config's text.
-    /// Neither an anchor nor text: none.
+    /// The where-to-find tip due now, if any: the anchored one with an anchor, else the unanchored
+    /// one with the config's text. Neither an anchor nor text: none.
     static func whereToFindTip(state: TourState, config: TourConfig, hasAnchor: Bool) -> TourTip? {
         guard config.whereToFind, state.visits >= whereToFindFromVisit else { return nil }
         if hasAnchor { return state.seen.contains(.whereToFind) ? nil : .whereToFind }
@@ -140,14 +145,14 @@ enum TourRules {
         return .whereToFindText
     }
 
-    /// How old a kept config may get before T1b's fetch reads it again.
+    /// How old a kept config may get before the unanchored tip's fetch reads it again.
     static let keptConfigLifetime: TimeInterval = 24 * 60 * 60
-    /// The fetch for T1b starts from this visit.
+    /// The fetch for the unanchored tip starts from this visit.
     static let configFetchFromVisit = 2
 
-    /// Whether to fetch the config for T1b: from the 2nd visit, no anchor, T1b not seen yet, and
-    /// no config kept for this project (`kept`), or one a day old or more (or from a clock that
-    /// went back).
+    /// Whether to fetch the config for the unanchored where-to-find tip: from the 2nd visit, no
+    /// anchor, that tip not seen yet, and no config kept for this project (`kept`), or one a day
+    /// old or more (or from a clock that went back).
     static func needsConfigFetch(state: TourState, kept: TourState.StoredTourConfig?, hasAnchor: Bool,
                                  now: Date) -> Bool {
         guard !hasAnchor, state.visits >= configFetchFromVisit, !state.seen.contains(.whereToFindText) else { return false }
@@ -157,13 +162,15 @@ enum TourRules {
         return !age.isFinite || age < 0 || age >= keptConfigLifetime
     }
 
-    /// Whether T2, T3 or T4 may show: `tips` on, not skipped, not seen.
+    /// Whether a step tip (pin mode, comment box, after send) may show: `tips` on, not skipped,
+    /// not seen.
     static func showsPinModeTip(_ tip: TourTip, state: TourState, config: TourConfig) -> Bool {
         guard tip.isPinModeTip else { return false }
         return config.tips && !state.skipped && !state.seen.contains(tip)
     }
 
-    /// `Pintiv.tour.show()`: T2 to T4 show again (seen and skipped forgotten); T1 is kept.
+    /// `Pintiv.tour.show()`: the step tips show again (seen and skipped forgotten); the
+    /// where-to-find tips keep their state.
     static func showingAgain(_ state: TourState) -> TourState {
         var state = state
         state.seen.subtract(TourTip.allCases.filter(\.isPinModeTip))
@@ -180,19 +187,19 @@ enum TourRules {
         return (overlap.width * overlap.height) / (frame.width * frame.height)
     }
 
-    /// T1b's words: the text and, with shake on, the second line.
+    /// The unanchored tip's words: the text and, with shake on, the second line.
     static func whereToFindTextLines(_ text: String, shakeOn: Bool) -> (String, String?) {
         (TourStrings.whereToFindText(text), shakeOn ? TourStrings.orShake : nil)
     }
 }
 
-/// The tour's words (section 99:3591). Kept exactly as the Android SDK's.
+/// The tour's words. Kept exactly as the Android SDK's.
 enum TourStrings {
     static let whereToFind = "Spot a problem or have an idea? Tap Send feedback to point it out right on the screen."
     static func whereToFindText(_ place: String) -> String { "Send us feedback anytime: go to \(place)." }
     static let orShake = "Or shake your phone."
     static let tap = "Tap the spot your feedback is about. A pin drops there."
-    static let adjust = "Drag the pin to move it. Pull the sheet down to see the whole screen."
+    static let adjust = "Drag the pin to move it."
     static let afterSend = "Sent! You're still giving feedback. Go to another screen and tap this icon again, or tap × to finish."
     static let gotIt = "Got it"
     static let skipTips = "Skip tips"
@@ -272,7 +279,7 @@ final class TourUserDefaultsStore: TourStoring {
         let suiteName = suiteName
         Self.queue.async {
             let state = Self.decode(Self.defaults(suiteName).data(forKey: Self.key))
-            DispatchQueue.main.async { MainActor.assumeIsolated { completion(state) } }
+            DispatchQueue.main.async { PintivFailSafe.onMain(.other) { completion(state) } }
         }
     }
 
@@ -288,19 +295,21 @@ final class TourUserDefaultsStore: TourStoring {
     }
 }
 
-/// Shows T1 and T1b over the app. The live one is a pass-through window; tests give a fake.
+/// Shows the where-to-find tips over the app. The live one is a pass-through window; tests give a
+/// fake.
 @MainActor
 protocol TourPresenting: AnyObject {
-    /// Shows `tip`'s bubble: for T1 under the spotlit anchor (`spotlight`, in the screen's
-    /// coordinates) with the app dimmed around it; for T1b at the bottom, above `bottomLimit` (a
-    /// tab bar's top, in the screen's coordinates) when given. `onGotIt`: "Got it".
-    /// `onAnchorTouched`: (T1) a touch on the anchor; `onTouchedOutside`: (T1) a touch anywhere
-    /// else. Both touches go on to the app. False when it can't (no foreground scene).
+    /// Shows `tip`'s bubble: for the anchored tip under the spotlit anchor (`spotlight`, in the
+    /// screen's coordinates) with the app dimmed around it; for the unanchored tip at the bottom,
+    /// above `bottomLimit` (a tab bar's top, in the screen's coordinates) when given. `onGotIt`:
+    /// "Got it". `onAnchorTouched`: (anchored tip) a touch on the anchor; `onTouchedOutside`:
+    /// (anchored tip) a touch anywhere else. Both touches go on to the app. False when it can't
+    /// (no foreground scene).
     func show(_ tip: TourTip, lines: (String, String?), spotlight: TourSpotlight?, bottomLimit: CGFloat?,
               theme: PintivTheme, onGotIt: @escaping @MainActor () -> Void,
               onAnchorTouched: @escaping @MainActor () -> Void,
               onTouchedOutside: @escaping @MainActor () -> Void) -> Bool
-    /// Moves T1's spotlight (and its tip) to the anchor's frame now.
+    /// Moves the anchored tip's spotlight (and its tip) to the anchor's frame now.
     func retarget(_ spotlight: TourSpotlight)
     func hide()
 }
@@ -322,7 +331,8 @@ final class TourCoordinator {
         let settings = PintivStore.shared.snapshot
         return settings.projectKey.map { "\(settings.apiHost.hostName)|\($0)" }
     }
-    /// Whether a window is in the foreground and active (T1's anchor must be in one).
+    /// Whether a window is in the foreground and active (the anchored tip's anchor must be in
+    /// one).
     var isWindowActive: @MainActor (UIWindow) -> Bool = { $0.windowScene?.activationState == .foregroundActive }
     /// Whether the app is in the background now (a background launch isn't a visit).
     var isAppInBackground: @MainActor () -> Bool = { UIApplication.shared.applicationState == .background }
@@ -335,14 +345,15 @@ final class TourCoordinator {
     }
     /// Whether the app is active (in the foreground, taking touches).
     var isAppActive: @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }
-    /// Schedules a check (`TourRules.textDelay` for T1b; every second while a tip is due).
+    /// Schedules a check (`TourRules.textDelay` for the unanchored tip; every second while a tip
+    /// is due).
     var schedule: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> EntryCancellable = { delay, action in
         MainQueueTimeout(delay: delay, action: action)
     }
     /// Whether the feature's off switches allow the tour at all (configured and enabled).
     var isAllowed: @MainActor () -> Bool = {
         let settings = PintivStore.shared.snapshot
-        return settings.isEnabled && settings.projectKey != nil
+        return settings.isEnabled && settings.projectKey != nil && !PintivFailSafe.isTripped
     }
 
     /// Nil until the saved state is read (then the tips can show).
@@ -362,7 +373,7 @@ final class TourCoordinator {
     static let maxChecksPerActivation = 600
     private var check: EntryCancellable?
     private var presenter: TourPresenting?
-    /// The where-to-find tip on show (T1 or T1b), if any.
+    /// The where-to-find tip on show (anchored or not), if any.
     private(set) var showingTip: TourTip?
     /// Bumped on every reset, so a load that started before it is dropped.
     private var generation = 0
@@ -378,23 +389,23 @@ final class TourCoordinator {
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
                                             queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.didEnterBackground() }
+            PintivFailSafe.onMain(.other) { self?.didEnterBackground() }
         })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
                                             queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.willEnterForeground() }
+            PintivFailSafe.onMain(.other) { self?.willEnterForeground() }
         })
         observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
                                             queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.didBecomeActive() }
+            PintivFailSafe.onMain(.other) { self?.didBecomeActive() }
         })
         observers.append(center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil,
                                             queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.keyboardChanged(showing: true) }
+            PintivFailSafe.onMain(.other) { self?.keyboardChanged(showing: true) }
         })
         observers.append(center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil,
                                             queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.keyboardChanged(showing: false) }
+            PintivFailSafe.onMain(.other) { self?.keyboardChanged(showing: false) }
         })
         if isAppActive() { activeSince = now() }
         // The launch counts as a visit once the app is active: now, or at its first activation
@@ -565,7 +576,7 @@ final class TourCoordinator {
         return .on(tour, shakeOn: FeatureGate.isOn(.shake, setup))
     }
 
-    // MARK: T1b's config before the first open
+    // MARK: The unanchored tip's config before the first open
 
     /// Fetches the project's config off the main thread (`GET /v1/sdk/config`, the request an
     /// open's config fetch makes); the result goes to the cached config. A seam for tests.
@@ -590,7 +601,8 @@ final class TourCoordinator {
 
     /// From the 2nd visit, with no anchor and no config kept for this project (or one over a day
     /// old), the config is fetched once, in the background, a few seconds after the app becomes
-    /// active, so the 3rd visit's T1b has the team's words. An app with an anchor never fetches.
+    /// active, so the 3rd visit's unanchored tip has the team's words. An app with an anchor never
+    /// fetches.
     func scheduleConfigFetchIfNeeded() {
         guard configFetchAllowed, !configFetchStarted, configFetchTimer == nil, started, isAppActive(),
               wantsConfigFetch() else { return }
@@ -635,7 +647,7 @@ final class TourCoordinator {
         anchorView = view
         checksThisActivation = 0
         if showingTip == .whereToFind, view == nil { hideWhereToFind() }
-        // The tip due may change (T1 ⇄ T1b): the check starts again for it.
+        // The tip due may change (anchored ⇄ unanchored): the check starts again for it.
         if showingTip == nil { cancelCheck() }
         evaluate()
     }
@@ -646,7 +658,7 @@ final class TourCoordinator {
         setAnchor(nil)
     }
 
-    /// `Pintiv.tour.show()`: T2 to T4 show again the next time pin mode opens.
+    /// `Pintiv.tour.show()`: the step tips show again the next time pin mode opens.
     func showAgain() {
         if state != nil {
             update(TourRules.showingAgain)
@@ -677,11 +689,19 @@ final class TourCoordinator {
         evaluate()
     }
 
-    // MARK: T1 and T1b
+    // MARK: The where-to-find tips
+
+    /// pintiv caught an error of its own (`PintivFailSafe`): a where-to-find tip on show goes,
+    /// with no event, and none shows again until the next launch (`isAllowed`).
+    func failSafeTripped() {
+        PintivUILog.debug("intro tour off: pintiv is off until the next launch")
+        hideWhereToFind()
+        cancelCheck()
+    }
 
     /// Feedback is opening: a where-to-find tip on show goes (it was seen).
     func feedbackWillOpen() {
-        // T1's anchor was touched just before: the tap on it opened feedback, so T1 is done.
+        // The anchor was touched just before: the tap on it opened feedback, so the tip is done.
         if let touched = anchorTouchedAt, now().timeIntervalSince(touched) >= 0,
            now().timeIntervalSince(touched) <= Self.anchorTapWindow {
             anchorTouchedAt = nil
@@ -691,21 +711,21 @@ final class TourCoordinator {
         cancelCheck()
     }
 
-    /// A touch on T1's anchor counts as done when feedback opens within this long (the anchor is
-    /// the app's Send feedback row): a scroll that starts on the row only closes T1.
+    /// A touch on the tip's anchor counts as done when feedback opens within this long (the anchor
+    /// is the app's Send feedback row): a scroll that starts on the row only closes the tip.
     static let anchorTapWindow: TimeInterval = 1
     private var anchorTouchedAt: Date?
 
-    /// T1's anchor was touched (the touch goes on to the app): T1 closes now, and counts as done
-    /// if feedback opens right after.
+    /// The tip's anchor was touched (the touch goes on to the app): the tip closes now, and counts
+    /// as done if feedback opens right after.
     private func anchorTouched(_ tip: TourTip) {
         guard showingTip == tip else { return }
         anchorTouchedAt = now()
         hideWhereToFind()
     }
 
-    /// A touch outside T1's anchor (a tap, or a scroll that goes on to the app): T1 closes, seen,
-    /// not counted done (only "Got it" and a tap on the anchor are).
+    /// A touch outside the tip's anchor (a tap, or a scroll that goes on to the app): the tip
+    /// closes, seen, not counted done (only "Got it" and a tap on the anchor are).
     private func touchedOutside(_ tip: TourTip) {
         guard showingTip == tip else { return }
         anchorTouchedAt = nil
@@ -749,7 +769,7 @@ final class TourCoordinator {
     func tick() {
         guard let state, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive(),
               let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else { return }
-        // T1b never before its 5 seconds in the foreground.
+        // The unanchored tip never before its 5 seconds in the foreground.
         var wait: TimeInterval = 1
         var early = false
         if tip == .whereToFindText {
@@ -788,14 +808,15 @@ final class TourCoordinator {
         return window.convert(inWindow, to: window.screen.coordinateSpace)
     }
 
-    /// T1's spotlight: the visible anchor's frame and its corners.
+    /// The anchored tip's spotlight: the visible anchor's frame and its corners.
     func anchorSpotlightIfVisible() -> TourSpotlight? {
         guard let frame = anchorFrameIfVisible(), let view = anchorView else { return nil }
         return TourSpotlight(frame: frame, cornerRadius: TourSpotlight.cornerRadius(of: view, frame: frame))
     }
 
-    /// The top of a tab bar on show in the app's key window (screen coordinates), for T1b to sit
-    /// above. Looks through at most `maxViewsSearched` views, on the main thread, only as T1b shows.
+    /// The top of a tab bar on show in the app's key window (screen coordinates), for the
+    /// unanchored tip to sit above. Looks through at most `maxViewsSearched` views, on the main
+    /// thread, only as that tip shows.
     func tabBarTop() -> CGFloat? {
         guard let window = tabBarWindow() else { return nil }
         var queue: [UIView] = [window]
@@ -840,7 +861,7 @@ final class TourCoordinator {
         }
         let presenter = presenterProvider()
         let shown = presenter.show(tip, lines: lines, spotlight: spotlight, bottomLimit: bottomLimit,
-                                   theme: PintivStore.shared.read(\.theme),
+                                   theme: PintivBranding.current(),
                                    onGotIt: { [weak self] in self?.gotIt(tip) },
                                    onAnchorTouched: { [weak self] in self?.anchorTouched(tip) },
                                    onTouchedOutside: { [weak self] in self?.touchedOutside(tip) })
@@ -852,8 +873,8 @@ final class TourCoordinator {
         return true
     }
 
-    /// While T1 shows, its pointer follows the anchor once a second; T1 goes when the anchor
-    /// leaves the screen, pintiv opens or the keyboard comes up.
+    /// While the anchored tip shows, its pointer follows the anchor once a second; it goes when
+    /// the anchor leaves the screen, pintiv opens or the keyboard comes up.
     private func followAnchor() {
         check = schedule(1) { [weak self] in
             guard let self else { return }
@@ -882,9 +903,9 @@ final class TourCoordinator {
         cancelCheck()
     }
 
-    // MARK: T2 to T4 (pin mode and the waiting pin)
+    // MARK: The step tips (pin mode and the waiting pin)
 
-    /// Whether T2, T3 or T4 shows now. False until the saved state is read.
+    /// Whether a step tip shows now. False until the saved state is read.
     func shouldShow(_ tip: TourTip) -> Bool {
         guard let state, isAllowed(), !isRemotelyOff else { return false }
         return TourRules.showsPinModeTip(tip, state: state, config: config)
@@ -905,7 +926,7 @@ final class TourCoordinator {
         TourEvents.emit(.done(tip))
     }
 
-    /// "Skip tips": T2 to T4 are over.
+    /// "Skip tips": the step tips are over.
     func skip(from tip: TourTip) {
         update { state in
             var state = state
@@ -963,7 +984,7 @@ final class TourCoordinator {
         schedule = { delay, action in MainQueueTimeout(delay: delay, action: action) }
         isAllowed = {
             let settings = PintivStore.shared.snapshot
-            return settings.isEnabled && settings.projectKey != nil
+            return settings.isEnabled && settings.projectKey != nil && !PintivFailSafe.isTripped
         }
     }
 
@@ -986,14 +1007,18 @@ public struct PintivTour: Sendable {
     /// idea?…") points at it, from the third visit, the first time it is at least half on screen.
     /// Held weakly; pass nil to clear it (then the project's where-to-find words can show instead).
     public func anchor(_ view: UIView?) {
-        let held = WeakAnchor(view)
-        PintivMain.run { TourCoordinator.shared.setAnchor(held.view) }
+        PintivFailSafe.run(.other) {
+            let held = WeakAnchor(view)
+            PintivFailSafe.onMain(.other) { TourCoordinator.shared.setAnchor(held.view) }
+        }
     }
 
     /// Forgets that the pin mode tips were seen or skipped, so they show again the next time pin
     /// mode opens. The where-to-find tip isn't shown again.
     public func show() {
-        PintivMain.run { TourCoordinator.shared.showAgain() }
+        PintivFailSafe.run(.other) {
+            PintivFailSafe.onMain(.other) { TourCoordinator.shared.showAgain() }
+        }
     }
 
     /// Holds the view weakly until the main thread reads it.

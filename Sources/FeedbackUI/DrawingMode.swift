@@ -1,6 +1,6 @@
 import UIKit
 
-/// Pin mode's drawing tools while `features.drawing` is on (frames 1a and 1b): the pencil, the
+/// Pin mode's drawing tools while `features.drawing` is on: the pencil, the
 /// tool bar and its colors, Next, and the marks over the screenshot. Main thread; it only appends
 /// points and redraws shape layers there. The marks reach the composer at Next (or when a pin is
 /// dropped): the marks as `meta.annotations`, the hidden areas painted into the JPEG off the main
@@ -128,6 +128,15 @@ final class DrawingModeController: NSObject {
     func select(_ color: DrawColor) {
         model.color = color
         colors.select(color)
+    }
+
+    /// The marks of a comment sent for Undo, put back when it is undone (so its hidden
+    /// areas stay when it is drawn on again).
+    func restore(_ saved: DrawingModel) {
+        endStroke(keeping: false)
+        model = saved
+        canvasView.setMarks(model.marks)
+        applyState()
     }
 
     /// Removes the last mark (a hidden area too).

@@ -1,6 +1,6 @@
 import Foundation
 
-// The drawing marks sent with a screenshot (`meta.annotations`, §4): arrows, boxes, pen and
+// The drawing marks sent with a screenshot (`meta.annotations`): arrows, boxes, pen and
 // highlight strokes, in points 0 to 1 of the screenshot. "Hide" is never one of them: it is a
 // redaction, painted into the JPEG's pixels before upload (`CustomerMaskPainter`), so the server
 // never learns where it was.

@@ -34,7 +34,7 @@ package struct PinStatus: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Where a pin points, recorded at drop (§13): what it sits on, where within it, and the nearest
+/// Where a pin points, recorded at drop: what it sits on, where within it, and the nearest
 /// scroll view's position. Never text, labels or values. At most 1 KB encoded and 24 levels deep.
 package struct PinAnchor: Sendable, Equatable {
     /// The scroll view nearest the target when the pin was dropped.
@@ -101,7 +101,6 @@ package struct PinsQuery: Sendable, Equatable {
     package var statusIds: [String]
     /// Empty means both types.
     package var types: [FeedbackType]
-
     package init(screen: String, scope: PinsScope = .all, versions: [String] = [], since: PinsSince = .allTime,
                  statusIds: [String] = [], types: [FeedbackType] = []) {
         self.screen = screen
@@ -136,10 +135,20 @@ package struct PinSummary: Sendable, Equatable, Identifiable {
     /// The start of the comment.
     package var preview: String
     package var anchor: PinAnchor?
+    /// The five reactions, in the spec's order (empty when the answer had none).
+    package var reactions: [PinReaction] = []
+    /// When the author last edited the comment (nil: never).
+    package var editedAt: Date?
+    /// Who wrote it, as the server shows it (nil from an older server).
+    package var byline: PinByline?
 
     package init(id: String, number: Int, x: Double, y: Double, statusId: String? = nil, type: FeedbackType? = nil,
                  version: String? = nil, upvotes: Int = 0, replies: Int = 0, mine: Bool = false, upvoted: Bool = false,
-                 preview: String = "", anchor: PinAnchor? = nil) {
+                 preview: String = "", anchor: PinAnchor? = nil, reactions: [PinReaction] = [], editedAt: Date? = nil,
+                 byline: PinByline? = nil) {
+        self.byline = byline
+        self.reactions = reactions
+        self.editedAt = editedAt
         self.id = id
         self.number = number
         self.x = x
@@ -181,14 +190,68 @@ package enum PinAuthor: String, Sendable, Equatable, CaseIterable {
     case team
 }
 
+/// Who wrote a comment or reply, as the server shows it to this caller (`byline`, `SdkByline`):
+/// the name and its initial come from the server as they are, and the SDK keeps no naming rules
+/// of its own. Nil on the models when an older server sent none (then `author` decides).
+package struct PinByline: Sendable, Equatable {
+    package enum Kind: String, Sendable, Equatable, CaseIterable {
+        /// The caller's own ("You").
+        case you
+        /// Someone else the app identified (a valid identity token with a name).
+        case identified
+        /// Anyone else ("A tester", "Another tester").
+        case tester
+        /// The project's team ("The team").
+        case team
+    }
+
+    package var kind: Kind
+    /// The display name, at most `maxNameScalars` code points.
+    package var name: String
+    /// The name's first character, for the avatar, at most `maxInitialScalars` code points.
+    package var initial: String
+
+    /// The spec's limits.
+    package static let maxNameScalars = 160
+    package static let maxInitialScalars = 16
+
+    package init(kind: Kind, name: String, initial: String) {
+        self.kind = kind
+        self.name = name
+        self.initial = initial
+    }
+
+    /// The role the byline stands for, for the UI's colors and badges.
+    package var author: PinAuthor {
+        switch kind {
+        case .you: return .you
+        case .team: return .team
+        case .identified, .tester: return .tester
+        }
+    }
+}
+
 /// A reply in a thread.
 package struct PinReply: Sendable, Equatable, Identifiable {
     package var id: String
     package var author: PinAuthor
+    /// Who wrote it, as the server shows it (nil from an older server).
+    package var byline: PinByline?
     package var text: String
     package var createdAt: Date?
+    /// The reply's images (only ever on the caller's own replies).
+    package var images: [PinImage] = []
+    /// Set only in `POST .../replies`'s answer when the images were refused (the reply's
+    /// text still went through): the refusal's `code`, e.g. `plan_limit`.
+    package var imagesRefused: String?
+    package var editedAt: Date?
 
-    package init(id: String, author: PinAuthor, text: String, createdAt: Date? = nil) {
+    package init(id: String, author: PinAuthor, text: String, createdAt: Date? = nil, images: [PinImage] = [],
+                 imagesRefused: String? = nil, editedAt: Date? = nil, byline: PinByline? = nil) {
+        self.byline = byline
+        self.images = images
+        self.imagesRefused = imagesRefused
+        self.editedAt = editedAt
         self.id = id
         self.author = author
         self.text = text
@@ -200,6 +263,8 @@ package struct PinReply: Sendable, Equatable, Identifiable {
 package struct PinThread: Sendable, Equatable {
     package var id: String
     package var author: PinAuthor
+    /// Who wrote it, as the server shows it (nil from an older server).
+    package var byline: PinByline?
     package var comment: String
     package var statusId: String?
     package var type: FeedbackType?
@@ -208,13 +273,25 @@ package struct PinThread: Sendable, Equatable {
     package var upvotes: Int
     package var upvoted: Bool
     package var replies: [PinReply]
+    /// The five reactions, in the spec's order (empty when the answer had none).
+    package var reactions: [PinReaction] = []
+    /// The comment's images (only when `author` is `you`).
+    package var images: [PinImage] = []
+    package var editedAt: Date?
 
     package static let maxReplies = 100
     package static let maxReplyLength = 2000
+    /// Images on a reply (and on a comment).
+    package static let maxImages = 3
 
     package init(id: String, author: PinAuthor, comment: String, statusId: String? = nil, type: FeedbackType? = nil,
                  version: String? = nil, createdAt: Date? = nil, upvotes: Int = 0, upvoted: Bool = false,
-                 replies: [PinReply] = []) {
+                 replies: [PinReply] = [], reactions: [PinReaction] = [], images: [PinImage] = [],
+                 editedAt: Date? = nil, byline: PinByline? = nil) {
+        self.byline = byline
+        self.reactions = reactions
+        self.images = images
+        self.editedAt = editedAt
         self.id = id
         self.author = author
         self.comment = comment
@@ -250,5 +327,71 @@ package struct PinsSetup: Sendable, Equatable {
         self.feature = feature
         self.statuses = statuses
         self.identityIsTester = identityIsTester
+    }
+}
+
+// MARK: Reactions and images
+
+/// The five reactions (`SdkReactionState`), in the spec's order. `thumbsUp` is the upvote.
+package enum PinReactionKey: String, Sendable, Equatable, CaseIterable {
+    case thumbsUp = "thumbs_up"
+    case eyes
+    case heart
+    case tada
+    case joy
+
+    /// The emoji the server pairs with each (also what the SDK shows when an answer lacks one).
+    package var emoji: String {
+        switch self {
+        case .thumbsUp: return "\u{1F44D}"
+        case .eyes: return "\u{1F440}"
+        case .heart: return "\u{2764}\u{FE0F}"
+        case .tada: return "\u{1F389}"
+        case .joy: return "\u{1F602}"
+        }
+    }
+}
+
+/// One reaction's count on a comment, and whether the caller gave it.
+package struct PinReaction: Sendable, Equatable {
+    package var key: PinReactionKey
+    package var count: Int
+    package var reacted: Bool
+
+    package init(key: PinReactionKey, count: Int = 0, reacted: Bool = false) {
+        self.key = key
+        self.count = count
+        self.reacted = reacted
+    }
+
+    package var emoji: String { key.emoji }
+}
+
+/// `PUT` and `DELETE /v1/sdk/feedback/{id}/reactions/{reaction}`'s answer (`SdkReactionState`).
+package struct ReactionState: Sendable, Equatable {
+    package var reactions: [PinReaction]
+    package var upvotes: Int
+    package var upvoted: Bool
+
+    package init(reactions: [PinReaction], upvotes: Int, upvoted: Bool) {
+        self.reactions = reactions
+        self.upvotes = upvotes
+        self.upvoted = upvoted
+    }
+}
+
+/// An image on the caller's own comment or reply (`SdkImage`): an expiring link on the API's own
+/// host, loaded with no headers.
+package struct PinImage: Sendable, Equatable, Identifiable {
+    package var id: String
+    package var url: URL
+    package var width: Int
+    package var height: Int
+
+    package init(id: String, url: URL, width: Int, height: Int) {
+        self.id = id
+        self.url = url
+        self.width = width
+        self.height = height
     }
 }

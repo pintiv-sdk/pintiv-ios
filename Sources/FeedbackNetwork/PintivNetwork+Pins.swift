@@ -19,14 +19,15 @@ extension PintivNetwork {
     }
 
     /// The cached config's feature levels (drawing, similar, My feedback, the screenshot prompt,
-    /// shake), `branding.poweredBy`, `statuses` and `tour` for the current project and API, and whether the identity token says `tester: true`. Every feature `off`
+    /// shake), `branding` (`poweredBy`, the theme and the accent colors), `statuses` and `tour` for the current project and API, and whether the identity token says `tester: true`. Every feature `off`
     /// (and the footer on) without a config. Reads memory only, so any thread may call it.
     package func featuresSetup() -> FeaturesSetup {
         guard let key = projectKey,
               let config = configStore.current(scope: currentBase.scope(projectKey: key)) else { return FeaturesSetup() }
         guard config.enabled else { return FeaturesSetup(remoteOff: true) }
         return FeaturesSetup(levels: config.features, poweredBy: config.poweredBy, statuses: config.statuses,
-                             identityIsTester: identity.isTester(now: clock.now()), tour: config.tour)
+                             identityIsTester: identity.isTester(now: clock.now()), tour: config.tour,
+                             branding: config.branding)
     }
 
     /// `POST /v1/sdk/similar`: up to 3 items like the draft text on this screen. The text goes to
@@ -53,21 +54,37 @@ extension PintivNetwork {
         await sendPins({ APIRequests.markSeen($0, feedbackId: feedbackId) }, expecting: 204) { _ in () }
     }
 
+    /// `GET /v1/sdk/pins`.
     package func pins(_ query: PinsQuery) async -> Result<PinsPage, APIFailure> {
         await sendPins({ APIRequests.pins($0, query: query) }, expecting: 200) { PinsPage.parse($0.body) }
     }
 
+    /// `GET /v1/sdk/feedback/{id}/thread`. Image links are kept only on the API's own host.
     package func thread(feedbackId: String) async -> Result<PinThread, APIFailure> {
-        await sendPins({ APIRequests.thread($0, feedbackId: feedbackId) }, expecting: 200) { response in
+        let base = currentBase
+        return await sendPins({ APIRequests.thread($0, feedbackId: feedbackId) }, expecting: 200) { response in
             // The thread asked for, never another one.
-            PinThread.parse(response.body).flatMap { $0.id == feedbackId ? $0 : nil }
+            PinThread.parse(response.body, imageBase: base).flatMap { $0.id == feedbackId ? $0 : nil }
         }
     }
 
     package func reply(feedbackId: String, text: String) async -> Result<PinReply, APIFailure> {
-        await sendPins({ APIRequests.reply($0, feedbackId: feedbackId, text: text) }, expecting: 201) {
-            PinReply.parse(json: $0.body)
-        }
+        await reply(feedbackId: feedbackId, text: text, images: [])
+    }
+
+    /// `POST /v1/sdk/feedback/{id}/replies` with up to 3 images (multipart; JSON without any). An
+    /// answer whose images were refused (`imagesRefused`) is still a success: the text went in.
+    package func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
+        let base = currentBase
+        return await sendPins({ APIRequests.reply($0, feedbackId: feedbackId, text: text, images: images) },
+                              expecting: 201) { PinReply.parse(json: $0.body, imageBase: base) }
+    }
+
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}`. `thumbsUp` is
+    /// the upvote: the answer's `upvotes` and `upvoted` say where it stands.
+    package func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure> {
+        await sendPins({ APIRequests.reaction($0, feedbackId: feedbackId, reaction: reaction, on: on) },
+                       expecting: 200) { ReactionState.parse($0.body) }
     }
 
     package func setUpvote(feedbackId: String, on: Bool) async -> Result<UpvoteState, APIFailure> {

@@ -1,7 +1,7 @@
 import FeedbackNetwork
 import UIKit
 
-// Pins stick to what they point at (§13): the anchor recorded at drop, and where a pin goes when
+// Pins stick to what they point at: the anchor recorded at drop, and where a pin goes when
 // pin mode opens again. Only view classes, sibling indexes, accessibility identifiers, frames and
 // scroll offsets are read: never text, labels or values. The math is in `PinAnchorMath` (pure);
 // the view-tree walks in `PinViewTree` and `PinTargetResolver`.
@@ -51,7 +51,7 @@ enum PinAnchorCapture {
     }
 }
 
-/// How a pin was placed, in §13's order.
+/// How a pin was placed, in the order the placement tries.
 enum PinPlacementKind: Equatable {
     /// 1. Its target is on screen.
     case anchored
@@ -75,7 +75,7 @@ enum PinPlacer {
     /// Places each pin (by ID) against the app's window as it is now. A nil window: every pin by
     /// its screenshot position. Main thread.
     ///
-    /// §13's order: (1) the target found and on screen: at its frame plus the offset; (2) the
+    /// In order: (1) the target found and on screen: at its frame plus the offset; (2) the
     /// target found (or its row, by index path) but off screen: an edge marker; (3) the scroll
     /// container found: the screenshot position moved by how far it scrolled since (an edge
     /// marker when that is off screen); (4) the screenshot position. The window's views are
@@ -127,7 +127,7 @@ enum PinPlacer {
     }
 }
 
-/// The placement and capture math, pure (no views): each §13 step's numbers.
+/// The placement and capture math, pure (no views): each placement step's numbers.
 enum PinAnchorMath {
     /// The longest target (and scroll container) the spec takes, in code points.
     static let maxTargetLength = 512

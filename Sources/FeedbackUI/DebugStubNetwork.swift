@@ -1,6 +1,7 @@
 #if DEBUG
 import FeedbackNetwork
 import Foundation
+import ImageIO
 import UIKit
 
 extension Pintiv {
@@ -46,16 +47,36 @@ extension Pintiv {
     ///   define (`newReplyCount`, `upvoteCount`, `fixedAt`, the replies as a list, and on the first three
     ///   a thumbnail link drawn in memory).
     /// - `poweredBy=0`: the config's `branding.poweredBy` is false (absent: true).
+    /// - `brandTheme=light|dark|auto`, `accent=#RRGGBB`, `accentDark=#RRGGBB`: the config's
+    ///   `branding.theme`, `accentColor` and `accentColorDark`, sent as given (so a malformed value
+    ///   shows the SDK's fallback); `branding` is sent whole, as the server does, once one is given.
     /// - `similarFails=1`: `POST /v1/sdk/similar` answers `429`.
     /// - `myFeedbackOff=1`: the My feedback routes answer `403` `feature_off`.
     /// - `tourTips=0`, `tourWhereToFind=0`, `tourText=Settings › Help`: the config's `tour` (absent
     ///   without them).
+    /// - `browse=own` or `browse=everyone`: the value of the config's `pinsBrowse` field, the same
+    ///   for store and testers' builds (default `off`; the field is always sent, as the server
+    ///   does). The SDK ignores it: this only lets tests check that, whatever it says.
+    /// - `names=1` (with `pins=1`): the fixture pins' comments are by someone the app identified
+    ///   (`byline` `identified`, "Sam R.", as the spec's example); without it they are "A tester".
+    ///   Every pin, thread and reply carries its `byline`, as the server does.
+    /// - `appUpdates=person@example.com`: the app identified the person (the stub network gets a
+    ///   made-up identity token, never a real one) and the config's answer to a request with it
+    ///   says their updates go to that email (`updates`, `via` `app`), so Updates starts on with
+    ///   its popover and pintiv's sign-in never shows.
+    ///
+    /// With the pins routes answered (`pins=1`), each pin also has the five reactions
+    /// (`PUT`/`DELETE .../reactions/{reaction}` toggle the caller's, kept per pin; `thumbs_up` is
+    /// the upvote), and replies take `multipart/form-data` with up to 3 images, answered with links
+    /// on `127.0.0.1` (never loaded from anywhere: nothing leaves the device). A submission's own
+    /// images come back on its thread the same way.
     /// Pass nil to go back to the real network.
     @_spi(PintivDebug)
     public static func useStubNetwork(_ script: String?) {
         PintivMain.run {
             guard let script else {
                 DebugThumbnails.isOn = false
+                PinImage.debugImageHost = nil
                 FeedbackSession.shared.resetServicesForDebug()
                 OutboxCoordinator.shared.network = { NetworkBridge.network }
                 OutboxCoordinator.shared.hasWaiting = OutboxCoordinator.defaultHasWaiting
@@ -64,6 +85,7 @@ extension Pintiv {
                 return
             }
             DebugThumbnails.isOn = true
+            PinImage.debugImageHost = StubPins.imageHost
             let stub = StubScript(script)
             // The stub's outbox is a folder of its own (never the real one, so nothing saved
             // against the stub is ever sent to a pintiv host, and the other way round), kept across
@@ -73,7 +95,9 @@ extension Pintiv {
                 .appendingPathComponent("outbox-debug-stub", isDirectory: true)
             let network = PintivNetwork(transport: { _ in StubTransport(script: stub) },
                                         secureStore: StubSecureStore(),
-                                        outboxDirectory: outboxDirectory)
+                                        outboxDirectory: outboxDirectory,
+                                        // Its made-up configs' Branding is never kept as the app's.
+                                        keepsBranding: false)
             network.setProjectKeyProvider { PintivStore.shared.read(\.projectKey) ?? "pk_test_stub" }
             network.setBuildKindProvider { NetworkBridge.currentBuildKind }
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
@@ -84,6 +108,7 @@ extension Pintiv {
             var policy = RetryPolicy()
             policy.maxRetries = 0
             network.retryPolicy = policy
+            if stub.appUpdatesEmail != nil { network.identify(token: StubTransport.identityToken) }
             if stub.signedIn {
                 network.sessions.save(StubTransport.sessionToken, projectKey: network.sessionScope(PintivStore.shared.read(\.projectKey) ?? "pk_test_stub"),
                                       epoch: network.sessions.epoch)
@@ -167,6 +192,10 @@ struct StubScript: Sendable {
     var pinsOff = false
     var features: [String: String] = [:]
     var poweredBy = true
+    /// The config's `branding.theme`, `accentColor` and `accentColorDark`, as given.
+    var brandTheme: String?
+    var accent: String?
+    var accentDark: String?
     var similarFails = false
     var myFeedbackOff = false
     var myFeedbackExtras = false
@@ -174,6 +203,12 @@ struct StubScript: Sendable {
     var tourTips: Bool?
     var tourWhereToFind: Bool?
     var tourText: String?
+    /// The config's `pinsBrowse` for both builds: `off`, `own` or `everyone`. The SDK ignores it.
+    var pinsBrowse = "off"
+    /// The fixture pins' authors are people the app identified.
+    var names = false
+    /// The config's `updates` email (`via` `app`), sent to a request with the identity token.
+    var appUpdatesEmail: String?
 
     init(_ text: String) {
         for pair in text.split(separator: ";") {
@@ -223,6 +258,12 @@ struct StubScript: Sendable {
                 }
             case "poweredBy":
                 poweredBy = parts[1] != "0"
+            case "brandTheme":
+                brandTheme = String(parts[1].prefix(20))
+            case "accent":
+                accent = parts[1].isEmpty ? nil : String(parts[1].prefix(20))
+            case "accentDark":
+                accentDark = parts[1].isEmpty ? nil : String(parts[1].prefix(20))
             case "similarFails":
                 similarFails = parts[1] == "1"
             case "myFeedbackOff":
@@ -235,8 +276,14 @@ struct StubScript: Sendable {
                 tourTips = parts[1] != "0"
             case "tourWhereToFind":
                 tourWhereToFind = parts[1] != "0"
+            case "browse":
+                pinsBrowse = ["own", "everyone"].contains(parts[1]) ? String(parts[1]) : "off"
             case "tourText":
                 tourText = parts[1].isEmpty ? nil : String(parts[1].prefix(200))
+            case "names":
+                names = parts[1] == "1"
+            case "appUpdates":
+                appUpdatesEmail = parts[1].isEmpty ? nil : String(parts[1].prefix(320))
             default:
                 continue
             }
@@ -247,16 +294,20 @@ struct StubScript: Sendable {
 /// Answers the SDK's requests in process, from the script. Records nothing but counts.
 final class StubTransport: HTTPTransporting, @unchecked Sendable {
     static let sessionToken = "pses_" + String(repeating: "s", count: 43)
+    /// `appUpdates=`: a made-up identity token (`{"alg":"none"}`, `{"sub":"stub-person"}`, no
+    /// signature anyone checks), so the stub network has an identified person.
+    static let identityToken = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJzdHViLXBlcnNvbiJ9.c3R1Yg"
 
     private let script: StubScript
     private let lock = NSLock()
     private var submissionCount = 0
     private var idempotencyKeys: [String] = []
-    private let pinsStub = StubPins()
+    private let pinsStub: StubPins
     private let featuresStub: StubFeatures
 
     init(script: StubScript) {
         self.script = script
+        pinsStub = StubPins(names: script.names)
         featuresStub = StubFeatures(similarFails: script.similarFails, myFeedbackOff: script.myFeedbackOff,
                                     myFeedbackExtras: script.myFeedbackExtras)
     }
@@ -288,7 +339,18 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             if script.pins { features["pins"] = "everyone" }
             if !features.isEmpty { config["features"] = features }
             if script.pins || !script.features.isEmpty { config["statuses"] = StubPins.statuses }
-            if !script.poweredBy { config["branding"] = ["poweredBy": false] }
+            if script.brandTheme != nil || script.accent != nil || script.accentDark != nil {
+                config["branding"] = ["theme": script.brandTheme ?? "auto", "accentColor": script.accent ?? NSNull(),
+                                      "accentColorDark": script.accentDark ?? NSNull(), "logoUrl": NSNull(),
+                                      "poweredBy": script.poweredBy] as [String: Any]
+            } else if !script.poweredBy {
+                config["branding"] = ["poweredBy": false]
+            }
+            config["pinsBrowse"] = ["builds": script.pinsBrowse, "testers": script.pinsBrowse]
+            // As the server: the person's updates only in an answer to their identity token.
+            if let email = script.appUpdatesEmail, request.headers["Authorization"] != nil {
+                config["updates"] = ["via": "app", "email": email]
+            }
             if script.tourTips != nil || script.tourWhereToFind != nil || script.tourText != nil {
                 var tour: [String: Any] = [:]
                 if let tips = script.tourTips { tour["tips"] = tips }
@@ -405,8 +467,15 @@ final class StubPins: @unchecked Sendable {
         var upvoted: Bool
         var comment: String
         var author: PinAuthor
+        /// `names=1`: the identified author's name, as the server would show it.
+        var identifiedName: String? = nil
         var anchor: PinAnchor?
         var replies: [PinReply]
+        /// The other reactions' counts (`thumbs_up` is `upvotes`), and the caller's own.
+        var reactionCounts: [PinReactionKey: Int] = [:]
+        var reacted: Set<PinReactionKey> = []
+        /// The comment's own images (a submission's `image` parts), as links on the stub's host.
+        var images: [PinImage] = []
     }
 
     static let statuses: [[String: Any]] = [
@@ -416,6 +485,8 @@ final class StubPins: @unchecked Sendable {
     ]
     static let maxScreens = 20
     static let maxMine = 50
+    /// Where the stub's image links point (the device itself; nothing is served there).
+    static let imageHost = "127.0.0.1"
 
     private let lock = NSLock()
     /// Every screen's pins (fixtures first, then own ones), by screen name.
@@ -425,9 +496,15 @@ final class StubPins: @unchecked Sendable {
     private var rememberedKeys: Set<String> = []
     private let now: () -> Date
     private let currentVersion: String
+    /// `names=1`: the fixtures' comments are by someone the app identified.
+    private let names: Bool
+    /// The identified author of the fixtures (`names=1`): the spec's own example.
+    static let identifiedName = "Sam R."
 
     init(now: @escaping () -> Date = Date.init,
-         currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0") {
+         currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0",
+         names: Bool = false) {
+        self.names = names
         self.now = now
         self.currentVersion = currentVersion.isEmpty ? "1.0" : String(currentVersion.prefix(64))
     }
@@ -442,9 +519,12 @@ final class StubPins: @unchecked Sendable {
         case (.get, 5) where parts[4] == "thread":
             return lock.pintivLocked { pinLocked(parts[3]) }.map { Self.ok(threadJSON($0)) } ?? Self.notFound
         case (.post, 5) where parts[4] == "replies":
-            return reply(id: parts[3], body: request.body)
+            return reply(id: parts[3], request: request)
         case (.put, 5) where parts[4] == "upvote", (.delete, 5) where parts[4] == "upvote":
             return upvote(id: parts[3], on: request.method == .put)
+        case (.put, 6) where parts[4] == "reactions", (.delete, 6) where parts[4] == "reactions":
+            guard let key = PinReactionKey(rawValue: parts[5]) else { return Self.badRequest }
+            return react(id: parts[3], key: key, on: request.method == .put)
         default:
             return Self.notFound
         }
@@ -476,12 +556,27 @@ final class StubPins: @unchecked Sendable {
         return Self.ok(["pins": shown.map(pinJSON), "versions": seenVersions])
     }
 
-    private func reply(id: String, body: Data?) -> HTTPResponse {
-        guard let body, let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
-              let text = object["text"] as? String,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+    private func reply(id: String, request: APIRequest) -> HTTPResponse {
+        guard let body = request.body else { return Self.badRequest }
+        var text: String?
+        var images: [PinImage] = []
+        if let boundary = Self.boundary(request) {
+            // `multipart/form-data`: one `text` part and up to 3 `image` parts.
+            let parts = Multipart.parse(body, boundary: boundary)
+            text = parts.first { $0.name == "text" }.map { String(decoding: $0.data, as: UTF8.self) }
+            let imageParts = parts.filter { $0.name == "image" }
+            guard imageParts.count <= APIRequests.maxImages else { return Self.tooManyImages }
+            for part in imageParts {
+                guard part.data.count <= APIRequests.maxImageBytes else { return Self.imageTooLarge }
+                guard ImageSignature.contentType(of: part.data) != nil else { return Self.unsupported }
+                images.append(Self.image(for: part.data))
+            }
+        } else {
+            text = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["text"] as? String
+        }
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.unicodeScalars.count <= PinThread.maxReplyLength else { return Self.badRequest }
-        let reply = PinReply(id: UUID().uuidString.lowercased(), author: .you, text: text, createdAt: now())
+        let reply = PinReply(id: UUID().uuidString.lowercased(), author: .you, text: text, createdAt: now(), images: images)
         let found: Bool = lock.pintivLocked {
             updateLocked(id) { pin in
                 pin.replies.append(reply)
@@ -507,14 +602,39 @@ final class StubPins: @unchecked Sendable {
         return Self.ok(["upvotes": state.upvotes, "upvoted": state.upvoted])
     }
 
+    /// A reaction on or off (idempotent); `thumbs_up` is the upvote.
+    private func react(id: String, key: PinReactionKey, on: Bool) -> HTTPResponse {
+        let pin: Pin? = lock.pintivLocked {
+            var changed: Pin?
+            _ = updateLocked(id) { pin in
+                if key == .thumbsUp {
+                    if pin.upvoted != on {
+                        pin.upvoted = on
+                        pin.upvotes = max(0, pin.upvotes + (on ? 1 : -1))
+                    }
+                } else if pin.reacted.contains(key) != on {
+                    if on { pin.reacted.insert(key) } else { pin.reacted.remove(key) }
+                    pin.reactionCounts[key] = max(0, (pin.reactionCounts[key] ?? 0) + (on ? 1 : -1))
+                }
+                changed = pin
+            }
+            return changed
+        }
+        guard let pin else { return Self.notFound }
+        return Self.ok(["reactions": reactionsJSON(pin), "upvotes": pin.upvotes, "upvoted": pin.upvoted])
+    }
+
     // MARK: Submissions with a pin
 
     /// Keeps a submission sent with a pin as one of `mine` on its screen (once per idempotency key).
+    /// Its `image` parts (up to 3, any other part ignored) come back on its thread; `type` may be
+    /// missing or null.
     func remember(_ request: APIRequest) {
-        guard let contentType = request.headers["Content-Type"], let range = contentType.range(of: "boundary="),
-              let body = request.body else { return }
-        let boundary = String(contentType[range.upperBound...])
-        guard let metaPart = Multipart.parse(body, boundary: boundary).first(where: { $0.name == "meta" }),
+        guard let boundary = Self.boundary(request), let body = request.body else { return }
+        let parts = Multipart.parse(body, boundary: boundary)
+        let images = parts.filter { $0.name == "image" && ImageSignature.contentType(of: $0.data) != nil }
+            .prefix(APIRequests.maxImages).map { Self.image(for: $0.data) }
+        guard let metaPart = parts.first(where: { $0.name == "meta" }),
               let meta = (try? JSONSerialization.jsonObject(with: metaPart.data)) as? [String: Any],
               let annotation = meta["annotation"] as? [String: Any],
               let x = (annotation["x"] as? NSNumber)?.doubleValue, let y = (annotation["y"] as? NSNumber)?.doubleValue,
@@ -530,7 +650,7 @@ final class StubPins: @unchecked Sendable {
                           x: min(1, max(0, x)), y: min(1, max(0, y)), statusId: "open",
                           type: (meta["type"] as? String).flatMap(FeedbackType.init(rawValue:)), version: version,
                           createdAt: now(), mine: true, upvotes: 0, upvoted: false, comment: comment, author: .you,
-                          anchor: PinAnchor.parse(meta["anchor"]), replies: [])
+                          anchor: PinAnchor.parse(meta["anchor"]), replies: [], images: Array(images))
             pins.append(pin)
             screens[screen] = pins
             mineOrder.append(pin.id)
@@ -619,8 +739,9 @@ final class StubPins: @unchecked Sendable {
             }
             return Pin(id: Self.fixtureId(screen: screen, index: index + 1), screen: screen, number: index + 1, x: x, y: y,
                        statusId: status, type: type, version: versions[index], createdAt: current.addingTimeInterval(-age * day),
-                       mine: false, upvotes: upvotes, upvoted: false, comment: comment, author: .tester, anchor: nil,
-                       replies: replies)
+                       mine: false, upvotes: upvotes, upvoted: false, comment: comment, author: .tester,
+                       identifiedName: names ? Self.identifiedName : nil, anchor: nil,
+                       replies: replies, reactionCounts: [.eyes: index % 3, .heart: (index + 1) % 4, .tada: index == 1 ? 2 : 0])
         }
     }
 
@@ -638,23 +759,86 @@ final class StubPins: @unchecked Sendable {
             "statusId": pin.statusId ?? NSNull(), "type": pin.type?.rawValue ?? NSNull(), "version": pin.version,
             "upvotes": pin.upvotes, "replies": pin.replies.count, "mine": pin.mine, "upvoted": pin.upvoted,
             "preview": DeviceInfo.prefix(pin.comment, scalars: PinSummary.maxPreviewLength),
+            "reactions": reactionsJSON(pin), "editedAt": NSNull(), "byline": Self.bylineJSON(pin),
         ]
         if let anchor = pin.anchor { object["anchor"] = anchor.jsonObject() }
         return object
     }
 
+    /// The comment's `byline`, as the server shows it to the caller.
+    static func bylineJSON(_ pin: Pin) -> [String: Any] {
+        if let name = pin.identifiedName, pin.author == .tester {
+            return ["kind": "identified", "name": name, "initial": String(name.prefix(1)).uppercased()]
+        }
+        return bylineJSON(pin.author, reply: false)
+    }
+
+    /// The `byline` of a role: "You", "A tester" (a reply's: "Another tester") or "The team".
+    static func bylineJSON(_ author: PinAuthor, reply: Bool) -> [String: Any] {
+        switch author {
+        case .you: return ["kind": "you", "name": "You", "initial": "Y"]
+        case .team: return ["kind": "team", "name": "The team", "initial": "T"]
+        case .tester: return ["kind": "tester", "name": reply ? "Another tester" : "A tester", "initial": "A"]
+        }
+    }
+
     private func threadJSON(_ pin: Pin) -> [String: Any] {
-        [
+        var object: [String: Any] = [
             "id": pin.id, "author": pin.author.rawValue, "comment": pin.comment,
             "statusId": pin.statusId ?? NSNull(), "type": pin.type?.rawValue ?? NSNull(), "version": pin.version,
             "createdAt": Self.dates.string(from: pin.createdAt), "upvotes": pin.upvotes, "upvoted": pin.upvoted,
-            "replies": pin.replies.map(replyJSON),
+            "reactions": reactionsJSON(pin), "editedAt": NSNull(),
+            "replies": pin.replies.map(replyJSON), "byline": Self.bylineJSON(pin),
         ]
+        // Images reach their author only.
+        if pin.author == .you { object["images"] = pin.images.map(Self.imageJSON) }
+        return object
     }
 
     private func replyJSON(_ reply: PinReply) -> [String: Any] {
-        ["id": reply.id, "author": reply.author.rawValue, "text": reply.text,
-         "createdAt": Self.dates.string(from: reply.createdAt ?? now())]
+        var object: [String: Any] = ["id": reply.id, "author": reply.author.rawValue, "text": reply.text,
+                                     "createdAt": Self.dates.string(from: reply.createdAt ?? now()), "editedAt": NSNull(),
+                                     "byline": Self.bylineJSON(reply.author, reply: true)]
+        if reply.author == .you { object["images"] = reply.images.map(Self.imageJSON) }
+        return object
+    }
+
+    /// The five reactions, in the spec's order; `thumbs_up` is the upvote.
+    private func reactionsJSON(_ pin: Pin) -> [[String: Any]] {
+        PinReactionKey.allCases.map { key in
+            let count = key == .thumbsUp ? pin.upvotes : pin.reactionCounts[key] ?? 0
+            let reacted = key == .thumbsUp ? pin.upvoted : pin.reacted.contains(key)
+            return ["reaction": key.rawValue, "emoji": key.emoji, "count": count, "reacted": reacted]
+        }
+    }
+
+    private static func imageJSON(_ image: PinImage) -> [String: Any] {
+        ["id": image.id, "url": image.url.absoluteString, "width": image.width, "height": image.height]
+    }
+
+    /// A stub link for an uploaded image, with its size read from its header (nothing decoded):
+    /// at most 2,048 pixels on its long side, as the server would store it.
+    static func image(for data: Data) -> PinImage {
+        let id = UUID().uuidString.lowercased()
+        var width = 1536, height = 2048
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let pixelWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let pixelHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           pixelWidth > 0, pixelHeight > 0 {
+            let scale = min(1, 2048 / Double(max(pixelWidth, pixelHeight)))
+            width = max(1, min(2048, Int((Double(pixelWidth) * scale).rounded())))
+            height = max(1, min(2048, Int((Double(pixelHeight) * scale).rounded())))
+        }
+        let url = URL(string: "http://\(imageHost)/v1/sdk/me/images/\(id)?token=stub") ?? URL(fileURLWithPath: "/")
+        return PinImage(id: id, url: url, width: width, height: height)
+    }
+
+    /// A multipart request's boundary (nil for any other body).
+    static func boundary(_ request: APIRequest) -> String? {
+        guard let contentType = request.headers["Content-Type"], contentType.hasPrefix("multipart/form-data"),
+              let range = contentType.range(of: "boundary=") else { return nil }
+        return String(contentType[range.upperBound...])
     }
 
     private static let json = ["Content-Type": "application/json"]
@@ -669,6 +853,12 @@ final class StubPins: @unchecked Sendable {
     /// The pins routes' answer when the server doesn't serve pins to this build (`pinsOff=1`).
     static let featureOff = HTTPResponse(status: 403, headers: json,
                                          body: Data(#"{"error":{"code":"feature_off","message":"stub"}}"#.utf8))
+    private static let tooManyImages = HTTPResponse(status: 400, headers: json,
+                                                    body: Data(#"{"error":{"code":"too_many_images","message":"stub"}}"#.utf8))
+    private static let imageTooLarge = HTTPResponse(status: 413, headers: json,
+                                                    body: Data(#"{"error":{"code":"image_too_large","message":"stub"}}"#.utf8))
+    private static let unsupported = HTTPResponse(status: 415, headers: json,
+                                                  body: Data(#"{"error":{"code":"unsupported_media_type","message":"stub"}}"#.utf8))
     private static let badRequest = HTTPResponse(status: 400, headers: json,
                                                  body: Data(#"{"error":{"code":"invalid_request","message":"stub"}}"#.utf8))
 }

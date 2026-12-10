@@ -19,14 +19,14 @@ module to import is **FeedbackUI**.
 ### In Xcode
 
 1. **File › Add Package Dependencies…**, and enter `https://github.com/pintiv-sdk/pintiv-ios`.
-2. Pick the dependency rule **Up to Next Minor Version** from `0.3.1` (see "Versions" below).
+2. Pick the dependency rule **Up to Next Minor Version** from `0.4.0` (see "Versions" below).
 3. Add the **Pintiv** library to your app target.
 
 ### In a Package.swift
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.3.1")),
+    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.4.0")),
 ],
 targets: [
     .target(
@@ -40,8 +40,8 @@ The app target's deployment target must be iOS 15.1 or later.
 
 ### Versions
 
-Releases are tagged with [Semantic Versioning](https://semver.org) (`0.3.1`, `0.3.2`, …). Before
-1.0.0 a minor release (`0.4.0`) may change the public API, so depend on **Up to Next Minor
+Releases are tagged with [Semantic Versioning](https://semver.org) (`0.4.0`, `0.4.1`, …). Before
+1.0.0 a minor release (`0.5.0`) may change the public API, so depend on **Up to Next Minor
 Version** (`.upToNextMinor(from:)`): you get patch releases, which never remove or change existing
 API (new `PintivEvent` cases can come in any release, so give a `switch` a `default`). From
 1.0.0, use **Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -75,8 +75,8 @@ and never crashes your app: a failure is dropped (debug builds log it).
 
 ## Configure
 
-`Pintiv.configure(projectKey:apiHost:haptics:usageAnalytics:)` stores the key, the host, the haptics
-choice and the usage-counts choice, and sets up a few light things: a listener for system
+`Pintiv.configure(projectKey:apiHost:haptics:usageAnalytics:diagnostics:)` stores the key, the host,
+the haptics choice, the usage-counts choice and the error-reports choice, and sets up a few light things: a listener for system
 screenshots, a hook that notices a shake (your app's own shake handling runs first), the intro
 tour's visit count, read and saved off the main thread, and a look at the folder of reports saved
 offline (a listing, off the main thread). `configure` captures nothing and sends no request of its
@@ -130,6 +130,27 @@ Each `configure` call sets it again, so pass it every time you call `configure`.
 `usageAnalytics` is `true` by default: the SDK sends pintiv anonymous counts of its feedback flow
 (see "What pintiv counts" under Privacy). Pass `usageAnalytics: false` to send none. Like
 `haptics`, each `configure` call sets it again.
+
+`diagnostics` is `true` by default: when pintiv hits an error of its own, it tells pintiv (see
+"When pintiv itself hits an error" under Privacy). Pass `diagnostics: false` to send none. Like
+`haptics`, each `configure` call sets it again.
+
+### When pintiv itself hits an error
+
+pintiv never breaks your app over an error of its own. Every `Pintiv` call, the floating button,
+the `.pintivFeedbackButton` and `.pintivTourAnchor` modifiers, shake, the screenshot prompt and
+every touch and VoiceOver action on pintiv's own screens run inside a guard: a Swift error thrown there, or an
+Objective-C exception raised there (by UIKit or by pintiv), is caught inside pintiv and never
+reaches your code. After one, until the app is launched again, whatever pintiv shows closes (an
+unsent comment is dropped), the floating button hides, and `feedback(from:placement:)`, `open()`,
+`pointOut(from:)`, `pinHere(from:)`, shake, the screenshot prompt and the intro tour do nothing
+(debug builds log why). The settings calls (`configure`, `setScreen`, `identify`, `reset`, …)
+still store what they're given, so `reset()` still forgets the user, and reports saved offline
+still send, with no pill on screen. An exception your own `onEvent` or `onEventWithProperties`
+handler raises is yours: pintiv lets it through unchanged and doesn't report it. Your own Send feedback
+buttons stay on screen (they're yours); a tap on one does nothing for the rest of that launch.
+Swift can't catch a crash (a trap), which is why the SDK has no force unwrap, `try!`, `as!` or
+`fatalError`.
 
 Calling `configure` with another project key, on the same host too, drops the old project's My
 feedback list, its thumbnails and any similar feedback shown, and its unsent draft is never offered
@@ -225,7 +246,7 @@ next time (VoiceOver: "Move to left side" and "Move to right side"). While it wa
 `pinHere()` act as a tap on it.
 
 Screens the app excluded still get the text-only sheet when the pin is tapped there. pintiv's
-sheets follow Dynamic Type, Dark Mode and VoiceOver.
+sheets follow Dynamic Type, Dark Mode (or the project's Branding theme) and VoiceOver.
 
 The floating button is 56 pt, draggable, and snaps to the nearest edge. It hides while feedback,
 the chooser or anything it opened is on screen, on screens the app excluded, while `isEnabled` is
@@ -237,6 +258,12 @@ false, and when the project has feedback turned off.
   the text-only sheet.
 - `Pintiv.setTheme(_:)` sets the colors of pintiv's UI (every `PintivTheme` color has a default);
   pintiv uses the system font, so its text follows Dynamic Type.
+- Branding is set in the dashboard; nothing to change in the app. The project's Branding settings
+  (App settings › In-app features › Branding) make pintiv's own screens light, dark or match the
+  app, and set an accent color for each theme in place of pintiv's blue (it wins over
+  `setTheme`'s `primary`); text on the accent is white or near-black, whichever reads better.
+  Changes show the next time feedback opens (the floating button takes them once feedback has
+  opened in that launch), and never touch the app's own screens.
 
 ## In-app features
 
@@ -386,6 +413,21 @@ The token is an HS256 JWT signed with one of the project's identity secrets, wit
 `email` and `tester` are optional. Make it on your backend, never in the app, and give the SDK a
 new one before it expires. The SDK keeps it in memory only.
 
+With a `name` in the token, other people in the app see it on this person's pins and threads, as
+the project's Names on pins setting shapes it ("Sam R." by default), with a round initial; the
+person sees their own as "You", and people the app doesn't identify stay "A tester". The SDK shows
+names exactly as pintiv's server sends them.
+
+With an `email` in the token, the team's replies and status changes go to that email by default:
+the comment's Updates switch starts on, a tap on it shows "Updates go to <email>" ("From your
+<app> account. Tap to turn off."), and a tap on that turns updates off for this feedback: the
+popover closes and the switch shows plain "Updates". A tap on the switch then turns them back on
+(and shows the popover again). A tap outside the popover, or typing, closes it. pintiv's own "Get updates on this" sign-in never shows for this person. Without an `email`
+claim, or without a token, Updates offers pintiv's sign-in as before. Put an `email` in the token
+only when your app has verified it. The SDK sends the token with its settings request so pintiv
+can tell it the person is covered; the email is kept in memory only, never logged, and never in an
+event.
+
 `Pintiv.setContext(_:)` attaches string keys and values about the app's state (a plan, a feature
 flag) to each submission: at most 20 pairs, keys and values up to 100 characters, kept in memory
 only. Put no secrets or personal data in it.
@@ -395,8 +437,8 @@ context, any unsent draft and the reports saved offline (with their hashing key)
 sign-in session for the project and host in use (on the device, and on pintiv's server) and
 deletes any other project's or host's session from the device;
 gives the installation a new random install ID, so the next user's feedback can't be linked to
-this user's; clears My feedback and its thumbnails; and starts the intro tour over. See "What the
-SDK keeps on the device" for what it leaves.
+this user's; clears My feedback and its thumbnails; forgets where the person's updates went; and
+starts the intro tour over. See "What the SDK keeps on the device" for what it leaves.
 
 ## Sign-in for updates: the callback URL type
 
@@ -433,7 +475,8 @@ All requests go over HTTPS to the host picked with `apiHost`, with no cookies, n
 redirects followed. Every request to pintiv's API carries the project key and the installation's
 random install ID. Like any request an app makes, each one also carries iOS's standard headers:
 the user agent (the app's name and build, and the iOS networking and Darwin versions) and the app's
-preferred languages. `configure` sends nothing of its own: only reports saved offline earlier,
+preferred languages. The one exception is an error report (below): the project key alone, with a
+fixed user agent (`pintiv-ios`) and language (`en`). `configure` sends nothing of its own: only reports saved offline earlier,
 when some wait (below).
 
 - **Project settings** (`GET /v1/sdk/config`), every time feedback opens (`open()`, `pointOut`,
@@ -489,6 +532,20 @@ when some wait (below).
 - **Sign-in**, only when the user signs in: the email address and the code they type; for Google
   and Apple, the provider gives pintiv the email address and, when it has one, the person's name.
   `reset()` asks pintiv to end the session for the project and host in use.
+- **When pintiv itself hits an error** (`POST /v1/sdk/diagnostics`), only then: one report per
+  error (its type, the part of pintiv and the place pintiv caught it) per launch, at most 10 a
+  launch, a few seconds after the first time, in the
+  background; never retried (offline, it's dropped) and never stored. It holds only: `platform`
+  (`ios`), `sdkVersion`, `osName` (`iOS`) and `osVersion` (`26.5`), `kind` (the error's type, such
+  as `NSInvalidArgumentException`, or a Swift error's type name), `where` (the part of pintiv:
+  `start`, `open`, `button`, `shortcut`, `sheet`, `identity`, `outbox`, …), `stack` (one frame:
+  pintiv's own file name, function and line where it was caught; never your code's, never a path)
+  and `count` (how many times it happened in the few seconds before the report went; later
+  repeats in that launch aren't sent). No message (an exception's reason can
+  hold your app's text), nothing about the app, the screen or the device beyond the iOS version,
+  nothing about the person (no install ID, identity token, user ID or text) and no screenshot.
+  `diagnostics: false` turns these reports off; pintiv still catches its errors and hides its
+  button after one.
 
 The user can hide more areas of the screenshot before sending, or remove it and send text only.
 
@@ -525,7 +582,9 @@ in the next batch), and no counts at all are sent while `isEnabled` is false.
   time it happened. While feedback is open, each also says how many milliseconds since it opened,
   how it was opened (`button`, `shake`, `pin_here`, `point_out` or `other`) and whether it has a
   screenshot (`0` or `1` screens); "Go to the screen" showing says how it was opened too. Cancel and
-  Discard say the step feedback was left at (`pin`, `comment`, `draw` or `sending`). A few events
+  Discard say the step feedback was left at (`pin`, `comment`, `draw` or `sending`).
+  `updatesToggled` says only whether updates are on and how (`app` or `pintiv`), never the email.
+  A few events
   carry a count, a yes/no or a fixed value: on `opened`, whether the app turned haptics on; the pins
   shown (and how they were placed); the pin scope (mine or all) and the number of filters; the
   similar feedback found; the drawing tool; the side "Go to the screen"'s pin moved to, and how many
@@ -600,6 +659,9 @@ which Xcode adds to your app's privacy report:
 - collected, not linked to the user, for Analytics, never for tracking: product interaction
   (pintiv's anonymous counts of the feedback flow, "What pintiv counts" above; none with
   `usageAnalytics: false`);
+- collected, not linked to the user, for App Functionality, never for tracking: other diagnostic
+  data (pintiv's reports of its own errors, "When pintiv itself hits an error" above; none with
+  `diagnostics: false`);
 - one required-reason API: UserDefaults, reason `CA92.1` (the SDK's own keys in your app's
   defaults).
 
@@ -611,6 +673,12 @@ linked to the user and not used for tracking. App Store Connect asks once per da
 is linked: the product interaction sent with feedback (the screen name and the pin) is linked, so
 Product Interaction as a whole stays linked, with App Functionality and Analytics. With
 `usageAnalytics: false`, Analytics isn't a purpose.
+
+The error reports are **Other Diagnostic Data**, for **App Functionality**, not linked to the user
+and not used for tracking. The diagnostic data sent with feedback (device model, OS version,
+locale, app version) is linked, so App Store Connect's one answer for Other Diagnostic Data stays
+linked, for App Functionality. With `diagnostics: false`, no error reports are sent; the
+diagnostic data sent with feedback stays.
 
 ## Support
 

@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 import UIKit
 
-// My feedback's thumbnails (frame 5): the person's own screenshot, small, beside each card, when the
+// My feedback's thumbnails: the person's own screenshot, small, beside each card, when the
 // server sends a link (`thumbnailUrl`, `https` on the API's own host only; redirects aren't followed). Loaded and decoded off the main thread with an
 // ephemeral session (no cookies, no cache, nothing on disk), at most `maxBytes` read, downsampled to
 // the card's size, kept in a bounded memory cache. Any failure is dropped: the card shows no image.
@@ -22,7 +22,7 @@ final class MyFeedbackThumbnails: ObservableObject {
     static let maxCount = 60
     static let maxCostBytes = 8 * 1024 * 1024
     /// The longest side decoded, in pixels (the card's 72 pt at 3x).
-    static let maxPixelSize = 216
+    nonisolated static let maxPixelSize = 216
     /// The most loads at a time; the rest wait in a queue (at most `maxCount`, oldest dropped)
     /// and start as loads finish.
     static let maxInFlight = 4
@@ -40,9 +40,16 @@ final class MyFeedbackThumbnails: ObservableObject {
     private var generation = 0
     /// The fetcher; tests give a fake.
     var fetcher: ThumbnailFetching
+    /// This cache's longest decoded side and largest image read (the pin thread's images use
+    /// their own, larger, limits).
+    let pixelLimit: Int
+    let byteLimit: Int
 
-    init(fetcher: ThumbnailFetching = URLSessionThumbnailFetcher()) {
+    init(fetcher: ThumbnailFetching = URLSessionThumbnailFetcher(), pixelLimit: Int = MyFeedbackThumbnails.maxPixelSize,
+         byteLimit: Int = URLSessionThumbnailFetcher.maxBytes) {
         self.fetcher = fetcher
+        self.pixelLimit = pixelLimit
+        self.byteLimit = byteLimit
         cache.countLimit = Self.maxCount
         cache.totalCostLimit = Self.maxCostBytes
     }
@@ -71,12 +78,12 @@ final class MyFeedbackThumbnails: ObservableObject {
     private func start(_ url: URL) {
         inFlight.insert(url)
         let fetcher = fetcher
-        let maxPixelSize = Self.maxPixelSize
+        let maxPixelSize = pixelLimit, maxBytes = byteLimit
         let started = generation
         Task { [weak self] in
             let image: UIImage? = await Task.detached(priority: .utility) {
                 guard let data = await fetcher.data(for: url) else { return nil }
-                return Self.decode(data, maxPixelSize: maxPixelSize)
+                return Self.decode(data, maxPixelSize: maxPixelSize, maxBytes: maxBytes)
             }.value
             self?.finish(url, image, generation: started)
         }
@@ -114,8 +121,9 @@ final class MyFeedbackThumbnails: ObservableObject {
 
     /// A JPEG or PNG downsampled so its longest side is at most `maxPixelSize`; nil for anything
     /// that isn't an image. Safe off the main thread; memory only.
-    nonisolated static func decode(_ data: Data, maxPixelSize: Int) -> UIImage? {
-        guard !data.isEmpty, data.count <= URLSessionThumbnailFetcher.maxBytes,
+    nonisolated static func decode(_ data: Data, maxPixelSize: Int,
+                                   maxBytes: Int = URLSessionThumbnailFetcher.maxBytes) -> UIImage? {
+        guard !data.isEmpty, data.count <= maxBytes,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return nil }
         let options: [CFString: Any] = [
@@ -134,6 +142,8 @@ final class MyFeedbackThumbnails: ObservableObject {
 struct URLSessionThumbnailFetcher: ThumbnailFetching {
     /// The largest thumbnail read (the server's are JPEGs of at most 320 pixels).
     static let maxBytes = 512 * 1024
+    /// The most this fetcher reads (`maxBytes` unless set).
+    var byteLimit = URLSessionThumbnailFetcher.maxBytes
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -163,15 +173,15 @@ struct URLSessionThumbnailFetcher: ThumbnailFetching {
         do {
             let (bytes, response) = try await Self.session.bytes(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  http.expectedContentLength <= Int64(Self.maxBytes) else {
+                  http.expectedContentLength <= Int64(byteLimit) else {
                 bytes.task.cancel()
                 return nil
             }
             var data = Data()
-            data.reserveCapacity(min(Self.maxBytes, max(0, Int(http.expectedContentLength))))
+            data.reserveCapacity(min(byteLimit, max(0, Int(http.expectedContentLength))))
             for try await byte in bytes {
                 data.append(byte)
-                if data.count > Self.maxBytes {
+                if data.count > byteLimit {
                     bytes.task.cancel()
                     return nil
                 }
@@ -194,7 +204,8 @@ final class ThumbnailRedirectRefuser: NSObject, URLSessionTaskDelegate, @uncheck
 
 #if DEBUG
 /// The debug stub's thumbnails: links on `thumbnails.stub.pintiv.invalid` (a name that never
-/// resolves) are drawn in memory, so screenshots of frame 5 show a thumbnail with nothing leaving
+/// resolves) are drawn in memory, so screenshots of My feedback show a thumbnail with nothing
+/// leaving
 /// the device. Only while the stub network is on.
 enum DebugThumbnails {
     static let host = "thumbnails.stub.pintiv.invalid"

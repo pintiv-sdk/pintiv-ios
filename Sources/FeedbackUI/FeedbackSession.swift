@@ -15,7 +15,7 @@ final class FeedbackSession {
         case idle
         /// The overlay is up (transparent, holding touches) while the screenshot is taken.
         case capturing
-        /// Feedback mode on the frozen screenshot (states 2 and 3).
+        /// Feedback mode on the frozen screenshot, with or without a pin.
         case screenshot
         /// No screenshot: the text-only sheet.
         case textOnly(TextOnlyReason)
@@ -34,17 +34,15 @@ final class FeedbackSession {
 
     /// How a session closed.
     enum CloseKind: Equatable {
-        /// Cancel: the draft is dropped (unless a send is running, which can't be taken back).
+        /// Cancel: the draft is dropped (a comment already sent from the dock still goes).
         case cancelled
         /// The app left (background, scene gone): a draft with a comment is kept for 24 hours.
         case appLeft
-        /// Sent: the server answered `2xx`.
+        /// Sent from the dock: Done, × after Send, or a text-only comment on its way.
         case sent
-        /// "Close" after a failure: the draft is kept for 24 hours.
-        case keptDraft
         /// The draft went away under the composer (`Pintiv.reset()`).
         case dropped
-        /// A drag in pin mode (before any pin) left the frozen screen to scroll (114:4571): "Go to
+        /// A drag in pin mode (before any pin) left the frozen screen to scroll: "Go to
         /// the screen" takes over, its pin flying from `origin`.
         case leftToScroll(origin: CGRect?)
     }
@@ -144,7 +142,7 @@ final class FeedbackSession {
     private func startPins(on controller: OverlayViewController, services: FeedbackServices) {
         guard pinsActive, let client = services.pins else { return }
         let context = PinsModeController.Context(
-            client: client, setup: pinsSetup, screen: PintivStore.shared.read(\.screen),
+            client: client, setup: pinsSetup, screen: ScreenName.current(appWindow: appWindow()),
             runningVersion: Self.runningVersion,
             appWindow: { [weak self] in self?.appWindow() },
             placeByScreen: pinsKeyboardAtOpen)
@@ -196,6 +194,24 @@ final class FeedbackSession {
         guard !NetworkBridge.isUnitTestProcess else { return nil }
         return NetworkBridge.network.freshOpenDecision(joinRunning: false)
     }
+    /// An open from a named Send feedback button (`feedback(from:placement:)`): the same waits as
+    /// `freshDecision` and `awaitedDecision`, its config request carrying `X-Pintiv-Placement`.
+    /// Nil in a unit-test process (the tests' own seams above are used, and tests set this one to
+    /// see the placement).
+    struct PlacementDecisions {
+        var fresh: @MainActor (ConfigPlacement) -> (@Sendable () async -> OpenDecision?)?
+        var awaited: @MainActor (ConfigPlacement) -> @Sendable () async -> OpenDecision
+    }
+    var placementDecisions: PlacementDecisions? = FeedbackSession.livePlacementDecisions
+    static var livePlacementDecisions: PlacementDecisions? {
+        guard !NetworkBridge.isUnitTestProcess else { return nil }
+        return placementDecisions(network: NetworkBridge.network)
+    }
+    /// The waits on `network`, its open's config request naming the button.
+    static func placementDecisions(network: PintivNetwork) -> PlacementDecisions {
+        PlacementDecisions(fresh: { network.freshOpenDecision(placement: $0) },
+                           awaited: { placement in { await network.openDecision(placement: placement) } })
+    }
     /// True while `open()` waits for a config (the first one, or the fresh one): nothing of
     /// pintiv's is on screen yet, and the app stays usable.
     private(set) var isWaitingForConfig = false
@@ -203,14 +219,15 @@ final class FeedbackSession {
     /// foreground asks the API nothing (nothing runs until feedback opens).
     private(set) var hasAskedToOpen = false
 
-    /// `Pintiv.open()`: what the project's config says comes first (`entry`): the chooser, or
-    /// capture on the screen on show (today's behavior, and the fallback).
+    /// `Pintiv.open()`: `feedback()` with no placement: the config's `buttons` default decides
+    /// (with no `buttons`, `entry`: the chooser, or capture on the screen on show).
     func open() {
         open(.open)
     }
 
-    /// `open()`, `pointOut(from:)`, `pinHere(from:)` or a shake: the same checks as `open()` (the
-    /// first config, enabled, configured, already open), then `EntryRouting` decides.
+    /// `feedback(from:placement:)`, `open()`, `pointOut(from:)`, `pinHere(from:)`, the floating
+    /// button or a shake: the same checks as `open()` (the first config, enabled, configured,
+    /// already open), then `ButtonAction` and `EntryRouting` decide.
     func open(_ request: FeedbackOpenRequest) {
         open(allowsChooser: true, request: request)
     }
@@ -222,8 +239,17 @@ final class FeedbackSession {
         open(allowsChooser: false, request: FeedbackOpenRequest(entry: entry ?? self.entry.flowEntry, origin: nil))
     }
 
-    /// Set while the session closes after Send saved the report offline.
-    private var closingSavedOffline = false
+    // MARK: The dock and the held send
+
+    /// The comment sent last, held for Undo until its 5 seconds run out (then it sends).
+    private(set) var heldSend: HeldSend?
+    /// Comments sent in this session and not undone (saved offline ones don't count as sent).
+    private(set) var deliveredCount = 0
+    /// Comments sent in this session in any way (sent, or saved to send): × then closes as sent.
+    private(set) var sentInSession = false
+    /// The areas hidden on this screenshot by the comments sent so far: each new comment starts
+    /// with them, so a later comment never uploads what an earlier one hid.
+    private var sessionHiddenAreas: [CGRect] = []
 
     /// How the session on show was opened (`opened`'s `entry`).
     private(set) var sessionEntry: FeedbackEntry = .open
@@ -250,11 +276,20 @@ final class FeedbackSession {
     private func open(allowsChooser: Bool, request: FeedbackOpenRequest = .open) {
         let settings = PintivStore.shared.snapshot
         guard settings.isEnabled, phase == .idle, !isWaitingForConfig, !entry.isShowingUI else { return }
+        // pintiv hit an error of its own earlier in this launch: feedback stays off until the next.
+        guard !PintivFailSafe.isTripped else {
+            PintivUILog.debug("open: feedback is off until the next launch (pintiv caught an error of its own)")
+            return
+        }
         // A where-to-find tip on show goes: pintiv's own UI takes over.
         tour().feedbackWillOpen()
         // Reports saved offline get another try (a folder listing off the main thread first).
         OutboxCoordinator.shared.feedbackOpened()
         hasAskedToOpen = true
+        // An open from a named button names it on the config request it makes (never a capture
+        // that continues a flow: its open sent it already).
+        let placement = allowsChooser ? ConfigPlacement(name: request.placement, screen: settings.screen) : nil
+        let placementDecisions = placement == nil ? nil : self.placementDecisions
         let provider: @Sendable () async -> OpenDecision
         let usesNewest: Bool
         if let decision = immediateDecision() {
@@ -265,7 +300,12 @@ final class FeedbackSession {
             // before deciding to open) opens with the newest config at once, and a capture that
             // continues a flow (the chooser's pick, the waiting pin's tap, the screenshot banner's
             // accept: `allowsChooser` false) doesn't wait again for its open's request.
-            let ask = allowsChooser ? freshDecision : followOnFreshDecision
+            let ask: @MainActor () -> (@Sendable () async -> OpenDecision?)?
+            if let placement, let placementDecisions {
+                ask = { placementDecisions.fresh(placement) }
+            } else {
+                ask = allowsChooser ? freshDecision : followOnFreshDecision
+            }
             guard request.entry != .shake, let fresh = ask() else {
                 open(decision: decision, allowsChooser: allowsChooser, request: request)
                 return
@@ -275,13 +315,24 @@ final class FeedbackSession {
         } else {
             // No config yet (the first open, never at launch): ask for it first, so the remote off
             // switch and the server's excluded screens hold from the first open.
-            provider = awaitedDecision
+            if let placement, let placementDecisions {
+                provider = placementDecisions.awaited(placement)
+            } else {
+                provider = awaitedDecision
+            }
             usesNewest = false
         }
         // The app stays usable meanwhile; a second open() while waiting does nothing.
         isWaitingForConfig = true
         let generationAtStart = generation
-        let firstConfig = awaitedDecision
+        // A switch of project or host during the wait: the new scope's first request is this
+        // open's own, so it names the button too.
+        // (Made only when needed: making it costs nothing, but it is the open's request.)
+        let awaitedDecision = awaitedDecision
+        let firstConfig: @MainActor () async -> OpenDecision = {
+            if let placement, let placementDecisions { return await placementDecisions.awaited(placement)() }
+            return await awaitedDecision()
+        }
         Task { @MainActor [weak self] in
             var decision = await provider()
             guard let self else { return }
@@ -300,13 +351,16 @@ final class FeedbackSession {
                 }
             }
             self.isWaitingForConfig = false
-            guard self.phase == .idle, !self.entry.isShowingUI else {
+            // After the wait: pintiv's UI is built here, outside the open's own guarded call.
+            PintivFailSafe.run(.open) {
+                guard self.phase == .idle, !self.entry.isShowingUI, !PintivFailSafe.isTripped else {
+                    if !allowsChooser, !self.isOpen { self.entry.feedbackClosed(sent: false) }
+                    return
+                }
+                self.open(decision: decision, allowsChooser: allowsChooser, request: request)
+                // Opened from the waiting pin, and nothing opened after all: the pin comes back.
                 if !allowsChooser, !self.isOpen { self.entry.feedbackClosed(sent: false) }
-                return
             }
-            self.open(decision: decision, allowsChooser: allowsChooser, request: request)
-            // Opened from the waiting pin, and nothing opened after all: the pin comes back.
-            if !allowsChooser, !self.isOpen { self.entry.feedbackClosed(sent: false) }
         }
     }
 
@@ -316,7 +370,9 @@ final class FeedbackSession {
         // The config this open read: the tour keeps its `tour` or its off switch (for this open's
         // tips and the next launches). Memory only: the config is cached by now.
         tour().rememberConfig()
-        guard case .open(let serverExcluded, let entryConfig, let display) = decision else {
+        // The floating button takes this config's Branding (nothing when it isn't shown).
+        FloatingButtonController.shared.applyTheme()
+        guard case .open(let serverExcluded, let entryConfig, let display, let buttons) = decision else {
             // The remote off switch: nothing opens and nothing is said (a waiting pin goes too).
             PintivUILog.debug("open ignored: feedback is off for this project")
             entry.tearDown()
@@ -326,7 +382,9 @@ final class FeedbackSession {
         var pinHere: PinHereEntrance?
         if allowsChooser {
             let excluded = settings.isCurrentScreenExcluded || settings.screen.map(serverExcluded.contains) == true
-            let route = EntryRouting.route(request.entry, pinWaiting: entry.state == .pinWaiting,
+            // What the button does, from the config's `buttons` (as before without them).
+            let action = ButtonAction.resolve(request, buttons: buttons)
+            let route = EntryRouting.route(action.routingEntry(request), pinWaiting: entry.state == .pinWaiting,
                                            pinsOn: pinsAvailable(servicesProvider()), screenExcluded: excluded)
             // pointOut while "Go to the screen" is open: nothing at all.
             if route == .nothing { return }
@@ -345,14 +403,26 @@ final class FeedbackSession {
                 let scene = sceneProvider()
                 if let scene, scene.activationState == .background || scene.activationState == .unattached { return }
                 if scene == nil && !allowsWindowWithoutScene { return }
-                entry.pointOut(from: request.origin, scene: scene)
+                entry.pointOut(from: request.origin, scene: scene, entry: request.entry)
                 return
             case .pinHere:
                 pinHere = PinHereEntrance(origin: request.origin)
             case .asOpen:
-                if entryConfig.mode == .choose {
-                    entry.open(entryConfig, scene: sceneProvider(), entry: request.entry)
+                switch action {
+                case .askFirst(let place):
+                    // Ask first: today's sheet, its "Point at the app" following `where`.
+                    entry.open(ButtonAction.askFirstEntry(place, boardURL: buttons?.boardURL), scene: sceneProvider(),
+                               entry: request.entry)
                     return
+                case .asBefore:
+                    if entryConfig.mode == .choose {
+                        entry.open(entryConfig, scene: sceneProvider(), entry: request.entry)
+                        return
+                    }
+                case .here, .out:
+                    // Pins off, or a screen excluded from screenshots: as `pinHere` and
+                    // `pointOut` do then, capture on the screen on show.
+                    break
                 }
             }
         } else {
@@ -387,10 +457,24 @@ final class FeedbackSession {
         startObservingScene(scene)
 
         let window = PintivOverlayWindow(scene: scene)
-        let controller = OverlayViewController(theme: settings.theme, display: display,
+        // The project's Branding (theme and accent colors), from this open's config.
+        let theme = PintivBranding.apply(services.features?.featuresSetup().branding ?? .none, to: settings.theme)
+        let controller = OverlayViewController(theme: theme, display: display,
                                                orientation: scene?.interfaceOrientation ?? .portrait)
         controller.delegate = self
+        // The dock's Images: the system photo picker (no photo-library permission), for
+        // the room left of 3.
+        controller.onPickImages = { [weak self] controller in
+            guard let model = self?.composer else { return }
+            let room = ComposerModel.maxImages - model.images.count
+            guard room > 0 else { return }
+            ImagePickerPresenter().present(from: controller, limit: room) { [weak model] images in
+                model?.addImages(images)
+                model?.requestFocus()
+            }
+        }
         window.rootViewController = controller
+        window.applyPintivAppearance(theme)
         // Shown at once, still transparent: it holds touches so the app can't change under the
         // capture. It is excluded from capture, so it never appears in the screenshot.
         window.isHidden = false
@@ -418,27 +502,33 @@ final class FeedbackSession {
                 guard let self, self.generation == session, self.phase == .capturing else { return }
                 shownEarly = true
                 PintivUILog.debug("masked image shown \(Int((CACurrentMediaTime() - start) * 1000)) ms after open")
-                self.showScreenshot(UIImage(cgImage: bitmap), controller: controller, start: start, session: session,
-                                    services: services)
+                PintivFailSafe.run(.capture) {
+                    self.showScreenshot(UIImage(cgImage: bitmap), controller: controller, start: start, session: session,
+                                        services: services)
+                }
             }
             guard self.generation == session else { return }
             if shownEarly {
                 guard self.phase == .screenshot else { return }
                 if let result = outcome.result {
                     self.screenshotJPEG = result.jpegData
-                    self.screenshotReady(result, image: controller.canvas.imageView.image, scene: scene,
-                                         keyboardVisible: keyboardVisible)
+                    PintivFailSafe.run(.capture) {
+                        self.screenshotReady(result, image: controller.canvas.imageView.image, scene: scene,
+                                             keyboardVisible: keyboardVisible)
+                    }
                 } else {
                     // The image was drawn but couldn't be encoded: nothing could be sent with it.
-                    controller.releaseScreenshot()
-                    self.showTextOnly(.noScreenshot, start: nil)
+                    PintivFailSafe.run(.capture) {
+                        controller.releaseScreenshot()
+                        self.showTextOnly(.noScreenshot, start: nil)
+                    }
                 }
                 return
             }
             guard self.phase == .capturing else { return }
             guard let result = outcome.result else {
                 PintivUILog.debug("no screenshot; text-only")
-                self.showTextOnly(.noScreenshot, start: start)
+                PintivFailSafe.run(.capture) { self.showTextOnly(.noScreenshot, start: start) }
                 return
             }
             // The capture's own masked bitmap when it has one (no decode); otherwise the JPEG,
@@ -451,12 +541,18 @@ final class FeedbackSession {
             }
             guard self.generation == session, self.phase == .capturing else { return }
             guard let image else {
-                self.showTextOnly(.noScreenshot, start: start)
+                PintivFailSafe.run(.capture) { self.showTextOnly(.noScreenshot, start: start) }
                 return
             }
-            self.showScreenshot(image, controller: controller, start: start, session: session, services: services)
+            PintivFailSafe.run(.capture) {
+                self.showScreenshot(image, controller: controller, start: start, session: session, services: services)
+            }
+            // A failure just now closed the session (pintiv's fail-safe): the JPEG isn't kept.
+            guard self.generation == session, self.phase == .screenshot else { return }
             self.screenshotJPEG = result.jpegData
-            self.screenshotReady(result, image: image, scene: scene, keyboardVisible: keyboardVisible)
+            PintivFailSafe.run(.capture) {
+                self.screenshotReady(result, image: image, scene: scene, keyboardVisible: keyboardVisible)
+            }
         }
     }
 
@@ -489,25 +585,14 @@ final class FeedbackSession {
 
     // MARK: The composer
 
-    private func makeComposer(draft: Draft, screenshot: ComposerScreenshot?, expanded: Bool,
+    private func makeComposer(draft: Draft, screenshot: ComposerScreenshot?,
                               services: FeedbackServices) -> ComposerModel {
-        let model = ComposerModel(services: services, draft: draft, screenshot: screenshot, expanded: expanded)
+        let model = ComposerModel(services: services, draft: draft, screenshot: screenshot)
         model.pinsOn = pinsActive
         let session = generation
-        model.onClose = { [weak self] reason in
-            guard let self, self.generation == session else { return }
-            switch reason {
-            case .sent: self.close(.sent)
-            case .savedOffline:
-                // Closes as when sent (it will be), then O2's pill. Not "sent" for "Go to the
-                // screen" (no "Sent!" tip, not counted as sent): it was only saved.
-                self.closingSavedOffline = true
-                self.close(.sent)
-                self.closingSavedOffline = false
-                OutboxCoordinator.shared.reportSaved()
-            case .keptDraft: self.close(.keptDraft)
-            case .dropped: self.close(.dropped)
-            }
+        model.onSendRequested = { [weak self, weak model] in
+            guard let self, let model, self.generation == session, self.composer === model else { return }
+            self.dockSend(model)
         }
         model.onScreenshotRemoved = { [weak self] in
             guard let self, self.generation == session, self.phase == .screenshot else { return }
@@ -522,7 +607,7 @@ final class FeedbackSession {
     private func restore(_ draft: Draft, services: FeedbackServices, start: CFTimeInterval) {
         let kept = keptScreenshot?.draftId == draft.id ? keptScreenshot : nil
         keptScreenshot = nil
-        let model = makeComposer(draft: draft, screenshot: nil, expanded: true, services: services)
+        let model = makeComposer(draft: draft, screenshot: nil, services: services)
         if let painted = draft.screenshot {
             // Decoded off the main thread: the draft's JPEG (with the customer's masks) for the
             // thumbnail, and the captured one for the review, so its masks stay undoable.
@@ -560,7 +645,7 @@ final class FeedbackSession {
         startDrawing(on: controller, services: services)
         // pinHere: the tint and border spread from the app's button, then the prompt points at it.
         if let pinHereEntrance { controller.startPinHere(origin: pinHereEntrance.origin) }
-        // T2 shows the first time pin mode opens.
+        // The tap tip shows the first time pin mode opens.
         controller.offerTapTip()
         didBecomeVisible(start: start, session: session)
     }
@@ -579,8 +664,8 @@ final class FeedbackSession {
             if reason != .restoredDraft { model.dropScreenshot() }
         } else {
             let services = servicesProvider()
-            let draft = services.sending.createDraft(screenshot: nil, capture: nil, screenId: PintivStore.shared.read(\.screen))
-            model = makeComposer(draft: draft, screenshot: nil, expanded: true, services: services)
+            let draft = services.sending.createDraft(screenshot: nil, capture: nil, screenId: ScreenName.current(appWindow: appWindow()))
+            model = makeComposer(draft: draft, screenshot: nil, services: services)
         }
         controller.showComposer(model)
         controller.raiseSheet()
@@ -590,6 +675,7 @@ final class FeedbackSession {
         let session = generation
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == session, self.isOpen else { return }
+            if self.composerShownGeneration != self.generation { CommentEvents.fieldOpened() }
             self.emitComposerShown()
         }
     }
@@ -611,7 +697,8 @@ final class FeedbackSession {
             self.lastOpenToVisibleMilliseconds = milliseconds
             PintivUILog.debug("overlay visible after \(Int(milliseconds)) ms")
             PintivStore.shared.emit(.opened, properties: PintivEventProperties(entry: self.sessionEntry.rawValue,
-                                                                                haptics: Haptics.isEnabled))
+                                                                                haptics: Haptics.isEnabled,
+                                                                                placementNamed: self.sessionEntry == .placement))
         }
     }
 
@@ -633,7 +720,6 @@ final class FeedbackSession {
     }
 
     private func liveUsageStep() -> UsageStep {
-        if composer?.isSending == true { return .sending }
         if overlayController?.drawing?.isOpen == true { return .draw }
         if case .textOnly = phase { return .comment }
         if composer != nil, composerShownGeneration == generation { return .comment }
@@ -659,6 +745,17 @@ final class FeedbackSession {
             }
             return
         }
+        // A comment held for Undo: sent now (the person moved on), or dropped with a reset.
+        if let held = heldSend {
+            heldSend = nil
+            if kind == .dropped {
+                held.drop()
+                held.model.services.sending.removeDraft(id: held.draftId)
+                held.model.invalidate()
+            } else {
+                held.commit()
+            }
+        }
         // Where the flow was, for the close's usage events (`cancelled`'s `step`), read before
         // anything goes.
         closingUsageState = liveUsageState()
@@ -672,37 +769,25 @@ final class FeedbackSession {
         pinsActive = false
         pinsSetup = PinsSetup()
         lastCloseKind = kind
-        // Sent, for "Go to the screen": the server took it (the Thanks stage, however the sheet
-        // then closed), or a send still running that carries on in the network layer. A drop
-        // (`reset()`, a host switch) never counts.
-        var delivered = kind == .sent && !closingSavedOffline
+        // Sent, for "Go to the screen": a comment sent from the dock in this session and not
+        // undone (its send may still run in the network layer). A drop (`reset()`, a host switch)
+        // never counts.
+        let delivered = deliveredCount > 0 && kind != .dropped
+        deliveredCount = 0
+        sentInSession = false
+        sessionHiddenAreas = []
         var leftToScroll: CGRect??
         if case let .leftToScroll(origin) = kind { leftToScroll = .some(origin) }
-        if let model = composer, kind != .dropped, leftToScroll == nil, !closingSavedOffline,
-           model.stage == .success || model.isSending {
-            delivered = true
-        }
         let scene = overlay?.windowScene
         if let model = composer {
             defer { model.invalidate() }
             let sending = model.services.sending
             switch kind {
             case .cancelled:
-                // A send that already started can't be taken back; it finishes in the network layer.
-                if !model.isSending { sending.removeDraft(id: model.draftId) }
+                sending.removeDraft(id: model.draftId)
                 keptScreenshot = nil
             case .appLeft:
-                if model.isSending {
-                    keptScreenshot = nil
-                } else if model.trimmedComment.isEmpty || model.isUpvotingOrUpvoted {
-                    // An upvote that may already have reached the server: the draft is never sent.
-                    sending.removeDraft(id: model.draftId)
-                    keptScreenshot = nil
-                } else {
-                    keptScreenshot = keep(model, sending: sending)
-                }
-            case .keptDraft:
-                if model.isUpvotingOrUpvoted {
+                if model.trimmedComment.isEmpty {
                     sending.removeDraft(id: model.draftId)
                     keptScreenshot = nil
                 } else {
@@ -712,7 +797,7 @@ final class FeedbackSession {
                 keptScreenshot = nil
             case .leftToScroll:
                 // No pin yet, so no comment either: nothing to keep.
-                if !model.isSending { sending.removeDraft(id: model.draftId) }
+                sending.removeDraft(id: model.draftId)
                 keptScreenshot = nil
             }
         }
@@ -817,6 +902,7 @@ final class FeedbackSession {
         immediateDecision = { NetworkBridge.network.immediateOpenDecision() }
         awaitedDecision = { await NetworkBridge.network.openDecision() }
         freshDecision = FeedbackSession.liveFreshDecision
+        placementDecisions = FeedbackSession.livePlacementDecisions
         followOnFreshDecision = FeedbackSession.liveFollowOnFreshDecision
         isWaitingForConfig = false
         hasAskedToOpen = false
@@ -825,6 +911,11 @@ final class FeedbackSession {
         appWindowProvider = nil
         keyboardVisibleProvider = { UIResponder.pintivCurrentFirstResponder() is UITextInput }
         pinsKeyboardAtOpen = false
+        heldSend = nil
+        sentInSession = false
+        deliveredCount = 0
+        sessionHiddenAreas = []
+        HeldSend.delay = 5
         PinsSessionState.shared.reset()
         entry.resetForTests()
         entry = .shared
@@ -842,7 +933,7 @@ final class FeedbackSession {
         let center = NotificationCenter.default
         let observe = { (name: Notification.Name, action: @escaping @MainActor (FeedbackSession) -> Void) in
             self.sceneObservers.append(center.addObserver(forName: name, object: scene, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
+                PintivFailSafe.onMain(.sheet) {
                     guard let self else { return }
                     action(self)
                 }
@@ -870,7 +961,15 @@ final class FeedbackSession {
 }
 
 extension FeedbackSession: OverlayViewControllerDelegate {
-    func overlayDidCancel() { cancel() }
+    func overlayDidCancel() {
+        // × after Send with no new comment open: the comments are on their way, so it closes as
+        // Done does (not counted as abandoned).
+        if composer == nil, sentInSession {
+            close(.sent)
+            return
+        }
+        cancel()
+    }
 
     func overlayDidChooseNoScreenshot() {
         guard phase == .screenshot else { return }
@@ -882,13 +981,18 @@ extension FeedbackSession: OverlayViewControllerDelegate {
         guard phase == .screenshot, let controller = overlayController else { return }
         PintivStore.shared.emit(.pinPlaced)
         if composer == nil {
+            // A new comment: the one held for Undo sends now (the draft is read before the new
+            // one replaces it).
+            heldSend?.commit()
+            overlayController?.hideUndoToast()
             let model = makeScreenshotComposer()
             model.setPin(controller.pin.position)
             updateAnchor(controller.pin.position)
             model.setDrawing(controller.drawingOutput)
             controller.showComposer(model)
             emitComposerShown()
-            // The comment box opened: T3, near the pin, after this layout pass.
+            CommentEvents.fieldOpened()
+            // The comment box opened: the drag tip, near the pin, after this layout pass.
             DispatchQueue.main.async { [weak controller] in controller?.offerAdjustTip() }
         } else {
             composer?.setPin(controller.pin.position)
@@ -905,19 +1009,28 @@ extension FeedbackSession: OverlayViewControllerDelegate {
             composer.setDrawing(controller.drawingOutput)
             return
         }
+        heldSend?.commit()
+        controller.hideUndoToast()
         let model = makeScreenshotComposer()
         model.setDrawing(controller.drawingOutput)
         controller.showComposer(model)
         emitComposerShown()
+        CommentEvents.fieldOpened()
     }
 
-    /// A composer for the screenshot on show (its JPEG joins it when it is ready), in state 3.
+    /// A composer for the screenshot on show (its JPEG joins it when it is ready), with a pin placed.
     private func makeScreenshotComposer() -> ComposerModel {
         let services = servicesProvider()
         let draft = services.sending.createDraft(screenshot: capturedScreenshot?.baseJPEG,
                                                  capture: capturedScreenshot == nil ? nil : captureMetadata,
-                                                 screenId: PintivStore.shared.read(\.screen))
-        return makeComposer(draft: draft, screenshot: capturedScreenshot, expanded: false, services: services)
+                                                 screenId: ScreenName.current(appWindow: appWindow()))
+        let model = makeComposer(draft: draft, screenshot: capturedScreenshot, services: services)
+        // The areas hidden for earlier comments on this screenshot stay hidden (painted before
+        // this one can be sent).
+        if !sessionHiddenAreas.isEmpty, model.screenshot != nil {
+            model.applyReview(customerMasks: sessionHiddenAreas)
+        }
+        return model
     }
 
     func overlayPinDidChange(_ position: CGPoint?) {
@@ -978,5 +1091,103 @@ extension UIResponder {
 
     @objc func pintiv_noteFirstResponder(_ sender: Any?) {
         UIResponder.pintivFoundResponder = self
+    }
+}
+
+// MARK: Send in the dock, Undo, Done
+
+extension FeedbackSession: OverlaySentDelegate {
+    /// The dock's Send: the keyboard drops, the pin becomes the person's own, and the toast says
+    /// "Sent" (or, offline, "Saved. Sends when you're back online") with Undo for 5 seconds; the
+    /// upload waits until then. With a screenshot, pin mode stays on for the next comment.
+    func dockSend(_ model: ComposerModel) {
+        guard isOpen, let controller = overlayController else { return }
+        heldSend?.commit()
+        let offline = PintivReachability.shared.isOffline
+        let held = HeldSend(model: model, pin: phase == .screenshot ? model.pin : nil, showedOffline: offline,
+                            services: model.services)
+        let session = generation
+        held.onCommitted = { [weak self, weak held] in
+            if let held { CommentEvents.sent(held.model, drawing: held.drawing) }
+            guard let self, let held, self.generation == session else { return }
+            if self.heldSend === held {
+                self.overlayController?.hideUndoToast()
+                // Text only: nothing more to point at; feedback closes once it is on its way.
+                if case .textOnly = self.phase {
+                    self.heldSend = nil
+                    self.close(.sent)
+                }
+            }
+        }
+        held.onResult = { [weak self, weak held] outcome in
+            guard let held else { return }
+            self?.heldSendFinished(held, outcome: outcome, session: session)
+        }
+        heldSend = held
+        sentInSession = true
+        if !offline { deliveredCount += 1 }
+        if let hidden = model.screenshot?.customerMasks, !hidden.isEmpty {
+            sessionHiddenAreas = CustomerMaskPainter.capped(sessionHiddenAreas + hidden.filter { !sessionHiddenAreas.contains($0) })
+        }
+        composer = nil
+        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : DockStrings.sent)
+        held.addedPin = sent.addedPin
+        held.drawing = sent.drawing
+        Haptics.feedbackSent()
+        held.start()
+    }
+
+    private func heldSendFinished(_ held: HeldSend, outcome: SubmitOutcome, session: Int) {
+        if heldSend === held { heldSend = nil }
+        held.model.invalidate()
+        switch outcome {
+        case .sent:
+            break
+        case .saved:
+            // The toast said so already when the device was offline at Send.
+            if held.showedOffline {
+                OutboxCoordinator.shared.savedInBackground()
+            } else {
+                OutboxCoordinator.shared.reportSaved()
+            }
+        case .failed(.cancelled):
+            break
+        case .failed:
+            // Kept (memory only, 24 hours) so the next open offers it back, unless a newer draft
+            // took its place: then it is only said that it didn't go.
+            let sending = held.model.services.sending
+            let kept = sending.liveDraft()?.id == held.draftId
+            if kept { sending.keepDraft(id: held.draftId) }
+            // Only this session's count (a late failure from a closed session never lowers the next's).
+            if generation == session, !held.showedOffline, deliveredCount > 0 { deliveredCount -= 1 }
+            Haptics.sendFailed()
+            let text = kept ? DockStrings.notSent : DockStrings.notSentGone
+            if generation == session, isOpen {
+                overlayController?.showNoticeToast(text)
+            } else {
+                PintivAccessibility.announce(text)
+            }
+        }
+    }
+
+    func overlayDidTapUndo() {
+        guard let held = heldSend, let controller = overlayController, composer == nil, held.undo() else { return }
+        heldSend = nil
+        CommentEvents.undone()
+        // The field is open again (as the web counts it).
+        CommentEvents.fieldOpened()
+        if !held.showedOffline, deliveredCount > 0 { deliveredCount -= 1 }
+        composer = held.model
+        held.model.resumeSimilarAfterUndo()
+        controller.commentUndone(held.model, pin: held.pin, addedPin: held.addedPin, drawing: held.drawing)
+    }
+
+    func overlayDidDismissToast() {
+        heldSend?.commit()
+        overlayController?.hideUndoToast()
+    }
+
+    func overlayDidTapDone() {
+        close(.sent)
     }
 }

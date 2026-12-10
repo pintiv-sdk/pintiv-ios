@@ -27,8 +27,9 @@ package enum UsageEventSpec {
     package static let maxCount = 1_000_000
     package static let maxMs = 365 * 24 * 60 * 60 * 1000
 
-    /// `entry`: how this feedback was opened.
-    package static let entries = ["button", "shake", "pin_here", "point_out", "chooser", "other"]
+    /// `entry`: how this feedback was opened (`placement`: a named Send feedback button,
+    /// `Pintiv.feedback(from:placement:)`, never its name).
+    package static let entries = ["button", "shake", "pin_here", "point_out", "chooser", "placement", "other"]
     /// `step`: where the flow was when it closed or was discarded.
     package static let steps = ["chooser", "pin", "comment", "draw", "sending"]
     /// `screenCountBucket`: the screens this feedback covers so far.
@@ -36,6 +37,20 @@ package enum UsageEventSpec {
     package static let tourTips = ["where_to_find", "where_to_find_text", "tap", "adjust", "after_send"]
     package static let drawTools = ["arrow", "box", "pen", "highlight", "hide"]
     package static let expiryReasons = ["age", "limit", "signOut", "hostChange", "refused"]
+    /// `charsBucket` on `commentSent`: a comment's length as a bucket, never the text.
+    package static let charsBuckets = ["1-19", "20-49", "50-99", "100-199", "200+"]
+    /// `emoji` on `reactionAdded` and `reactionRemoved`: the reaction's fixed key.
+    package static let reactionEmojis = ["thumbs_up", "eyes", "heart", "tada", "joy"]
+    /// `on` on the reaction events and `emojiPickerOpened` (the web's; iOS never sends it).
+    package static let reactionTargets = ["feedback", "reply", "team_reply"]
+    /// `from` on the reaction events (the web's; iOS never sends it).
+    package static let reactionSources = ["chip", "picker", "frequent", "search"]
+    /// `from` on `pinUpvoted` and `pinUnupvoted` (the web's; iOS never sends it).
+    package static let upvoteSources = ["box", "picker", "similar"]
+    /// `via` on `updatesToggled`: `app` (the app's identity covers the person) or `pintiv`.
+    package static let updatesVia = ["app", "pintiv"]
+    /// `source` on `imageAttached` (iOS only ever sends `picker`).
+    package static let imageSources = ["picker", "paste", "drop"]
 
     /// What every event may carry (all optional).
     package static let common: [String: Prop] = [
@@ -105,8 +120,9 @@ package enum UsageEventSpec {
         ],
         "pinOpened": [:],
         "pinsStepped": [:],
-        "pinUpvoted": [:],
-        "pinUnupvoted": [:],
+        // `from`: where (the web's; iOS never sends it).
+        "pinUpvoted": ["from": Prop(.oneOf(upvoteSources), required: false)],
+        "pinUnupvoted": ["from": Prop(.oneOf(upvoteSources), required: false)],
         "pinReplySent": [:],
         "pinsScopeChanged": ["scope": Prop(.oneOf(["mine", "all"]), required: true)],
         "pinsFiltersApplied": ["count": count],
@@ -126,6 +142,51 @@ package enum UsageEventSpec {
         "tourTipShown": ["tip": tip],
         "tourTipDone": ["tip": tip],
         "tourSkipped": ["tip": tip],
+        // Commenting (the web and iOS). `pinHovered` is the web's only.
+        "commentFieldOpened": [:],
+        "commentSent": [
+            "charsBucket": Prop(.oneOf(charsBuckets), required: true),
+            "screenshot": Prop(.oneOf(["kept", "removed", "none"]), required: true),
+            "imagesCount": count,
+            "drew": Prop(.bool, required: true),
+            "updates": Prop(.bool, required: true),
+        ],
+        "commentUndone": [:],
+        "commentEdited": [:],
+        "commentDeleted": [:],
+        // The spec takes any one emoji as `emoji` (and the five keys, which iOS sends); `on` and
+        // `from` mirror the spec's list (the web sends them; iOS never does).
+        "reactionAdded": ["emoji": Prop(.oneOf(reactionEmojis), required: true),
+                          "on": Prop(.oneOf(reactionTargets), required: false),
+                          "from": Prop(.oneOf(reactionSources), required: false)],
+        "reactionRemoved": ["emoji": Prop(.oneOf(reactionEmojis), required: true),
+                            "on": Prop(.oneOf(reactionTargets), required: false),
+                            "from": Prop(.oneOf(reactionSources), required: false)],
+        // These two mirror the spec's list of events (the web's emoji picker); iOS never sends them.
+        "emojiPickerOpened": ["on": Prop(.oneOf(reactionTargets), required: true)],
+        "emojiSearched": ["count": count],
+        // These two mirror the spec's list of events (the web's comment switch and pin preview);
+        // iOS never sends them.
+        "commentsToggled": ["state": Prop(.oneOf(["on", "off"]), required: true),
+                            "via": Prop(.oneOf(["button", "label", "shortcut", "done", "esc"]), required: true)],
+        "pinPreviewShown": ["comments": count, "loaded": Prop(.bool, required: true)],
+        // `browse` mirrors the spec's list: iOS only sends `pin_mode`.
+        "threadOpened": ["from": Prop(.oneOf(["pin_mode", "browse"]), required: true)],
+        "pinHovered": [:],
+        "imageAttached": ["source": Prop(.oneOf(imageSources), required: true), "count": count],
+        "imageRemoved": [:],
+        "imageLimitReached": [:],
+        "screenshotReviewed": [:],
+        "screenshotRemoveAsked": [:],
+        "screenshotRemoveCancelled": ["via": Prop(.oneOf(["keep", "hide_part"]), required: true)],
+        // Updates: the popover (a person the app's identity covers) and the switch turned on or off.
+        // Never the email or a name.
+        "updatesPopoverShown": [:],
+        "updatesToggled": ["on": Prop(.bool, required: true), "via": Prop(.oneOf(updatesVia), required: true)],
+        // These three mirror the spec's list of events; iOS never sends them.
+        "pinsBrowseShown": ["count": count],
+        "pinsBrowseHidden": [:],
+        "pinOpenedFromBrowse": [:],
     ]
 
     /// Every property `name` may carry: `common`, then its own.

@@ -1,10 +1,9 @@
 import Foundation
 import UIKit
 
-// "Go to the screen" (Row 1: frames 3, 3b and 3c): pintiv's pin waits over the live app, with its
-// own × beside it and a hint above it, until the × is tapped. The pure parts live here (the
-// hint's rule, the pin's position and layout, the saved position and the events) so they can be
-// tested without windows.
+// "Go to the screen": pintiv's pin waits over the live app, with its own × beside it and a hint
+// above it, until the × is tapped. The pure parts live here (the hint's rule, the pin's position
+// and layout, the saved position and the events) so they can be tested without windows.
 
 /// The side of the screen the waiting pin sits on.
 enum PickScreenSide: String, Equatable, Sendable {
@@ -34,11 +33,11 @@ enum PickScreenHintKind: Equatable, Sendable {
     case none
     /// "1. Navigate to the screen you want to give feedback on" / "2. Then tap this icon".
     case navigate
-    /// After a drag left pin mode to scroll (114:4571): "1. Scroll or go to the part you want" /
+    /// After a drag left pin mode to scroll: "1. Scroll or go to the part you want" /
     /// "2. Then tap this icon".
     case scroll
-    /// The tour's T4, once, after the first send: "Sent! You're still giving feedback…" with
-    /// "Got it".
+    /// The tour's after-send tip, once, after the first send: "Sent! You're still giving
+    /// feedback…" with "Got it".
     case afterSend
 
     /// The bubble's text (nil: none shows).
@@ -58,13 +57,15 @@ enum PickScreenHintKind: Equatable, Sendable {
 struct PickScreenState: Equatable {
     /// Feedback sent while the state was open.
     private(set) var sent = 0
-    /// It opened (or came back) from a drag in pin mode: the hint asks to scroll (114:4571).
+    /// It opened (or came back) from a drag in pin mode: the hint asks to scroll.
     var leftToScroll = false
-    /// The last feedback session opened from the pin was sent (T4 may show beside the pin).
+    /// The last feedback session opened from the pin was sent (the after-send tip may show
+    /// beside the pin).
     private(set) var justSent = false
 
     /// The hint for the pin's next showing: the hint until the first send (the scroll wording after
-    /// a drag left pin mode); after a send, T4 when the tour allows it, else nothing.
+    /// a drag left pin mode); after a send, the after-send tip when the tour allows it, else
+    /// nothing.
     func hintKind(afterSendTip: Bool) -> PickScreenHintKind {
         if leftToScroll { return .scroll }
         if showsHint { return .navigate }
@@ -242,7 +243,8 @@ enum PickScreenEvents {
 
     nonisolated static func mapped(_ event: PickScreenUIEvent) -> (PintivEvent, PintivEventProperties) {
         switch event {
-        case let .shown(entry): return (.pickScreenShown, PintivEventProperties(entry: entry.rawValue))
+        case let .shown(entry):
+            return (.pickScreenShown, PintivEventProperties(entry: entry.rawValue, placementNamed: entry == .placement))
         case .hintShown: return (.pickScreenHintShown, .none)
         case let .closed(sent): return (.pickScreenCancelled, PintivEventProperties(sent: max(0, sent)))
         case let .moved(side): return (.launcherMoved, PintivEventProperties(side: side.rawValue))
@@ -261,7 +263,7 @@ enum PickScreenEntrance: Equatable {
     case flight(from: CGRect)
 }
 
-/// The waiting pin's flight to its spot (section 110:4246, frames 2 and 4): pure geometry.
+/// The waiting pin's flight to its spot: pure geometry.
 enum PickScreenFlight {
     /// About 350 ms, on a decelerating spring with no bounce.
     static let duration: TimeInterval = 0.35

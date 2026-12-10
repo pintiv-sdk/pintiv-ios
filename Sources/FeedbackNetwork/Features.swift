@@ -65,9 +65,13 @@ package struct FeaturesSetup: Sendable, Equatable {
     package var tour: TourConfig?
     /// The cached config turned feedback off (`enabled: false`).
     package var remoteOff: Bool
+    /// `branding`'s theme and accent colors (pintiv's own without a config).
+    package var branding: BrandingConfig
 
     package init(levels: FeatureLevels = .allOff, poweredBy: Bool = true, statuses: [PinStatus] = [],
-                 identityIsTester: Bool = false, tour: TourConfig? = nil, remoteOff: Bool = false) {
+                 identityIsTester: Bool = false, tour: TourConfig? = nil, remoteOff: Bool = false,
+                 branding: BrandingConfig = .none) {
+        self.branding = branding
         self.levels = levels
         self.poweredBy = poweredBy
         self.statuses = statuses

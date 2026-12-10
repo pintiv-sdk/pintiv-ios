@@ -1,10 +1,10 @@
 import FeedbackNetwork
 import Foundation
 
-/// The words the pin's thread (frame 3) and the filters sheet (frames 4 and 4b) show and read out.
+/// The words the pin's thread and the filters sheet show and read out.
 /// English only for now.
 enum PinsStrings {
-    // The thread (frame 3).
+    // The thread.
     static let authorYou = "You"
     static let authorTester = "A tester"
     static let authorAnotherTester = "Another tester"
@@ -12,10 +12,6 @@ enum PinsStrings {
     static let teamBadge = "Team"
     static let upvote = "Upvote"
     static let upvoted = "Upvoted"
-    static let upvoteHint = "Adds your vote."
-    static let unupvoteHint = "Takes your vote back."
-    static let addToThis = "Add to this…"
-    static let addToThisLabel = "Add to this"
     static let sendReply = "Send reply"
     static let sendReplyDisabledHint = "Write a reply first."
     static let sendingReply = "Sending"
@@ -26,6 +22,56 @@ enum PinsStrings {
     static let loading = "Loading"
     static let statusLabel = "Status"
     static let threadLabel = "Pin thread"
+
+    // The compact thread.
+    static let feedbackTitle = "Feedback"
+    static let moreActions = "More"
+    static let close = "Close"
+    static let reply = "Reply"
+    static let addReaction = "Add a reaction"
+    static let attachImages = "Add images"
+    /// Announced when the attach button is tapped with no room left.
+    static let imageLimit = "Up to \(PinThread.maxImages) images."
+    static let imagesRefused = "Images weren't added: storage is full."
+    static let nextPin = "Next pin"
+    static let previousPin = "Previous pin"
+    static let selected = "selected"
+
+    /// A reaction's spoken name.
+    static func reactionName(_ key: PinReactionKey) -> String {
+        switch key {
+        case .thumbsUp: return "Thumbs up"
+        case .eyes: return "Eyes"
+        case .heart: return "Heart"
+        case .tada: return "Party popper"
+        case .joy: return "Laughing"
+        }
+    }
+
+    /// VoiceOver's label for a reaction: "Thumbs up, 5, selected" on a chip, "Thumbs up,
+    /// selected" in the picker.
+    static func reactionLabel(_ reaction: PinReaction, showsCount: Bool = true) -> String {
+        var parts = [reactionName(reaction.key)]
+        if showsCount { parts.append("\(max(0, reaction.count))") }
+        if reaction.reacted { parts.append(selected) }
+        return parts.joined(separator: ", ")
+    }
+
+    /// "1 image", "2 images".
+    static func images(_ count: Int) -> String {
+        let count = max(0, count)
+        return count == 1 ? "1 image" : "\(count) images"
+    }
+
+    /// The attach button's value: "2 of 3" images attached.
+    static func attachedImages(_ count: Int, of total: Int) -> String {
+        "\(max(0, count)) of \(total)"
+    }
+
+    /// "Remove image 1 of 3".
+    static func removeImage(_ index: Int, of total: Int) -> String {
+        "Remove image \(index) of \(total)"
+    }
 
     /// The comment's author: "A tester", "You" (or "The team").
     static func commentAuthor(_ author: PinAuthor) -> String {
@@ -45,15 +91,21 @@ enum PinsStrings {
         }
     }
 
+    /// The comment's author as the server shows it (`byline.name`); from a server without
+    /// bylines, `commentAuthor(author)`.
+    static func commentAuthor(_ author: PinAuthor, byline: PinByline?) -> String {
+        byline?.name ?? commentAuthor(author)
+    }
+
+    /// A reply's author as the server shows it (`byline.name`); from a server without bylines,
+    /// `replyAuthor(author)`.
+    static func replyAuthor(_ author: PinAuthor, byline: PinByline?) -> String {
+        byline?.name ?? replyAuthor(author)
+    }
+
     /// "▲ 12 · Upvoted" (the button's text, without the triangle).
     static func upvoteButton(count: Int, upvoted: Bool) -> String {
         "\(max(0, count)) · \(upvoted ? Self.upvoted : upvote)"
-    }
-
-    /// VoiceOver's value for the upvote button.
-    static func upvoteCount(_ count: Int) -> String {
-        let count = max(0, count)
-        return count == 1 ? "1 upvote" : "\(count) upvotes"
     }
 
     /// "2 replies".
@@ -64,13 +116,19 @@ enum PinsStrings {
 
     /// "A tester · 2 days ago · 6.0.3", leaving out the parts it doesn't have.
     static func threadHeader(author: String, relativeDate: String?, version: String?) -> String {
-        [author, relativeDate, version]
+        [author, threadHeaderDetails(relativeDate: relativeDate, version: version)]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }
 
-    // The filters sheet (frames 4 and 4b).
+    /// The header after the author's name: "2 days ago · 6.0.3"; nil when it has neither.
+    static func threadHeaderDetails(relativeDate: String?, version: String?) -> String? {
+        let parts = [relativeDate, version].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    // The filters sheet.
     static let filtersTitle = "Filters"
     static let reset = "Reset"
     static let resetHint = "Goes back to all pins, this version, all time, every status and type."
@@ -98,7 +156,7 @@ enum PinsStrings {
         }
     }
 
-    /// The filters' first row (frame 4): Show All | Mine.
+    /// The filters' first row: Show All | Mine.
     static let show = "Show"
 
     static func scope(_ scope: PinsScope) -> String {

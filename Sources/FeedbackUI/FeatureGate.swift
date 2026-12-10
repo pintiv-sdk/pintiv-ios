@@ -58,6 +58,14 @@ protocol FeaturesClient: AnyObject, Sendable {
     func thread(feedbackId: String) async -> Result<PinThread, APIFailure>
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote`.
     func setUpvote(feedbackId: String, on: Bool) async -> Result<UpvoteState, APIFailure>
+    /// The Branding kept from an earlier launch, while no config is in memory yet; nil once one
+    /// is, or with none kept.
+    func keptBranding() -> BrandingConfig?
+}
+
+extension FeaturesClient {
+    /// Fakes: nothing kept.
+    func keptBranding() -> BrandingConfig? { nil }
 }
 
 extension PintivNetwork: FeaturesClient {}

@@ -47,10 +47,12 @@ final class PintivTourAnchorView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil {
-            MainActor.assumeIsolated { TourCoordinator.shared.setAnchor(self) }
-        } else {
-            unregister()
+        PintivFailSafe.run(.other) {
+            if window != nil {
+                MainActor.assumeIsolated { TourCoordinator.shared.setAnchor(self) }
+            } else {
+                unregister()
+            }
         }
     }
 

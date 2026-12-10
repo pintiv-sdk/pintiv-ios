@@ -38,7 +38,7 @@ final class StubFeatures: @unchecked Sendable {
     /// My feedback's fixtures, newest first: a new team reply, an open item, a fix in a later
     /// version than the running one ("Update the app to get it") and a fix in this version. By
     /// default each item is exactly the spec's `SdkMyFeedbackItem` (`teamReplies` a count, no
-    /// other keys). With `myFeedbackExtras=1`, frame 5's optional fields the spec doesn't define
+    /// other keys). With `myFeedbackExtras=1`, the sheet's optional fields the spec doesn't define
     /// (`newReplyCount`, `upvoteCount`, `fixedAt`, and on the first three a `thumbnailUrl` the stub
     /// draws in memory, `DebugThumbnails`) are added and `teamReplies` is the list. The thread
     /// route reads `replies`.

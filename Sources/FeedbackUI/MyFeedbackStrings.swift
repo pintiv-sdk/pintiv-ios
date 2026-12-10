@@ -1,16 +1,16 @@
 import Foundation
 
-/// The words My feedback (§6: the chooser's option, frame 6, and the sheet, frame 5) shows and
-/// reads out. English only for now.
+/// The words My feedback (the chooser's option and the sheet) shows and reads out. English only
+/// for now.
 enum MyFeedbackStrings {
-    // The chooser's option (frame 6).
+    // The chooser's option.
     static let optionTitle = "My feedback"
     static let optionSubtitle = "See what you've shared and any replies."
     static let optionHint = "Shows the feedback you sent and the team's replies."
     /// The option's accessibility value with new replies: "1 new reply", "3 new replies".
     static func optionNewRepliesValue(_ pill: String) -> String { "\(pill), new" }
 
-    // The sheet (frame 5).
+    // The sheet.
     static let title = "My feedback"
     static let close = "Close"
     static let closeHint = "Closes My feedback."
@@ -45,7 +45,7 @@ enum MyFeedbackStrings {
         return count == 1 ? "1 upvote" : "\(count) upvotes"
     }
 
-    /// The chooser's pill (frame 6): "1 reply", "3 replies"; "New" when no count is known.
+    /// The chooser's pill: "1 reply", "3 replies"; "New" when no count is known.
     static func replyPill(_ count: Int?) -> String {
         guard let count, count > 0 else { return "New" }
         return count == 1 ? "1 reply" : "\(count) replies"

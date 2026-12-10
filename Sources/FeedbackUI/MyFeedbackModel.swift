@@ -2,7 +2,7 @@ import Combine
 import FeedbackNetwork
 import Foundation
 
-/// My feedback (§6) for one chooser: the list from `GET /v1/sdk/me/feedback` (fetched when the
+/// My feedback for one chooser: the list from `GET /v1/sdk/me/feedback` (fetched when the
 /// chooser opens, for the option's new-reply badge, and shown by the sheet), the open thread and
 /// the read state. Main thread; the calls run off it and their answers come back to it. One fetch
 /// at a time; once closed, nothing new starts and late answers are dropped.
@@ -40,7 +40,7 @@ final class MyFeedbackModel: ObservableObject {
     private let projectKey: String?
     private let apiHost: PintivAPIHost
 
-    /// O3: the reports saved offline, shown above the server's list.
+    /// My feedback's saved reports: the reports saved offline, shown above the server's list.
     let saved: SavedReportsModel
     private var savedChange: AnyCancellable?
 
@@ -80,7 +80,7 @@ final class MyFeedbackModel: ObservableObject {
     /// Whether any item has a reply not seen yet (the chooser's pill).
     var hasNewReply: Bool { items.contains { $0.hasNewReply } }
 
-    /// The chooser's pill (frame 6): "1 reply" / "N replies", the new replies summed over the
+    /// The chooser's pill: "1 reply" / "N replies", the new replies summed over the
     /// items; "New" when an item with a new reply has no count; nil without new replies.
     var replyPill: String? {
         let fresh = items.filter(\.hasNewReply)

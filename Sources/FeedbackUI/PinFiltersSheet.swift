@@ -2,7 +2,7 @@ import FeedbackNetwork
 import SwiftUI
 import UIKit
 
-// The filters sheet (frames 4 and 4b): Show (All | Mine), the app version pulldown with
+// The filters sheet: Show (All | Mine), the app version pulldown with
 // checkboxes, When, Status, Type, Reset and "Show N pins".
 
 @MainActor
@@ -24,7 +24,7 @@ final class PinFiltersModel: ObservableObject {
     /// "Show N pins": the pins these filters would show (nil while it is being counted, or when
     /// counting failed).
     @Published private(set) var matchingCount: Int?
-    /// The version pulldown is open (frame 4b).
+    /// The version pulldown is open.
     @Published var versionsExpanded = false
     /// "Show N pins" was tapped: the new filters and Show: All | Mine.
     var onApply: ((PinFilters, PinsScope) -> Void)?
@@ -251,7 +251,7 @@ struct PinFiltersSheetView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    // MARK: App version (frames 4 and 4b)
+    // MARK: App version
 
     private var versionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -315,7 +315,7 @@ struct PinFiltersSheetView: View {
     // MARK: Chips
 
     /// A section of chips. Each chip keeps a 44 pt target: the 5 pt margins above and below its
-    /// 34 pt face are taken off the section's spacing, so the faces sit where the frame has them.
+    /// 34 pt face are taken off the section's spacing, so the faces sit where the design has them.
     private func chipSection<Item: Hashable, Chip: View>(_ title: String, identifier: String, items: [Item],
                                                          chip: @escaping (Item) -> Chip) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -333,7 +333,7 @@ private struct PinFiltersHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// A filter chip (frame 4): outlined, or tinted with a ✓ and a brand border when picked.
+/// A filter chip: outlined, or tinted with a ✓ and a brand border when picked.
 private struct PinsFilterChip: View {
     let title: String
     let selected: Bool
@@ -370,7 +370,7 @@ private struct PinsFilterChip: View {
     }
 }
 
-/// A row of the version pulldown (frame 4b): a checkbox, the version, and "This version".
+/// A row of the version pulldown: a checkbox, the version, and "This version".
 private struct VersionRow: View {
     let title: String
     let tag: String?

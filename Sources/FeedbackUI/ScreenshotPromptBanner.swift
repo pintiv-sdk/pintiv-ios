@@ -1,10 +1,10 @@
 import FeedbackCore
 import UIKit
 
-// The screenshot prompt's banner (frame 7, node 53:2774): a dark banner at the bottom, above the
+// The screenshot prompt's banner: a dark banner at the bottom, above the
 // home indicator and the app's tab bar, with a small thumbnail of the captured screen (pintiv's own
 // masked capture, in memory only), "Something to tell the team?" over "Send this screen as
-// feedback.", a pintiv-blue "Send" pill and ×. It lives in its own pass-through window, excluded
+// feedback.", a "Send" pill in the accent (pintiv blue, or Branding's) and ×. It lives in its own pass-through window, excluded
 // from capture (it is never in a screenshot), over the app only: no footer, never with pin mode,
 // threads or filters.
 
@@ -24,7 +24,7 @@ extension ScreenshotPromptPresenting {
     func setThumbnail(_ image: UIImage) {}
 }
 
-/// Where the banner sits (frame 7): above the home indicator and the app's tab bar. A visible
+/// Where the banner sits: above the home indicator and the app's tab bar. A visible
 /// `UITabBar` along the bottom of the app's window (UIKit's, and SwiftUI's `TabView`, which uses
 /// one) sets the line; without one, the banner clears a standard 49 pt tab bar over the safe area
 /// anyway, as apps that draw their own (React Native's bottom tabs) have one that tall. Pure math,
@@ -96,6 +96,7 @@ final class ScreenshotPromptWindowPresenter: ScreenshotPromptPresenting {
         guard let scene = PintivCapture.preferredScene() else { return false }
         hide(animated: false)
         let window = PintivPassThroughWindow(windowScene: scene)
+        window.pintivPart = .shortcut
         Self.prepare(window)
         var tabBars: [CGRect] = []
         var safeBottom = window.safeAreaInsets.bottom
@@ -109,6 +110,7 @@ final class ScreenshotPromptWindowPresenter: ScreenshotPromptPresenting {
         controller.onAccept = onAccept
         controller.onClose = onClose
         window.rootViewController = controller
+        window.applyPintivAppearance(theme)
         window.isHidden = false
         self.window = window
         controller.animateIn()
@@ -220,12 +222,12 @@ final class ScreenshotPromptViewController: UIViewController {
             self.banner.alpha = 0
             self.banner.transform = CGAffineTransform(translationX: 0, y: self.offscreenShift)
         } completion: { _ in
-            MainActor.assumeIsolated { completion() }
+            PintivFailSafe.onMain(.shortcut) { completion() }
         }
     }
 }
 
-/// The banner (frame 7): the screen's thumbnail, the two lines, "Send" and ×, on the inverse surface
+/// The banner: the screen's thumbnail, the two lines, "Send" and ×, on the inverse surface
 /// (always its Light Mode, dark, value).
 final class ScreenshotPromptBannerView: UIView {
     static let maxWidth: CGFloat = 420
@@ -250,8 +252,9 @@ final class ScreenshotPromptBannerView: UIView {
         layer.shadowRadius = 12
         layer.shadowOffset = CGSize(width: 0, height: 4)
         accessibilityIdentifier = "pintiv.screenshotPrompt"
-        // Frame 7's banner is dark in Light and Dark Mode alike: the theme's inverse colors (which
-        // flip to light in Dark Mode) are always resolved as in Light Mode; Send stays pintiv blue.
+        // The banner is dark in Light and Dark Mode alike: the theme's inverse colors (which
+        // flip to light in Dark Mode) are always resolved as in Light Mode, whatever Branding's theme;
+        // Send takes the accent (Branding's light-theme accent, or pintiv blue).
         overrideUserInterfaceStyle = .light
 
         thumbnail.contentMode = .scaleAspectFill

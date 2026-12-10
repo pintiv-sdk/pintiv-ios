@@ -3,7 +3,7 @@ import FeedbackNetwork
 import Foundation
 import UIKit
 
-// Pin mode's drawing tools (§4, frames 1a and 1b): the tools, the marks and their caps, the
+// Pin mode's drawing tools: the tools, the marks and their caps, the
 // events and the gate. Pure logic, unit-tested; `DrawingModeController` puts it on screen.
 
 /// A drawing tool. `hide` is a redaction: painted into the screenshot's pixels, never sent as a mark.
@@ -28,7 +28,7 @@ enum DrawTool: String, CaseIterable, Sendable {
     var isTwoPoint: Bool { self == .arrow || self == .box || self == .hide }
 }
 
-/// A mark's color: red, yellow, pintiv blue or white (frame 1b).
+/// A mark's color: red, yellow, pintiv blue or white.
 enum DrawColor: String, CaseIterable, Sendable {
     case red, yellow, blue, white
 
@@ -197,7 +197,7 @@ enum DrawingGate {
     }
 }
 
-/// The drawing's events (§10), counts only.
+/// The drawing's events, counts only.
 enum DrawingUIEvent: Equatable {
     case toolboxOpened
     case toolboxClosed

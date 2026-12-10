@@ -60,9 +60,17 @@ package struct Draft: Sendable, Equatable {
     package var type: FeedbackType?
     /// The masked JPEG. Nil for a text-only draft.
     package var screenshot: Data?
+    /// Up to 3 images the person attached (`image` parts), already shrunk to 2,048 px and
+    /// re-encoded as JPEG without metadata. Memory only, like the screenshot.
+    package var images: [Data] = []
     package var capture: CaptureMetadata?
     package var screenId: String?
     package var contactEmail: String?
+    /// The person's own choice about update emails for this feedback (the Updates popover, when
+    /// the app's identity covers them), sent as `meta.updates`: false (turned off), true (turned
+    /// back on, which also lifts an earlier unsubscribe). Nil: they chose nothing, nothing is sent,
+    /// and the server decides (on when it can reach them).
+    package var updatesChoice: Bool?
     /// The project the draft was written for; it is never sent to another.
     package var projectKey: String?
     /// The project and API it was written for (`APIBase.scope(projectKey:)`); it is never sent to,
@@ -75,8 +83,9 @@ package struct Draft: Sendable, Equatable {
     /// Whether the content the user can change differs.
     func sameContent(as other: Draft) -> Bool {
         comment == other.comment && pin == other.pin && anchor == other.anchor && annotations == other.annotations
-            && type == other.type && screenshot == other.screenshot
+            && type == other.type && screenshot == other.screenshot && images == other.images
             && capture == other.capture && screenId == other.screenId && contactEmail == other.contactEmail
+            && updatesChoice == other.updatesChoice
     }
 }
 

@@ -2,13 +2,13 @@ import FeedbackNetwork
 import SwiftUI
 import UIKit
 
-/// State 4b's model: "Get updates on this", with Google, Apple or an emailed code, and the code
+/// The sign-in model: "Get updates on this", with Google, Apple or an emailed code, and the code
 /// step. Main thread only. The address and the code stay in this object's memory: never logged,
 /// never put into events (the network layer emits the sign-in events itself).
 @MainActor
 final class SignInModel: ObservableObject {
     enum Step: Equatable {
-        /// The providers and the email field (the frame's state 4b).
+        /// The providers and the email field.
         case email
         /// "Enter your code", after the code was emailed.
         case code
@@ -311,8 +311,32 @@ final class SignInModel: ObservableObject {
     }
 }
 
-/// State 4b's content, hosted inside the composer's bottom sheet (which draws the grabber, the
-/// surface, the side padding and the scroll view).
+/// Sign-in's own container in the bottom container: the scroll view, the side padding and the
+/// height reporting around `SignInSheetView`. The overlay sizes the container to that height.
+struct SignInContainerView: View {
+    @ObservedObject var model: SignInModel
+    let theme: PintivTheme
+    /// The content's natural height, in points (without the bottom inset).
+    let onHeightChange: (CGFloat) -> Void
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            SignInSheetView(model: model, theme: theme)
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: SheetHeightKey.self, value: geometry.size.height)
+                })
+        }
+        .onPreferenceChange(SheetHeightKey.self) { onHeightChange($0) }
+        .foregroundColor(Color(theme.onSurface))
+        .ignoresSafeArea()
+    }
+}
+
+/// Sign-in's content, hosted inside `SignInContainerView` (which draws the side padding and the
+/// scroll view; the bottom container draws the surface).
 struct SignInSheetView: View {
     @ObservedObject var model: SignInModel
     let theme: PintivTheme
@@ -510,7 +534,7 @@ struct SignInSheetView: View {
     private func textButton(_ title: String, hint: String, running: Bool = false, id: String,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            ButtonLabel(text: title, running: running, color: Color(theme.primary))
+            ButtonLabel(text: title, running: running, color: Color(theme.accentText))
         }
         .buttonStyle(SignInButtonStyle(kind: .text, enabled: true, theme: theme))
         .accessibilityHint(hint)
@@ -603,7 +627,7 @@ private struct OutlinedField<Field: View>: View {
                 )
             Text(label)
                 .font(.caption)
-                .foregroundColor(isFocused ? Color(theme.primary) : Color(theme.onSurfaceVariant))
+                .foregroundColor(isFocused ? Color(theme.accentText) : Color(theme.onSurfaceVariant))
                 .lineLimit(1)
                 .padding(.horizontal, 4)
                 .background(Color(theme.surface))

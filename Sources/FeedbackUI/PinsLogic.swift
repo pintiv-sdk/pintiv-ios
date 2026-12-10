@@ -55,7 +55,7 @@ enum PinsGate {
     }
 }
 
-/// The filters sheet's choices (frames 4 and 4b). Empty sets mean "all".
+/// The filters sheet's choices. Empty sets mean "all".
 struct PinFilters: Equatable {
     /// Empty means "All versions".
     var versions: Set<String> = []
@@ -179,7 +179,7 @@ final class PinsSessionState {
     }
 }
 
-/// Pins win (frame 3b): a control that would cover a pin slides along its edge to the nearest
+/// Pins win: a control that would cover a pin slides along its edge to the nearest
 /// clear spot.
 enum PinsWin {
     enum Axis: Equatable {

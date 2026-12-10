@@ -2,11 +2,11 @@ import FeedbackNetwork
 import SwiftUI
 import UIKit
 
-// My feedback's views (§6): the chooser's option with its new-reply badge (frame 6), and the sheet
-// (frame 5) listing the person's feedback with its status, fix and the team's replies, then each
-// item's thread (pin mode's thread view). The sheet lives in the chooser's window, which is excluded
-// from capture. Frame 5 (node 56:2488) and frame 6 (53:2774) as designed: a half-height sheet with ×,
-// compact cards (thumbnail, chip and date, comment, one summary line), and the chooser's reply pill.
+// My feedback's views: the chooser's option with its new-reply badge, and the sheet listing the
+// person's feedback with its status, fix and the team's replies, then each item's thread (pin
+// mode's thread view). The sheet lives in the chooser's window, which is excluded from capture. As
+// designed: a half-height sheet with ×, compact cards (thumbnail, chip and date, comment, one
+// summary line), and the chooser's reply pill.
 
 /// The chooser's "My feedback" option, under the server's options. Hides when the list answers
 /// `403 feature_off`; the badge shows once the list is in and has a new reply.
@@ -31,7 +31,7 @@ struct MyFeedbackChooserOption: View {
     }
 }
 
-/// The chooser's "1 reply" / "N replies" pill on My feedback's row (frame 6): pintiv on its tint.
+/// The chooser's "1 reply" / "N replies" pill on My feedback's row: pintiv on its tint.
 struct ReplyPill: View {
     let text: String
     let theme: PintivTheme
@@ -69,7 +69,7 @@ private struct MyFeedbackPressStyle: ButtonStyle {
     }
 }
 
-// MARK: The sheet (frame 5)
+// MARK: The sheet
 
 /// My feedback's sheet: SwiftUI content in a page sheet over the chooser's window.
 final class MyFeedbackSheetController: UIHostingController<MyFeedbackSheetView> {
@@ -87,7 +87,7 @@ final class MyFeedbackSheetController: UIHostingController<MyFeedbackSheetView> 
         view.accessibilityIdentifier = "pintiv.myFeedback"
     }
 
-    /// Half height for the list (frame 5); a thread opens the sheet to full height.
+    /// Half height for the list; a thread opens the sheet to full height.
     private func threadChanged(_ open: Bool) {
         guard open, let sheet = sheetPresentationController, sheet.selectedDetentIdentifier != .large else { return }
         if UIAccessibility.isReduceMotionEnabled {
@@ -107,8 +107,10 @@ final class MyFeedbackSheetController: UIHostingController<MyFeedbackSheetView> 
     }
 
     override func accessibilityPerformEscape() -> Bool {
-        onDone?()
-        return true
+        PintivFailSafe.value(.open, fallback: false) {
+            onDone?()
+            return true
+        }
     }
 }
 
@@ -208,7 +210,7 @@ struct MyFeedbackSheetView: View {
                     .accessibilityIdentifier("pintiv.myFeedback.title")
             }
             Spacer(minLength: 8)
-            // × at the top right (frame 5): 18 pt, a 44 pt target.
+            // × at the top right: 18 pt, a 44 pt target.
             Button(action: onDone) {
                 Image(systemName: "xmark")
                     .font(.system(size: 17, weight: .medium))
@@ -230,7 +232,7 @@ struct MyFeedbackSheetView: View {
 
     @Environment(\.sizeCategory) private var sizeCategory
 
-    /// Frame 5's title: 22 pt regular, scaled with Dynamic Type.
+    /// The sheet's title: 22 pt regular, scaled with Dynamic Type.
     private var titleFont: Font {
         _ = sizeCategory   // re-evaluated when the text size changes
         return Font(UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 22, weight: .regular)))
@@ -243,7 +245,7 @@ struct MyFeedbackSheetView: View {
         if model.saved.rows.isEmpty {
             serverList
         } else {
-            // O3: the saved reports on top, then the server's list (or its state) under "Sent".
+            // The saved reports on top, then the server's list (or its state) under "Sent".
             SavedAndSentList(model: model, saved: model.saved, theme: theme, thumbnails: thumbnails,
                              onDiscard: { discarding = $0 }, message: { title, text, retry in
                                  AnyView(message(title: title, text: text, retry: retry).padding(.vertical, 12))
@@ -319,7 +321,7 @@ struct MyFeedbackSheetView: View {
     }
 }
 
-/// One item as a compact card (frame 5): the person's own screenshot's thumbnail on the left (when
+/// One item as a compact card: the person's own screenshot's thumbnail on the left (when
 /// the server sends one), then the chip and the date, the comment and one summary line.
 struct MyFeedbackRowView: View {
     let info: MyFeedbackRowInfo
@@ -417,7 +419,7 @@ struct MyFeedbackThumbnailView: View {
     }
 }
 
-/// The status: the config's name on a light wash of its color, as the thread's chip (frame 5).
+/// The status: the config's name on a light wash of its color, as the thread's chip.
 struct MyFeedbackStatusChip: View {
     let status: PinStatus
     let theme: PintivTheme
@@ -440,7 +442,7 @@ struct MyFeedbackStatusChip: View {
     }
 }
 
-/// "Fixed in 6.0.4": pintiv blue on its tint (frame 5).
+/// "Fixed in 6.0.4": pintiv blue on its tint.
 struct MyFeedbackFixedChip: View {
     let text: String
     let theme: PintivTheme
@@ -474,8 +476,8 @@ struct MyFeedbackBottomInsetKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// O3's list: "Waiting to send · N" and the saved reports, then "Sent" and the server's items (or
-/// a spinner, the failure or nothing, under the saved reports).
+/// The list with saved reports: "Waiting to send · N" and the saved reports, then "Sent" and the
+/// server's items (or a spinner, the failure or nothing, under the saved reports).
 private struct SavedAndSentList: View {
     @ObservedObject var model: MyFeedbackModel
     @ObservedObject var saved: SavedReportsModel

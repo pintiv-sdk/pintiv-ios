@@ -2,7 +2,7 @@ import FeedbackNetwork
 import SwiftUI
 import UIKit
 
-// "Powered by pintiv" (§11): a small footer at the bottom of the chooser, the comment sheet and
+// "Powered by pintiv": a small footer at the bottom of the chooser, the comment sheet and
 // My feedback, shown when the config's `branding.poweredBy` is true or absent. Tapping it opens
 // pintiv's site in Safari with fixed UTM values only: nothing identifying the app or the person.
 // Never shown in pin mode, threads, filters, the screenshot prompt or a screenshot (the sheets it

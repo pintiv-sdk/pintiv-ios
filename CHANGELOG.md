@@ -3,6 +3,90 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.4.0] - 2026-12-10
+
+One call for every Send feedback button, commenting on pins (the dock on the keyboard, threads and
+images), the names of people your app signs in, Updates to their email, and a safety net for
+pintiv's own errors. No new permission, Info.plist key or background mode; still iOS 15.1 or later.
+
+Upgrade notes:
+
+- **Error reports are on by default.**
+  `configure(projectKey:apiHost:haptics:usageAnalytics:diagnostics:)` has the new `diagnostics`
+  parameter, `true` by default, so existing calls compile unchanged and send pintiv one report per
+  error of pintiv's own per launch. Pass `diagnostics: false` to send none; the safety net stays
+  on either way.
+- **The privacy manifest has a new entry:** Other Diagnostic Data, not linked to the user, not used
+  for tracking, for App Functionality (the error reports). Xcode's privacy report picks it up.
+- **App Store Connect:** an app whose App Privacy answers already cover 0.3.1 changes nothing for
+  the error reports. The diagnostic data sent with feedback (device model, OS version, locale, app
+  version) is linked, so the one answer for **Other Diagnostic Data** stays **linked**, for **App
+  Functionality**, not used for tracking ("Privacy manifest" in the README has the facts; the
+  answers are the app's call). An app that puts a `name` or an `email` in the identity token
+  answers **Name** and **Email Address** as collected, linked to the user, for App Functionality.
+- A `switch` over `PintivEvent` with no `default` no longer compiles (new cases); give it a
+  `default`.
+- SwiftUI apps: call `Pintiv.setScreen(_:)` on each screen, so pins on screens that share a hosting
+  controller don't mix.
+
+New:
+
+- Send feedback buttons: `Pintiv.feedback(from:placement:)` is the one call for every Send feedback
+  button, and pintiv's dashboard (Settings › General › Send feedback buttons) decides what each
+  does, with no app update. "Where are your buttons?": on the screens people comment on (the pin
+  drops on the screen they're on, right away) or in a menu, tab bar or settings (pintiv's pin
+  follows them to the screen they want); "Ask first": a short sheet before pointing. A button named
+  with `placement:` (1 to 40 letters, digits, `_`, `-` or `.`) can be set apart from the default;
+  the open's own settings request names it (`X-Pintiv-Placement`), never an extra request. SwiftUI:
+  `.pintivFeedbackButton(placement:)`. With an older pintiv server, buttons follow the project's
+  older "Send feedback button" setting, as `open()` did.
+- Commenting: in pin mode the keyboard opens with the dock (Screenshot, Images, Draw, Updates) and
+  a one-line field with Send; a "Sent" toast with Undo; up to 3 images per comment or reply from the
+  system photo picker (no photo-library permission; shrunk and re-encoded without metadata);
+  threads with reactions and replies under the pin; removing the screenshot asks first.
+- Pins show only in pin mode (never while people use the app).
+- pintiv's own errors stay inside pintiv: every `Pintiv` call, the floating button, the SwiftUI
+  modifiers, shake, the screenshot prompt and every touch and VoiceOver action on pintiv's own screens catch a thrown
+  Swift error or an Objective-C exception. After one, what pintiv shows closes and the floating
+  button hides (and opens do nothing) until the next launch. Unless the app passes
+  `configure(..., diagnostics: false)`, pintiv is told once per error (its type, part and place) per launch
+  (`POST /v1/sdk/diagnostics`: the SDK and iOS versions, the error's type and the part of pintiv,
+  with the project key alone; never retried or stored). The privacy manifest declares Other
+  Diagnostic Data, not linked to the user, for App Functionality.
+- Branding: pintiv's screens follow the project's Branding settings, set in the dashboard, with
+  nothing to change in the app: the theme (light or dark, whatever the phone or the app uses, or
+  match the app, the default) and an accent color for each theme in place of pintiv's blue (pins,
+  the floating button, primary buttons, links, selection, the drawing tools, the dock, the Sent
+  bar and threads). Text on the accent is white or near-black, whichever reads better. It never touches the
+  app's own screens; changes show the next time feedback opens (the SDK keeps the last theme and colors, project settings, never personal data, so the floating button is on brand from launch; a fresh config replaces them and `Pintiv.reset()` clears them).
+  A Branding accent color wins over
+  `setTheme`'s `primary`.
+- The first comment's tip reads "Drag the pin to move it." (the dock has no sheet to pull down).
+- The sheet's rows read "Point at the app" and "Open your ideas board" (were "Point out something"
+  and "Explore ideas"), as in the dashboard's card. Same actions and events.
+- People your app signs in (`identify(token:)`): threads show each author's name as pintiv's server
+  gives it ("Sam R.", with a round initial; "A tester", "You" and the team as before), and with an
+  `email` in the token, Updates starts on with no pintiv sign-in: a tap shows "Updates go to
+  <email>"; a tap on that turns them off for this feedback (the switch shows plain "Updates"), and
+  a tap on the switch turns them back on. The config request carries the identity token for this;
+  `reset()` forgets it. New events `updatesPopoverShown` and `updatesToggled` (`on`, `via`: `app`
+  or `pintiv`), also in pintiv's own usage counts.
+
+Changed:
+
+- `open()` is `feedback()` with no button and no name: the dashboard's default decides.
+- `pinHere(from:)` and `pointOut(from:)` are fixed: they keep their behavior whatever the dashboard
+  says (use `feedback` to let it decide). Not deprecated.
+- The floating button and shake point at the screen the person is on and never ask first (with an
+  older pintiv server, they follow the project's older setting, as before).
+- `PintivEventProperties` has `placementNamed` (on `opened`, `chooserShown` and `pickScreenShown`:
+  whether the open came from a named button; never the name) and the commenting events'
+  properties. `PintivEvent` has the commenting events, so a `switch` over it with no `default` no
+  longer compiles.
+- The anonymous usage counts' `entry` can be `placement` (a named button; never its name).
+- SwiftUI apps should call `setScreen` on each screen: without it, every screen in one hosting
+  controller shares the view controller's class name, so their pins mix.
+
 ## [0.3.1] - 2026-12-09
 
 Offline reports, fresh project settings on every open, and anonymous usage counts. No new

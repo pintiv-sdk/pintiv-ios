@@ -1,6 +1,6 @@
 import UIKit
 
-// MARK: Go to the screen (Row 1: frames 3, 3b and 3c)
+// MARK: Go to the screen
 
 /// pintiv's pin (the floating button's look), its own × beside it on the side facing the screen,
 /// and the hint above it, in a pass-through window: every touch outside the pin and the × reaches
@@ -17,7 +17,7 @@ final class PickScreenViewController: FloatingButtonViewController {
     private(set) var position: PickScreenPosition
     let showsHint: Bool
     private(set) var isDraggingPin = false
-    /// How the pin comes on screen (section 110:4246).
+    /// How the pin comes on screen.
     let entrance: PickScreenEntrance
     /// The pin is flying (or fading) in: taps on it are ignored, and the × and the hint wait.
     private(set) var isArriving = false
@@ -27,11 +27,12 @@ final class PickScreenViewController: FloatingButtonViewController {
     /// The entrance finished (the pin landed). For tests.
     var onLanded: (() -> Void)?
 
-    /// What shows beside the pin: the hint (either wording), T4, or nothing.
+    /// What shows beside the pin: the hint (either wording), the after-send tip, or nothing.
     let hintKind: PickScreenHintKind
-    /// T4's bubble ("Sent! You're still giving feedback…", "Got it"), in the hint's place.
+    /// The after-send tip's bubble ("Sent! You're still giving feedback…", "Got it"), in the
+    /// hint's place.
     private(set) var tourTip: TourTipView?
-    /// T4's "Got it" was tapped (the bubble goes).
+    /// The after-send tip's "Got it" was tapped (the bubble goes).
     var onTourTipDone: (@MainActor () -> Void)?
 
     init(theme: PintivTheme, position: PickScreenPosition = .default, showsHint: Bool = true,
@@ -52,7 +53,7 @@ final class PickScreenViewController: FloatingButtonViewController {
         super.init(theme: theme, allowsDragging: false)
     }
 
-    /// The bubble beside the pin now: the hint or T4 (nil: none).
+    /// The bubble beside the pin now: the hint or the after-send tip (nil: none).
     private var accessoryBubble: UIView? {
         if let tourTip { return tourTip }
         return showsHint ? hint : nil
@@ -67,10 +68,10 @@ final class PickScreenViewController: FloatingButtonViewController {
         button.accessibilityIdentifier = "pintiv.pickScreen.pin"
         button.accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: PintivStrings.pickScreenMoveLeft) { [weak self] _ in
-                self?.move(to: .left) ?? false
+                PintivFailSafe.value(.pins, fallback: false) { self?.move(to: .left) ?? false }
             },
             UIAccessibilityCustomAction(name: PintivStrings.pickScreenMoveRight) { [weak self] _ in
-                self?.move(to: .right) ?? false
+                PintivFailSafe.value(.pins, fallback: false) { self?.move(to: .right) ?? false }
             },
         ]
         // A pan starts only past the touch slop, and then cancels the button's touch: a tap still
@@ -276,7 +277,7 @@ final class PickScreenViewController: FloatingButtonViewController {
         return showsHint ? [hint, button, closeButton] : [button, closeButton]
     }
 
-    /// T4's "Got it": the bubble goes; the pin and its × stay.
+    /// The after-send tip's "Got it": the bubble goes; the pin and its × stay.
     private func tourTipDone() {
         guard let tip = tourTip else { return }
         tourTip = nil
@@ -286,10 +287,10 @@ final class PickScreenViewController: FloatingButtonViewController {
         onTourTipDone?()
     }
 
-    /// Whether T4 is on show. For tests.
+    /// Whether the after-send tip is on show. For tests.
     var isShowingTourTip: Bool { tourTip != nil && tourTip?.isHidden == false }
 
-    /// Taps T4's "Got it". For tests.
+    /// Taps the after-send tip's "Got it". For tests.
     func tapTourTipButtonForTests() { tourTipDone() }
 
     /// Whether the × and the hint are on show. For tests.

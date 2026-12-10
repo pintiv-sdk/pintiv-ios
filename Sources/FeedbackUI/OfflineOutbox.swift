@@ -3,11 +3,11 @@ import Network
 import SwiftUI
 import UIKit
 
-// Offline reports (iOS, Figma section 173:6161, frames O1–O4): with no connection, Send saves the report on
+// Offline reports on iOS: with no connection, Send saves the report on
 // the device (the network layer's outbox) and it sends itself when the connection is back.
 
 /// Whether the device has a usable network path (`NWPathMonitor`). It runs only while something
-/// needs it: the composer showing (the offline note, O1) or reports waiting (to send them when
+/// needs it: the composer showing (the offline note) or reports waiting (to send them when
 /// the path comes back). Main thread only; the monitor itself runs on its own utility queue.
 @MainActor
 final class PintivReachability: ObservableObject {
@@ -40,7 +40,7 @@ final class PintivReachability: ObservableObject {
                 let monitor = NWPathMonitor()
                 monitor.pathUpdateHandler = { path in
                     let offline = path.status != .satisfied
-                    DispatchQueue.main.async { MainActor.assumeIsolated { PintivReachability.shared.update(offline: offline) } }
+                    DispatchQueue.main.async { PintivFailSafe.onMain(.outbox) { PintivReachability.shared.update(offline: offline) } }
                 }
                 monitor.start(queue: self.queue)
                 self.monitor = monitor
@@ -108,7 +108,7 @@ final class PintivReachability: ObservableObject {
 }
 
 /// Sends the saved reports when it's worth trying: the network path becoming usable, the app
-/// coming to the foreground, `configure`, and feedback opening. Shows O2's and O4's pills.
+/// coming to the foreground, `configure`, and feedback opening. Shows the "saved" and "sent" pills.
 /// Main thread only; the disk and the network are dealt with off it.
 @MainActor
 final class OutboxCoordinator: ObservableObject {
@@ -129,7 +129,7 @@ final class OutboxCoordinator: ObservableObject {
               let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return false }
         return names.contains { $0.hasSuffix(".json") }
     }
-    /// Whether the app is in front (the O4 pill shows only then).
+    /// Whether the app is in front (the "sent" pill shows only then).
     var isAppActive: () -> Bool = { UIApplication.shared.applicationState == .active }
     /// How a pill is shown (tests record it).
     var showPill: (OutboxPill.Kind) -> Void = { OutboxPillPresenter.shared.show($0) }
@@ -154,7 +154,7 @@ final class OutboxCoordinator: ObservableObject {
             started = true
             observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
                                                                     object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { OutboxCoordinator.shared.flushIfWaiting() }
+                PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.flushIfWaiting() }
             })
             PintivReachability.shared.onBackOnline = { OutboxCoordinator.shared.flushIfWaiting() }
         }
@@ -196,10 +196,9 @@ final class OutboxCoordinator: ObservableObject {
     private func beginBackgroundTask(_ network: PintivNetwork) {
         endBackgroundTask()
         backgroundTask = backgroundTasks.begin(name: "pintiv.outbox") {
-            MainActor.assumeIsolated {
-                network.cancelFlush()
-                OutboxCoordinator.shared.endBackgroundTask()
-            }
+            // Two steps, each guarded: the task ends even when the cancel fails.
+            PintivFailSafe.onMain(.outbox) { network.cancelFlush() }
+            PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.endBackgroundTask() }
         }
     }
 
@@ -225,7 +224,7 @@ final class OutboxCoordinator: ObservableObject {
         }
     }
 
-    /// Send saved the report (O2): the pill. (The saved event itself watches the path.)
+    /// Send saved the report: the "saved" pill. (The saved event itself watches the path.)
     func reportSaved() {
         showPill(.saved)
         savedInBackground()
@@ -283,14 +282,14 @@ struct UIKitBackgroundTasks: OutboxBackgroundTasks {
     }
 }
 
-// MARK: The pills (O2, O4)
+// MARK: The pills
 
 /// The dark pill at the bottom of the screen, for 4 seconds, over the app (touches go through).
 struct OutboxPill: View {
     enum Kind: Equatable {
-        /// O2: "Saved. Sends when you're back online."
+        /// Saved: "Saved. Sends when you're back online."
         case saved
-        /// O4: "2 saved reports sent".
+        /// Sent: "2 saved reports sent".
         case sent(count: Int)
 
         var text: String {
@@ -346,24 +345,32 @@ final class OutboxPillPresenter {
     var shownForTests: [OutboxPill.Kind]?
 
     /// Above pintiv's own windows (the overlay is alert + 1, "Go to the screen" arriving
-    /// alert + 2), so O4 shows even with a sheet up; touches still go through.
+    /// alert + 2), so the "sent" pill shows even with a sheet up; touches still go through.
     static let level = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 3)
     /// VoiceOver reads the pill once the screen has settled (the sheet closing moves its focus).
     static let announceAfter: TimeInterval = 0.6
 
     func show(_ kind: OutboxPill.Kind) {
+        // pintiv caught an error of its own in this launch: none of its UI shows again (saved
+        // reports still send, silently).
+        guard !PintivFailSafe.isTripped else {
+            PintivUILog.debug("outbox pill not shown: pintiv is off until the next launch")
+            return
+        }
         shownForTests?.append(kind)
         announce(kind.text)
         guard shownForTests == nil, let scene = PintivCapture.preferredScene() else { return }
         let window = self.window ?? PintivPassThroughWindow(windowScene: scene)
         if window.windowScene !== scene { window.windowScene = scene }
+        window.pintivPart = .outbox
         window.windowLevel = Self.level
         window.backgroundColor = .clear
         window.pintivExcludedFromCapture = true
-        let theme = PintivStore.shared.read(\.theme)
+        let theme = PintivBranding.current()
         let host = UIHostingController(rootView: OutboxPillContainer(kind: kind, theme: theme))
         host.view.backgroundColor = .clear
         window.rootViewController = host
+        window.applyPintivAppearance(theme)
         window.isHidden = false
         self.window = window
         hideTask?.cancel()
@@ -417,33 +424,6 @@ private struct OutboxPillContainer: View {
         .onAppear {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { shown = true }
         }
-    }
-}
-
-// MARK: O1: the note above Send
-
-/// "You're offline. Send saves this and sends it when you're back online." (O1).
-struct OfflineNote: View {
-    let theme: PintivTheme
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "icloud.slash")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundColor(Color(theme.onSurfaceVariant))
-                .accessibilityHidden(true)
-            Text(PintivStrings.offlineNote)
-                .font(.footnote)
-                .foregroundColor(Color(theme.onSurfaceVariant))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(theme.surfaceContainer)))
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("pintiv.composer.offline")
     }
 }
 

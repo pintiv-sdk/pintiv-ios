@@ -4,7 +4,7 @@ import ObjectiveC
 import QuartzCore
 import UIKit
 
-// The screenshot prompt and shake (§7, features `screenshotPrompt` and `shake`, frame 7).
+// The screenshot prompt and shake (features `screenshotPrompt` and `shake`).
 //
 // - After a system screenshot (`userDidTakeScreenshotNotification`), a banner offers to send
 //   feedback about this screen for 6 seconds. Accepting opens the capture flow on the screen on
@@ -34,7 +34,7 @@ final class FeedbackTriggers {
     // config and the real tester rule.
     var presenterProvider: @MainActor () -> ScreenshotPromptPresenting = { ScreenshotPromptWindowPresenter.shared }
     var scheduleTimeout: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> EntryCancellable = {
-        delay, action in MainQueueTimeout(delay: delay, action: action)
+        delay, action in MainQueueTimeout(delay: delay, part: .shortcut, action: action)
     }
     /// What `open()` could decide now from the cached config (nil: none cached yet).
     var immediateDecision: @MainActor () -> OpenDecision? = { FeedbackSession.shared.immediateDecision() }
@@ -57,10 +57,10 @@ final class FeedbackTriggers {
         return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
     }
     /// `Pintiv.open()`, for a shake.
-    var openFeedback: @MainActor () -> Void = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil)) }
+    var openFeedback: @MainActor () -> Void = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil, button: .shake)) }
     /// The capture flow on the screen on show, for an accepted banner.
     var startCapture: @MainActor () -> Void = { FeedbackSession.shared.startCapture(entry: .screenshotPrompt) }
-    /// The banner's thumbnail (frame 7): pintiv's own masked capture, small, in memory only.
+    /// The banner's thumbnail: pintiv's own masked capture, small, in memory only.
     var captureThumbnail: @MainActor () async -> UIImage? = { await FeedbackTriggers.maskedThumbnail() }
     /// Whether this shake is the system's shake to undo (typing that can be undone): then it's left
     /// to the system.
@@ -92,9 +92,12 @@ final class FeedbackTriggers {
     /// Called from `configure`, `isEnabled` and `reset`: cheap, idempotent.
     func refresh() {
         let settings = PintivStore.shared.snapshot
-        if settings.isEnabled, settings.projectKey != nil {
+        if settings.isEnabled, settings.projectKey != nil, !PintivFailSafe.isTripped {
             arm()
         } else {
+            if PintivFailSafe.isTripped {
+                PintivUILog.debug("shake and screenshot prompt off: pintiv is off until the next launch")
+            }
             disarm()
         }
     }
@@ -110,11 +113,11 @@ final class FeedbackTriggers {
         isArmed = true
         screenshotObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.userDidTakeScreenshotNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { FeedbackTriggers.shared.screenshotTaken() }
+            PintivFailSafe.onMain(.shortcut) { FeedbackTriggers.shared.screenshotTaken() }
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated {
+            PintivFailSafe.onMain(.config) {
                 let triggers = FeedbackTriggers.shared
                 if triggers.feedbackAskedToOpen() { triggers.foregroundRefresh() }
             }
@@ -150,12 +153,12 @@ final class FeedbackTriggers {
     private func canTrigger() -> Bool {
         let settings = PintivStore.shared.snapshot
         return isArmed && settings.isEnabled && settings.projectKey != nil && !settings.isCurrentScreenExcluded
-            && !isFeedbackBusy()
+            && !PintivFailSafe.isTripped && !isFeedbackBusy()
     }
 
     /// Whether `decision` lets `feature` run for this install on this screen.
     private func allows(_ feature: PintivFeature, _ decision: OpenDecision) -> Bool {
-        guard case .open(let serverExcluded, _, _) = decision else { return false }
+        guard case .open(let serverExcluded, _, _, _) = decision else { return false }
         if let screen = PintivStore.shared.read(\.screen), serverExcluded.contains(screen) { return false }
         guard let setup = featuresSetup() else { return false }
         return FeatureGate.isOn(feature, setup, environment: environment())
@@ -223,7 +226,7 @@ final class FeedbackTriggers {
         let presenter = presenterProvider()
         bannerGeneration += 1
         let session = bannerGeneration
-        let shown = presenter.show(theme: PintivStore.shared.read(\.theme),
+        let shown = presenter.show(theme: PintivBranding.current(),
                                    onAccept: { [weak self] in self?.accept(session: session) },
                                    onClose: { [weak self] in self?.dismiss(session: session) })
         guard shown else {
@@ -319,7 +322,7 @@ final class FeedbackTriggers {
         thumbnailTask = nil
         isThumbnailCapturing = false
         presenterProvider = { ScreenshotPromptWindowPresenter.shared }
-        scheduleTimeout = { delay, action in MainQueueTimeout(delay: delay, action: action) }
+        scheduleTimeout = { delay, action in MainQueueTimeout(delay: delay, part: .shortcut, action: action) }
         immediateDecision = { FeedbackSession.shared.immediateDecision() }
         awaitedDecision = { FeedbackSession.shared.awaitedDecision }
         freshDecision = { FeedbackSession.shared.freshDecision() }
@@ -331,7 +334,7 @@ final class FeedbackTriggers {
             let session = FeedbackSession.shared
             return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
         }
-        openFeedback = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil)) }
+        openFeedback = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil, button: .shake)) }
         captureThumbnail = { await FeedbackTriggers.maskedThumbnail() }
         startCapture = { FeedbackSession.shared.startCapture(entry: .screenshotPrompt) }
         isShakeToUndo = { ShakeHook.isSystemShakeToUndo() }
@@ -363,7 +366,8 @@ enum ShakeHook {
         let hook: @convention(block) (AnyObject, UIEvent.EventSubtype, UIEvent?) -> Void = { window, motion, event in
             previous(window, selector, motion, event)
             guard motion == .motionShake, Thread.isMainThread else { return }
-            MainActor.assumeIsolated { FeedbackTriggers.shared.shaken() }
+            // Only pintiv's part is guarded: the app's own handling above is the app's.
+            PintivFailSafe.onMain(.shortcut) { FeedbackTriggers.shared.shaken() }
         }
         let implementation = imp_implementationWithBlock(hook)
         // `UIWindow` has its own: replaced in place. Otherwise added to `UIWindow` only.

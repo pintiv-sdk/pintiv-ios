@@ -17,6 +17,7 @@ final class FloatingButtonController {
     /// Whether the button should show now.
     static func shouldShow(_ settings: PintivStore.Settings, sessionOpen: Bool) -> Bool {
         settings.showsFloatingButton && settings.isEnabled && !settings.isCurrentScreenExcluded && !sessionOpen
+            && !PintivFailSafe.isTripped
             && !NetworkBridge.network.isRemotelyDisabled && !EntryCoordinator.shared.isActive
     }
 
@@ -37,8 +38,14 @@ final class FloatingButtonController {
         window?.isHidden = !show
     }
 
+    /// The app's theme with the cached config's branding (before the first open in a launch, the
+    /// one kept from the last config): called by `setTheme` and on each open, so the button takes
+    /// a new Branding on the next open.
     func applyTheme() {
-        (window?.rootViewController as? FloatingButtonViewController)?.apply(theme: PintivStore.shared.read(\.theme))
+        guard let window, let controller = window.rootViewController as? FloatingButtonViewController else { return }
+        let theme = PintivBranding.current()
+        controller.apply(theme: theme)
+        window.applyPintivAppearance(theme)
     }
 
     private func install() {
@@ -48,7 +55,7 @@ final class FloatingButtonController {
             guard sceneObserver == nil else { return }
             sceneObserver = NotificationCenter.default.addObserver(forName: UIScene.didActivateNotification,
                                                                    object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated {
+                PintivFailSafe.onMain(.button) {
                     FloatingButtonController.shared.removeSceneObserver()
                     FloatingButtonController.shared.refresh()
                 }
@@ -58,13 +65,17 @@ final class FloatingButtonController {
         removeSceneObserver()
         disconnectObserver = NotificationCenter.default.addObserver(forName: UIScene.didDisconnectNotification,
                                                                     object: scene, queue: .main) { _ in
-            MainActor.assumeIsolated { FloatingButtonController.shared.refresh() }
+            PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
         }
         let window = PintivPassThroughWindow(windowScene: scene)
+        window.pintivPart = .button
         window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue - 1)
         window.backgroundColor = .clear
         window.pintivExcludedFromCapture = true
-        window.rootViewController = FloatingButtonViewController(theme: PintivStore.shared.read(\.theme))
+        let theme = PintivBranding.current()
+        let controller = FloatingButtonViewController(theme: theme)
+        window.rootViewController = controller
+        window.applyPintivAppearance(theme)
         window.isHidden = true
         self.window = window
     }
@@ -84,8 +95,27 @@ final class FloatingButtonController {
     }
 }
 
-/// A window that only takes touches on its own controls; everything else reaches the app.
+/// A window that only takes touches on its own controls; everything else reaches the app. Every
+/// event it delivers runs inside `PintivFailSafe` (as `pintivPart`): an exception raised while
+/// pintiv's controls handle it stays inside pintiv.
 final class PintivPassThroughWindow: UIWindow {
+    /// The SDK part this window shows, for a caught error's report.
+    var pintivPart: DiagnosticsPart = .other
+
+    override func sendEvent(_ event: UIEvent) {
+        PintivFailSafe.run(pintivPart) { super.sendEvent(event) }
+    }
+
+    /// Branding's forced style: while it is `.light` or `.dark`, the window keeps it even if
+    /// something sets every window's style; `.unspecified` lets the window follow the app.
+    var pintivForcedStyle: UIUserInterfaceStyle = .unspecified {
+        didSet { super.overrideUserInterfaceStyle = pintivForcedStyle }
+    }
+
+    override var overrideUserInterfaceStyle: UIUserInterfaceStyle {
+        get { super.overrideUserInterfaceStyle }
+        set { super.overrideUserInterfaceStyle = pintivForcedStyle == .unspecified ? newValue : pintivForcedStyle }
+    }
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         return hit === self || hit === rootViewController?.view ? nil : hit
@@ -103,6 +133,8 @@ class FloatingButtonViewController: UIViewController {
     private var relativeCenter: CGPoint
     private let allowsDragging: Bool
     private var isDragging = false
+    /// The large content viewer: a long press with the largest text sizes shows the button's name.
+    let largeContentViewer = UILargeContentViewerInteraction()
 
     /// `relativeCenter`: where the button starts, as a fraction of the safe area (snapped to the
     /// nearest edge). The pick-a-screen pin reuses this look with its own placement and dragging.
@@ -124,7 +156,7 @@ class FloatingButtonViewController: UIViewController {
         button.frame = CGRect(x: 0, y: 0, width: size, height: size)
         button.layer.cornerRadius = radius
         button.layer.cornerCurve = .continuous
-        // The design's two shadows (M3 level 3): a tight one on the button, a wide soft one on a
+        // The design's two shadows (Material 3 elevation level 3): a tight one on the button, a wide soft one on a
         // layer behind its fill.
         let shadowPath = UIBezierPath(roundedRect: button.bounds, cornerRadius: radius).cgPath
         button.layer.shadowColor = UIColor.black.cgColor
@@ -151,7 +183,7 @@ class FloatingButtonViewController: UIViewController {
         button.layer.addSublayer(mark)
         button.showsLargeContentViewer = true
         button.largeContentTitle = PintivStrings.floatingButton
-        button.addInteraction(UILargeContentViewerInteraction())
+        button.addInteraction(largeContentViewer)
         button.accessibilityLabel = PintivStrings.floatingButton
         button.accessibilityHint = PintivStrings.floatingButtonHint
         button.accessibilityIdentifier = "pintiv.floatingButton"
@@ -200,12 +232,20 @@ class FloatingButtonViewController: UIViewController {
         button.center = FloatingButtonGeometry.snappedCenter(for: point, in: area)
     }
 
-    @objc private func tapped() { didTap() }
+    @objc private func tapped() { PintivFailSafe.run(.button) { didTap() } }
 
-    /// The button was tapped: `Pintiv.open()`.
-    func didTap() { Pintiv.open() }
+    /// The button was tapped: `Pintiv.open()`, except that the config's `buttons` never ask
+    /// first for it: it always points at the screen the person is on (pin mode spreads from it).
+    func didTap() {
+        let origin = FeedbackOpenRequest.screenFrame(of: button)
+        FeedbackSession.shared.open(FeedbackOpenRequest(entry: .open, origin: origin, button: .floatingButton))
+    }
 
     @objc private func dragged(_ recognizer: UIPanGestureRecognizer) {
+        PintivFailSafe.run(.button) { drag(recognizer) }
+    }
+
+    private func drag(_ recognizer: UIPanGestureRecognizer) {
         switch recognizer.state {
         case .began:
             isDragging = true

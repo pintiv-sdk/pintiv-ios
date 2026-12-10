@@ -23,6 +23,10 @@ protocol FeedbackSending: AnyObject, Sendable {
     func submitOrSave(draftId: UUID) async -> SubmitOutcome
     /// Whether a send of the draft is still running (it is not offered back while it is).
     func isSubmitting(draftId: UUID) -> Bool
+    /// Starts `submitOrSave(draftId:)` and returns its task. The draft is read before this
+    /// returns, so a new draft (the next pin, right after Undo's time ran out) can't replace it
+    /// under the send.
+    func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never>
 }
 
 /// What the sign-in sheet needs from the network. In the app it is `PintivNetwork`.
@@ -39,9 +43,23 @@ protocol SignInClient: AnyObject, Sendable {
     func signIn(with provider: WebSignInProvider) async -> Result<SignedInCustomer, SignInFailure>
     /// Closes the Google or Apple browser, if one is open (the sheet closed or "Not now").
     func cancelWebSignIn()
+    /// The person's update emails when the app's identity covers them (the config's `updates`,
+    /// for the identity token in use): then pintiv's own sign-in never shows. Nil otherwise.
+    /// Memory only, cheap on the main thread.
+    var appUpdates: AppUpdates? { get }
+}
+
+extension SignInClient {
+    /// Fakes without the app's identity: pintiv's own sign-in, as before.
+    var appUpdates: AppUpdates? { nil }
 }
 
 extension FeedbackSending {
+    /// Fakes: the send starts in a task (they read their drafts as they like).
+    func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> {
+        Task { await self.submitOrSave(draftId: draftId) }
+    }
+
     /// Without an outbox (test fakes): `submit`, never saved.
     func submitOrSave(draftId: UUID) async -> SubmitOutcome {
         switch await submit(draftId: draftId) {
@@ -53,6 +71,7 @@ extension FeedbackSending {
 
 extension PintivNetwork: FeedbackSending {
     func submitOrSave(draftId: UUID) async -> SubmitOutcome { await submitOrSave(draftId: draftId, saveOffline: true) }
+    func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> { beginSubmitOrSave(draftId: draftId, saveOffline: true) }
     func updateDraft(id: UUID, _ change: (inout Draft) -> Void) -> Draft? { drafts.update(id: id, change) }
     func keepDraft(id: UUID) { drafts.keep(id: id) }
     func removeDraft(id: UUID) { drafts.remove(id: id) }
@@ -98,6 +117,23 @@ protocol PinsClient: AnyObject, Sendable {
     func reply(feedbackId: String, text: String) async -> Result<PinReply, APIFailure>
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote`.
     func setUpvote(feedbackId: String, on: Bool) async -> Result<UpvoteState, APIFailure>
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}`.
+    func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure>
+    /// `POST /v1/sdk/feedback/{id}/replies` with up to 3 images (multipart; JSON without
+    /// images). The images are JPEGs already shrunk and stripped (`ImageShrinker`).
+    func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure>
+}
+
+extension PinsClient {
+    /// Fakes without reactions: refused, so the UI rolls back.
+    func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure> {
+        .failure(.invalidRequest)
+    }
+
+    /// Fakes without reply images: the text alone.
+    func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
+        await reply(feedbackId: feedbackId, text: text)
+    }
 }
 
 extension PintivNetwork: PinsClient {}

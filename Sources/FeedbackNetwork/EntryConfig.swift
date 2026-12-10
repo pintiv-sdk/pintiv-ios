@@ -2,7 +2,7 @@ import Foundation
 
 /// What `Pintiv.open()` does first, from `GET /v1/sdk/config`'s `entry`: go straight to capture
 /// (today's behavior, and the fallback for anything missing or malformed), or show the chooser
-/// with the server's options. Read tolerantly, as the task's contract asks: an option that fails
+/// with the server's options. Read tolerantly: an option that fails
 /// validation, or has a kind or icon this SDK doesn't know, is skipped; at most 4 are kept; text
 /// past the spec's lengths is cut; with nothing valid left, the mode is `capture`. (This is more
 /// forgiving than the spec's "not valid → capture" for a whole entry, on purpose.)

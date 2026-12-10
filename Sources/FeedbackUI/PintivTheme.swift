@@ -37,6 +37,26 @@ public struct PintivTheme: @unchecked Sendable {
     /// The error banner's text and icon.
     public var onErrorContainer: UIColor
 
+    // Set from the project's Branding settings (the config's `branding`) when feedback
+    // opens, never by the app. Nil or `.unspecified`: pintiv's own behavior, as before.
+
+    /// The style pintiv's own windows take (`branding.theme`): `.light`, `.dark`, or
+    /// `.unspecified` to follow the app.
+    var interfaceStyle: UIUserInterfaceStyle = .unspecified
+    /// The accent as text on `surface`, readable (WCAG 4.5:1) in each style that has a Branding
+    /// accent; the app's accent in a style without one.
+    var accentOnSurface: UIColor?
+    /// `brandText` with Branding colors (the readable accent in a style with one; pintiv's own
+    /// tones in a style without).
+    var brandOnSurface: UIColor?
+    /// The selected drawing tool's icon on the accent with Branding colors: `onPrimary` in a style
+    /// with an accent, clear (the icon keeps its own colors) in a style without.
+    var selectedIconOnAccent: UIColor?
+    /// The accent as text on `inverseSurface` (the tips' action), readable in each style.
+    var accentOnInverse: UIColor?
+    /// The accent as text on white (the number of someone else's pin, whose disc is white).
+    var accentOnWhite: UIColor?
+
     public init(primary: UIColor = PintivTheme.defaultPrimary,
                 onPrimary: UIColor = .white,
                 surface: UIColor = .systemBackground,
@@ -91,21 +111,35 @@ public struct PintivTheme: @unchecked Sendable {
     /// Fixed chip): `primary` in light mode, `onPrimaryContainer` (readable on the dark surface)
     /// in dark mode.
     var brandText: UIColor {
+        if let brandOnSurface { return brandOnSurface }
         let primary = primary, readable = onPrimaryContainer
         return UIColor { traits in
             traits.userInterfaceStyle == .dark ? readable.resolvedColor(with: traits) : primary.resolvedColor(with: traits)
         }
     }
 
-    /// `primary` as link text on `surface` ("Review" and "Remove" under the thumbnail): `primary`
-    /// in light mode; in Dark Mode moved toward white as little as needed to read at 4.5:1.
-    var readablePrimary: UIColor {
-        let primary = primary
-        let surface = surface
-        return UIColor { traits in
-            StatusChipContrast.linkColor(primary, surface: surface, style: traits.userInterfaceStyle)
-        }
+    /// The tips' action on their `inverseSurface` bubble: #BCBFFF on the dark bubble, pintiv blue
+    /// on dark mode's light bubble; the brand's accent, made readable, with Branding colors.
+    var tipAction: UIColor {
+        accentOnInverse ?? PintivTheme.dynamic(light: 0xBCBFFF, dark: 0x2504FD)
     }
+
+    /// The accent as text or an icon on `surface` (text buttons, a focused field's label): the
+    /// accent itself without Branding colors (as before); with them, made readable.
+    var accentText: UIColor { accentOnSurface ?? primary }
+
+    /// The selected drawing tool's icon color with Branding colors (clear in a style without an
+    /// accent); nil without Branding colors (pintiv's own drawing, as before).
+    var brandedOnPrimary: UIColor? { selectedIconOnAccent }
+
+    /// The number on someone else's pin (a white disc with an accent ring).
+    var pinNumberOnWhite: UIColor { accentOnWhite ?? primary }
+
+    /// The avatar of someone the app identified (their initial): the design's warm disc, apart
+    /// from the accent the caller and the team use. Not branded.
+    var identifiedAvatar: UIColor { PintivTheme.dynamic(light: 0xFDE2C8, dark: 0x5C3A1A) }
+    /// The initial on `identifiedAvatar`.
+    var onIdentifiedAvatar: UIColor { PintivTheme.dynamic(light: 0x040838, dark: 0xFDE2C8) }
 
     /// `screenshotDim`, kept within 0...0.8 so the screenshot always stays visible.
     var clampedDim: CGFloat {

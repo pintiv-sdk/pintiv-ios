@@ -4,7 +4,7 @@ import Foundation
 /// The words pintiv's UI shows and reads out, as the approved frames have them. English only for
 /// now.
 enum PintivStrings {
-    // State 2: feedback mode.
+    // Feedback mode.
     static let cancel = "Cancel"
     static let cancelHint = "Closes feedback. Nothing is sent."
     static let noScreenshot = "No screenshot"
@@ -26,33 +26,36 @@ enum PintivStrings {
     static let floatingButton = "Send feedback"
     static let floatingButtonHint = "Opens feedback on this screen. Drag to move the button."
 
-    // The chooser (frame 46:2213), when the project lets people choose. The server's title and
-    // subtitle replace these when sent.
+    // The chooser (its rows' words from the Send feedback buttons card), when
+    // the project lets people choose or a button asks first. The server's title and subtitle
+    // replace these when sent.
     static let chooserTitle = "Feedback"
     static let chooserSubtitle = "Help make this app better."
-    static let chooserCaptureTitle = "Point out something"
+    static let chooserCaptureTitle = "Point at the app"
     static let chooserCaptureSubtitle = "Tap a spot in the app and leave a comment."
     static let chooserCaptureHint = "Closes this sheet so you can drop a pin."
-    static let chooserIdeasTitle = "Explore ideas"
+    static let chooserIdeasTitle = "Open your ideas board"
     static let chooserIdeasSubtitle = "Suggest improvements and vote on ideas."
     static let chooserLinkHint = "Opens in a Safari view. pintiv sends nothing with it."
     static let chooserClose = "Close"
     static let chooserCloseHint = "Closes this sheet."
 
-    /// "Explore ideas opens the community feedback board." (shown after an ⓘ), under the options
-    /// when there is a link option.
+    /// Shown after an ⓘ, under the options when there is a link option: "The ideas board opens in
+    /// a browser inside the app." for the default title (which already says what it opens), else
+    /// "{the server's title} opens the community feedback board."
     static func chooserLinkNote(_ linkTitle: String) -> String {
-        "\(linkTitle) opens the community feedback board."
+        linkTitle == chooserIdeasTitle ? chooserDefaultLinkNote : "\(linkTitle) opens the community feedback board."
     }
+    static let chooserDefaultLinkNote = "The ideas board opens in a browser inside the app."
 
-    // Go to the screen (Row 1: frames 3, 3b and 3c).
+    // Go to the screen.
     static let pickScreenHintStep1 = "1. Navigate to the screen you want to give feedback on"
     static let pickScreenHintStep2 = "2. Then tap this icon"
     static let pickScreenHint = pickScreenHintStep1 + "\n" + pickScreenHintStep2
-    /// After a drag left pin mode to scroll (114:4571).
+    /// After a drag left pin mode to scroll.
     static let pickScreenScrollHintStep1 = "1. Scroll or go to the part you want"
     static let pickScreenScrollHint = pickScreenScrollHintStep1 + "\n" + pickScreenHintStep2
-    /// Pin mode's VoiceOver action: the same switch as a drag (114:4571).
+    /// Pin mode's VoiceOver action: the same switch as a drag.
     static let scrollAppFirst = "Scroll the app first"
     static let pickScreenPin = "Send feedback on this screen"
     static let pickScreenPinHint = "Takes a screenshot of the screen on show."
@@ -61,30 +64,10 @@ enum PintivStrings {
     static let pickScreenMoveLeft = "Move to left side"
     static let pickScreenMoveRight = "Move to right side"
 
-    // States 3 and 4: the composer.
-    static let composerTitle = "What could we improve here?"
-    static let commentPlaceholder = "Tell us what you’d like to change or what isn’t working."
-    static let commentLabel = "Your feedback"
-    static let commentHint = "Required."
-    static let review = "Review"
+    // The composer.
     static let thumbnailLabel = "Screenshot with your pin"
-    static let thumbnailHint = "Opens the screenshot to review it or hide parts of it."
-    static let typeIdea = "Suggest an idea"
-    static let typeProblem = "Something’s wrong"
-    static let getUpdatesTitle = "Get updates on this"
-    static let getUpdatesSubtitle = "Sign in to hear back when the team replies"
-    static let getUpdatesSignedIn = "You’ll get updates on this"
-    static let getUpdatesSignedInSubtitle = "We’ll let you know when the team replies"
-    static let send = "Send feedback"
-    static let sendDisabledHint = "Write a comment first."
-    /// The footer with a screenshot (the frame's line).
-    static let footer = "Your screenshot goes only to the team that makes this app."
-    /// The footer when there's no screenshot (text-only, or the screenshot was removed).
-    static let footerTextOnly = "Your feedback goes only to the team that makes this app."
 
-    static func footer(hasScreenshot: Bool) -> String { hasScreenshot ? footer : footerTextOnly }
-
-    // State 5: screenshot review.
+    // Screenshot review.
     static let reviewTitle = "Review screenshot"
     static let reviewClose = "Close"
     static let reviewCloseHint = "Closes the review without changes."
@@ -99,6 +82,8 @@ enum PintivStrings {
     static let hideAreaActive = "Drag to hide"
     static let removeScreenshot = "Remove screenshot"
     static let removeScreenshotHint = "Sends your feedback without the screenshot."
+    static let reviewDraw = "Draw"
+    static let reviewDrawHint = "Closes the review and opens the drawing tools."
     static let areaHiddenAnnouncement = "Area hidden"
     static let maxAreasHidden = "You can hide up to 50 areas. Tap one to undo it first."
     static let areaShownAnnouncement = "Area shown again"
@@ -108,18 +93,7 @@ enum PintivStrings {
     static let hideMiddleThird = "Hide the middle third"
     static let hideBottomThird = "Hide the bottom third"
 
-    // States 6 to 8.
-    static let sending = "Sending…"
-    static let stillSending = "Still sending…"
-    static let successTitle = "Thanks for your feedback!"
-    static let successBody = "We appreciate your help making the app better."
-    static let failure = "Couldn’t send. Check your connection and try again."
-    static let tryAgain = "Try again"
-    static let close = "Close"
-    static let closeHint = "Keeps your feedback for 24 hours to send later."
-
-    // Offline (O1 to O4).
-    static let offlineNote = "You're offline. Send saves this and sends it when you're back online."
+    // Offline.
     static let savedOffline = "Saved. Sends when you're back online."
     /// "2 saved reports sent", "1 saved report sent".
     static func savedReportsSent(_ count: Int) -> String {
@@ -144,7 +118,7 @@ enum PintivStrings {
     static func minutesAgoSpoken(_ minutes: Int) -> String { minutes == 1 ? "1 minute ago" : "\(minutes) minutes ago" }
     static func hoursAgoSpoken(_ hours: Int) -> String { hours == 1 ? "1 hour ago" : "\(hours) hours ago" }
 
-    // State 4b: sign-in for updates, and its code step.
+    // Sign-in for updates, and its code step.
     static let signInTitle = "Get updates on this"
     static let signInBody = "Sign in so the team can reply. We’ll email you when your feedback gets a reply or changes status."
     static let continueWithGoogle = "Continue with Google"
@@ -180,16 +154,7 @@ enum PintivStrings {
         "We sent a 6-digit code to \(email). It works for 10 minutes."
     }
 
-    /// "1,234 of 2,000 characters", read by VoiceOver near the limit.
-    static func characterCount(_ count: Int, limit: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        let used = formatter.string(from: NSNumber(value: count)) ?? "\(count)"
-        let total = formatter.string(from: NSNumber(value: limit)) ?? "\(limit)"
-        return "\(used) of \(total) characters"
-    }
-
-    // Pin mode with pins on (frame 3); Mine and All are the filters sheet's Show row (frame 4).
+    // Pin mode with pins on; Mine and All are the filters sheet's Show row.
     static let pinsScopeMine = "Mine"
     static let pinsScopeAll = "All"
     static let filters = "Filters"
@@ -200,7 +165,6 @@ enum PintivStrings {
     static let stepperHint = "Swipe up or down to step through the pins."
     static let previousPin = "Previous pin"
     static let nextPin = "Next pin"
-    static let removeScreenshotShort = "Remove"
 
     /// "Filters, 2 on", or "Filters" when none is on.
     static func filtersLabel(on count: Int) -> String { count > 0 ? "\(filters), \(count) on" : filters }
@@ -211,7 +175,7 @@ enum PintivStrings {
         return trimmed.isEmpty ? "Pin \(number)" : "Pin \(number): \(trimmed)"
     }
 
-    /// "↑ 3 above" and "↓ 2 below" (frame 3c).
+    /// "↑ 3 above" and "↓ 2 below" (the edge markers).
     static func markerAbove(_ count: Int) -> String { "↑ \(count) above" }
     static func markerBelow(_ count: Int) -> String { "↓ \(count) below" }
 

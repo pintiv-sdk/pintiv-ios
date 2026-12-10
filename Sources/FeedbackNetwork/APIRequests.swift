@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.3.1"
+    package static let version = "0.4.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -157,7 +157,8 @@ package struct APIBase: Sendable, Equatable {
 package struct RequestCredentials: Sendable, Equatable {
     package var projectKey: String
     package var installId: String
-    /// The host app's HS256 identity token (`Authorization: Bearer`), submissions only.
+    /// The host app's HS256 identity token (`Authorization: Bearer`): submissions, the config
+    /// (for the person's `updates`) and the in-app features' routes.
     package var identityToken: String?
     /// The end-user session (`X-Pintiv-Session`).
     package var sessionToken: String?
@@ -252,9 +253,15 @@ package enum APIRequests {
         ]
     }
 
-    /// `GET /v1/sdk/config`, with the install report's headers (this request only).
-    package static func config(_ credentials: RequestCredentials, report: InstallReport = .current) -> APIRequest {
-        let headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
+    /// `GET /v1/sdk/config`, with the install report's headers (this request only), for an open
+    /// from a named Send feedback button `X-Pintiv-Placement` (and `X-Pintiv-Screen`), and the
+    /// identity token when the app gave one (the answer then says whether the app's identity
+    /// covers the person's update emails, `updates`).
+    package static func config(_ credentials: RequestCredentials, report: InstallReport = .current,
+                               placement: ConfigPlacement? = nil) -> APIRequest {
+        var headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
+        if let placement { headers.merge(placement.headers) { base, _ in base } }
+        if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
         return APIRequest(operationId: "getSdkConfig", method: .get, path: "/v1/sdk/config",
                           headers: headers, body: nil, base: credentials.base)
     }
@@ -270,25 +277,30 @@ package enum APIRequests {
     }
 
     /// `POST /v1/submissions`: `meta` as JSON and, when there is one, the masked screenshot, as
-    /// `multipart/form-data`. The identity token and the session go along when the SDK has them.
+    /// `multipart/form-data`, then up to 3 attached images (`image` parts, in order). The identity
+    /// token and the session go along when the SDK has them.
     package static func submission(_ credentials: RequestCredentials, idempotencyKey: String,
-                                   meta: SubmissionMeta, screenshot: Data?,
+                                   meta: SubmissionMeta, screenshot: Data?, images: [Data] = [],
                                    boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         guard let metaJSON = try? meta.jsonData() else { return nil }
         return submission(credentials, idempotencyKey: idempotencyKey, metaJSON: metaJSON, screenshot: screenshot,
-                          boundary: boundary)
+                          images: images, boundary: boundary)
     }
 
     /// `POST /v1/submissions` with `meta` already as JSON (a saved report sends the bytes it
-    /// first sent, so the server sees the same request under the same key).
+    /// first sent, and the same images in the same order, so the server sees the same request
+    /// under the same key). Nil when there are more than 3 images or one isn't a JPEG, PNG or
+    /// WebP: leaving one out would change the request under its key.
     package static func submission(_ credentials: RequestCredentials, idempotencyKey: String,
-                                   metaJSON: Data, screenshot: Data?,
+                                   metaJSON: Data, screenshot: Data?, images: [Data] = [],
                                    boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         var parts = [Multipart.Part(name: "meta", fileName: nil, contentType: jsonType, data: metaJSON)]
-        if let screenshot, let type = ImageSignature.contentType(of: screenshot) {
-            parts.append(Multipart.Part(name: "screenshot", fileName: type == "image/png" ? "screenshot.png" : "screenshot.jpg",
+        if let screenshot, let type = ImageSignature.screenshotType(of: screenshot) {
+            parts.append(Multipart.Part(name: "screenshot", fileName: ImageSignature.fileName("screenshot", contentType: type),
                                         contentType: type, data: screenshot))
         }
+        guard let imageParts = imageParts(images) else { return nil }
+        parts += imageParts
         var headers = baseHeaders(credentials)
         headers["Idempotency-Key"] = idempotencyKey
         headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
@@ -296,6 +308,26 @@ package enum APIRequests {
         if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
         return APIRequest(operationId: "createSubmission", method: .post, path: "/v1/submissions",
                           headers: headers, body: Multipart.body(parts, boundary: boundary), base: credentials.base)
+    }
+
+    /// The most images a submission or a reply carries (`image` parts).
+    package static let maxImages = 3
+    /// The largest image part the server takes (2 MB; one byte more gets `413` `image_too_large`).
+    package static let maxImageBytes = 2_097_152
+
+    /// The `image` parts (`image1.jpg`, `image2.jpg`, …, in order); nil when there are more
+    /// than 3, or one is empty, over 2 MB or not a JPEG, PNG or WebP by its signature.
+    static func imageParts(_ images: [Data]) -> [Multipart.Part]? {
+        guard images.count <= maxImages else { return nil }
+        var parts: [Multipart.Part] = []
+        for (index, image) in images.enumerated() {
+            guard !image.isEmpty, image.count <= maxImageBytes, let type = ImageSignature.contentType(of: image) else {
+                return nil
+            }
+            parts.append(Multipart.Part(name: "image", fileName: ImageSignature.fileName("image\(index + 1)", contentType: type),
+                                        contentType: type, data: image))
+        }
+        return parts
     }
 
     /// `POST /v1/auth/email/start`.
@@ -401,8 +433,8 @@ package enum APIRequests {
         // Empty strings alone are no filter (all); anything else that was all dropped is refused.
         if versions == nil, query.versions.contains(where: { !$0.isEmpty }) { return nil }
         if statuses == nil, query.statusIds.contains(where: { !$0.isEmpty }) { return nil }
-        var items = [APIRequest.QueryItem(name: "screen", value: screen),
-                     APIRequest.QueryItem(name: "scope", value: query.scope.rawValue)]
+        var items = [APIRequest.QueryItem(name: "screen", value: screen)]
+        items.append(.init(name: "scope", value: query.scope.rawValue))
         if let versions { items.append(.init(name: "versions", value: versions)) }
         items.append(.init(name: "since", value: query.since.rawValue))
         if let statuses { items.append(.init(name: "status", value: statuses)) }
@@ -425,17 +457,41 @@ package enum APIRequests {
 
     /// `POST /v1/sdk/feedback/{id}/replies` (nil for a bad ID, or a text that is empty once
     /// trimmed or over 2,000 code points).
-    package static func reply(_ credentials: RequestCredentials, feedbackId: String, text: String) -> APIRequest? {
+    /// With `images`, the body is `multipart/form-data`: the `text` part, then up to 3
+    /// `image` parts (`image1.jpg`, …), in order; nil when there are more than 3 or one is
+    /// empty, over 2 MB or not a JPEG, PNG or WebP. Without images it is the JSON `{ text }`.
+    package static func reply(_ credentials: RequestCredentials, feedbackId: String, text: String,
+                              images: [Data] = [], boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= PinThread.maxReplyLength,
-              let body = try? JSONSerialization.data(withJSONObject: ["text": trimmed], options: [.sortedKeys]) else {
-            return nil
-        }
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= PinThread.maxReplyLength else { return nil }
         var headers = pinsHeaders(credentials)
-        headers["Content-Type"] = jsonType
+        let body: Data
+        if images.isEmpty {
+            guard let json = try? JSONSerialization.data(withJSONObject: ["text": trimmed], options: [.sortedKeys]) else {
+                return nil
+            }
+            headers["Content-Type"] = jsonType
+            body = json
+        } else {
+            guard let imageParts = imageParts(images) else { return nil }
+            // UTF-8, the form's default (the spec's encoding names `text/plain` alone).
+            let textPart = Multipart.Part(name: "text", fileName: nil, contentType: "text/plain",
+                                          data: Data(trimmed.utf8))
+            headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
+            body = Multipart.body([textPart] + imageParts, boundary: boundary)
+        }
         return APIRequest(operationId: "createSdkReply", method: .post, path: "/v1/sdk/feedback/\(id)/replies",
                           headers: headers, body: body, base: credentials.base)
+    }
+
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}` (nil for a bad ID).
+    package static func reaction(_ credentials: RequestCredentials, feedbackId: String, reaction: PinReactionKey,
+                                 on: Bool) -> APIRequest? {
+        guard let id = validFeedbackId(feedbackId) else { return nil }
+        return APIRequest(operationId: on ? "putSdkReaction" : "deleteSdkReaction", method: on ? .put : .delete,
+                          path: "/v1/sdk/feedback/\(id)/reactions/\(reaction.rawValue)", headers: pinsHeaders(credentials),
+                          body: nil, base: credentials.base)
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote` (nil for a bad ID).
@@ -533,6 +589,29 @@ package enum ImageSignature {
         let bytes = [UInt8](data.prefix(8))
         if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF { return "image/jpeg" }
         if bytes == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { return "image/png" }
+        if isWebP(data) { return "image/webp" }
         return nil
+    }
+
+    /// The screenshot's type: JPEG or PNG only (the spec's `screenshot` part takes no WebP).
+    package static func screenshotType(of data: Data) -> String? {
+        let type = contentType(of: data)
+        return type == "image/jpeg" || type == "image/png" ? type : nil
+    }
+
+    /// `RIFF`, 4 bytes of size, then `WEBP`.
+    private static func isWebP(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(12))
+        guard bytes.count == 12 else { return false }
+        return bytes[0..<4] == [0x52, 0x49, 0x46, 0x46] && bytes[8..<12] == [0x57, 0x45, 0x42, 0x50]
+    }
+
+    /// The file name a part of this type goes with (`<stem>.jpg`, `.png` or `.webp`).
+    package static func fileName(_ stem: String, contentType: String) -> String {
+        switch contentType {
+        case "image/png": return stem + ".png"
+        case "image/webp": return stem + ".webp"
+        default: return stem + ".jpg"
+        }
     }
 }
