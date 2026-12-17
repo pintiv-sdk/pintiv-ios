@@ -75,7 +75,7 @@ package struct SubmissionMeta: Sendable, Equatable {
     package var pin: DraftPin?
     /// With a screenshot only.
     package var capture: CaptureMetadata?
-    /// The app's context (`Pintiv.setContext`): at most 20 pairs the server keeps. Nil or empty:
+    /// The app's context (`Pintiv.context`): at most 20 pairs the server keeps. Nil or empty:
     /// `context` isn't sent.
     package var context: [String: String]?
     /// What the pin points at (pins on): sent only with `pin`, at most 1 KB.
@@ -119,6 +119,8 @@ package struct SubmissionMeta: Sendable, Equatable {
                 "safeArea": ["top": capture.safeAreaTop, "bottom": capture.safeAreaBottom],
                 "keyboardVisible": capture.keyboardVisible,
             ]
+            // The level the screenshot was masked at: product analytics only, never stored.
+            if let hiding = capture.screenshotHiding { object["screenshotHiding"] = hiding }
         }
         return object
     }
@@ -161,6 +163,10 @@ package enum APIFailure: Error, Sendable, Equatable {
     case signInMethodUnavailable
     /// `409`: the idempotency key was used for another submission.
     case conflict
+    /// `409 edit_closed` on a pins route: the team has acted on the feedback (a reply, or a status
+    /// people can see), so its author can no longer edit it, nor delete a reply written before.
+    /// Only the pins routes tell it apart: everywhere else a `409` stays `conflict`.
+    case editClosed
     /// `413`, or a screenshot over `upload.maxBytes` (refused before sending).
     case payloadTooLarge
     /// `415`.
@@ -315,6 +321,8 @@ package enum SubmissionBuilder {
         value.scale = value.scale.isFinite && value.scale > 0 ? min(10, value.scale) : 1
         value.safeAreaTop = value.safeAreaTop.isFinite ? min(10_000, max(0, value.safeAreaTop)) : 0
         value.safeAreaBottom = value.safeAreaBottom.isFinite ? min(10_000, max(0, value.safeAreaBottom)) : 0
+        // Only a value the API knows (it answers 400 to any other): anything else isn't sent.
+        if let hiding = value.screenshotHiding, !ScreenshotHidingValue.all.contains(hiding) { value.screenshotHiding = nil }
         return value
     }
 

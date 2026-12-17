@@ -28,28 +28,85 @@ enum DrawTool: String, CaseIterable, Sendable {
     var isTwoPoint: Bool { self == .arrow || self == .box || self == .hide }
 }
 
-/// A mark's color: red, yellow, pintiv blue or white.
-enum DrawColor: String, CaseIterable, Sendable {
-    case red, yellow, blue, white
+/// A mark's color: one of the color menu's seven defaults, or any color from iOS's color picker
+/// ("Custom color…"). Kept as its RGB (no alpha): the phone draws the real color.
+struct DrawColor: Hashable, Sendable {
+    /// 0xRRGGBB.
+    let rgb: UInt32
 
-    var annotationColor: DrawAnnotation.Color {
+    init(rgb: UInt32) {
+        self.rgb = rgb & 0xFFFFFF
+    }
+
+    /// The color's RGB as iOS gives it (any color space, alpha dropped); nil when it has none.
+    init?(_ color: UIColor) {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        guard color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return nil }
+        func byte(_ value: CGFloat) -> UInt32 {
+            guard value.isFinite else { return 0 }
+            return UInt32((min(1, max(0, value)) * 255).rounded())
+        }
+        self.init(rgb: byte(red) << 16 | byte(green) << 8 | byte(blue))
+    }
+
+    static let red = DrawColor(rgb: 0xE5342B)
+    static let orange = DrawColor(rgb: 0xFF9500)
+    static let yellow = DrawColor(rgb: 0xFFD23F)
+    static let green = DrawColor(rgb: 0x34C759)
+    /// pintiv's blue, whatever the app's theme.
+    static let blue = DrawColor(rgb: 0x2504FD)
+    static let black = DrawColor(rgb: 0x11111C)
+    static let white = DrawColor(rgb: 0xFFFFFF)
+
+    /// The color menu's defaults, in order.
+    static let defaults: [DrawColor] = [.red, .orange, .yellow, .green, .blue, .black, .white]
+
+    /// The default's name (`red` … `white`), for its identifier; nil for a custom color.
+    var defaultName: String? {
         switch self {
-        case .red: return .red
-        case .yellow: return .yellow
-        case .blue: return .blue
-        case .white: return .white
+        case .red: return "red"
+        case .orange: return "orange"
+        case .yellow: return "yellow"
+        case .green: return "green"
+        case .blue: return "blue"
+        case .black: return "black"
+        case .white: return "white"
+        default: return nil
         }
     }
 
-    /// The design's colors (blue is pintiv's, whatever the app's theme: it names the same color
-    /// on the dashboard).
-    var uiColor: UIColor {
-        switch self {
-        case .red: return PintivTheme.rgb(0xE5342B)
-        case .yellow: return PintivTheme.rgb(0xFFD23F)
-        case .blue: return PintivTheme.defaultPrimary
-        case .white: return .white
+    var uiColor: UIColor { PintivTheme.rgb(rgb) }
+
+    /// The server's mark colors, each with the RGB the phone draws it in.
+    static let wireColors: [(DrawAnnotation.Color, DrawColor)] = [
+        (.red, .red), (.yellow, .yellow), (.blue, .blue), (.white, .white),
+    ]
+
+    /// The color a mark is sent with. The server takes only four mark colors (red, yellow, blue
+    /// and white: `MARK_COLORS` in the spec and the backend), so every color, the defaults and a
+    /// custom one alike, goes as the nearest of those four by RGB distance; the phone keeps
+    /// drawing the real color. Red, yellow, blue and white go as themselves.
+    var annotationColor: DrawAnnotation.Color {
+        var best = DrawAnnotation.Color.red
+        var bestDistance = Int.max
+        for (wire, color) in Self.wireColors {
+            let distance = Self.distanceSquared(self, color)
+            if distance < bestDistance {
+                best = wire
+                bestDistance = distance
+            }
         }
+        return best
+    }
+
+    /// The squared RGB distance between two colors.
+    static func distanceSquared(_ a: DrawColor, _ b: DrawColor) -> Int {
+        func channels(_ color: DrawColor) -> (Int, Int, Int) {
+            (Int(color.rgb >> 16 & 0xFF), Int(color.rgb >> 8 & 0xFF), Int(color.rgb & 0xFF))
+        }
+        let (ar, ag, ab) = channels(a)
+        let (br, bg, bb) = channels(b)
+        return (ar - br) * (ar - br) + (ag - bg) * (ag - bg) + (ab - bb) * (ab - bb)
     }
 }
 

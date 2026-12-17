@@ -42,7 +42,7 @@ enum PintivBranding {
         return StatusChipContrast.contrast(.white, accent) >= StatusChipContrast.contrast(dark, accent) ? .white : dark
     }
 
-    /// The app's theme (`Pintiv.setTheme`, or pintiv's defaults) with `branding` applied: the style
+    /// The app's theme (`Pintiv.theme`, or pintiv's defaults) with `branding` applied: the style
     /// to force, and, for each theme that has an accent color, the accent and the colors that go
     /// with it. A theme without one keeps the app's colors (pintiv's blue by default).
     static func apply(_ branding: BrandingConfig, to host: PintivTheme) -> PintivTheme {

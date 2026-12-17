@@ -3,6 +3,367 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.5.0] - 2026-12-16
+
+The public API tidied before 1.0 (every renamed name below with its replacement; the deprecated
+ones still compile and work), pinned feedback and the thread as redesigned, App Review in tester builds
+(the screens and taps it saves, and the team's review pins in pinned feedback), Sample feedback with a
+sandbox key, password and one-time-code fields covered at every Screenshot privacy level, in web
+pages too (with `Pintiv.prepareWebView(_:)` for closed shadow roots), "Where users may get stuck"
+(counts only), saved feedback that doesn't get lost, and a size trim. No new permission, Info.plist
+key or background mode; still iOS 15.1 or later. The privacy manifest changed: see the upgrade
+notes below.
+
+**A size trim.** The SDK links 192,805 bytes smaller than this release's code did before the trim (3,848,295 to
+3,655,490 bytes of the SDK's code and data in a Release app, iOS simulator, arm64, Xcode 27.2), with
+no change in behavior: the same screens, words, requests and events. Larger than 0.4.0 still, for
+everything this release adds. pintiv's own checks now measure it on every change, against a size
+budget each growth must be approved for, so it can't grow unnoticed.
+
+**Web pages' password fields inside closed shadow roots.** A new public call,
+`Pintiv.prepareWebView(_:)`: call it when you create a `WKWebView`, before it loads a page, and the
+password and one-time-code fields its pages put in closed shadow roots are covered at Hide nothing
+(and in web views you opted out) from the first load. It adds a small script to the web view's
+`WKUserContentController` that runs at the start of each page, in the page's own world, keeps the
+closed shadow roots the page makes and answers the SDK's question before each screenshot with
+their fields' boxes; it changes nothing on the page and sends nothing. Without the call, the SDK
+adds it when feedback first opens in a launch (pages loaded from then on have it), and again before
+each screenshot when your app removed it (some web view wrappers do when their settings change). In a
+page without it, any custom element with a box and no open shadow root now covers the whole web
+view (a `div` with a closed shadow root still can't be seen there). Where the script can't be sure
+(over 1,000 closed roots in a page, a declarative shadow root a script inserted, a visible frame
+inside a closed root, a field in an animation, a custom element not defined yet), the whole web
+view is covered. A form-associated custom element without an open shadow root still covers the whole web view. `webViewCoveredWhole`
+has a new `reason`, `no_root_watch`: a page without the script held such a custom element, or a
+same-origin frame without it sat in a page with it. A closed shadow root whose host is moved out of
+the frame or page that made it (a hidden or removed frame included) covers the whole web view
+(`frame`). No new
+permission or Info.plist key; still iOS 15.1 or later.
+
+**New names in the SDK's words.** With no connection, Send now says "Saved on your device. We'll
+send it when you're back online." (it said "Saved. Sends when you're back online"), and the
+chooser's Ideas board option is now "Explore ideas" (it was "Open your ideas board"; a title set in
+the dashboard still replaces it). Build review is now called App Review in the README, the API
+docs and the debug logs. Only words changed: no event, setting, header, route or folder was renamed
+(`buildReviewCaptureSaved` and the other events, `reviewBuild`, `Application Support/pintiv/build-review`
+stay as they were). Nothing moves on screen; the longer offline message may take one more line.
+
+Sample feedback shows only on a screen where pinned feedback has nothing else to show: no numbered pins, no
+review pins, none of the tester's own pins and no "Your team asked you to open" tip. Until this
+screen's pins are known the samples wait; when pins arrive later the samples, their label and an
+open sample card go and the pins show. `sandboxSamplesShown` counts once each time pinned feedback opens, only when the
+samples actually show.
+
+App Review in pinned feedback (tester builds only, never an App Store install, after feedback was opened
+in the launch, while App Review is on, whether or not pins are on): pinned feedback also shows the
+team's review pins set to Team and testers on this screen of this build, each a filled pin with
+its author's initials; a tap opens its thread (the author's initials, name and Team label, the
+testers' replies and the Reply field; no upvote, no reactions). The review pins are asked for with
+`GET /v1/sdk/review-build/pins`, naming the screen and the build (`X-Pintiv-Platform`,
+`X-Pintiv-App-Version`, `X-Pintiv-App-Build`), and a tester's reply goes like any pin reply (text
+only), both with the identity token and sign-in session when there are any. When the team asked this build's
+testers to open a screen, pinned feedback shows "Your team asked you to open <screen>" until "Got it",
+which hides it for this build (kept in the app's user defaults, at most 20 builds; cleared by
+`reset()`). New events: `buildReviewTeamPinOpened`, `buildReviewAskShown` and
+`buildReviewAskDismissed`, also in pintiv's anonymous usage counts.
+
+**Web pages' password fields, two more cases.** A page with a form-associated custom element (its
+class's `formAssociated` is `true`, as a sign-in component's often is) that has no open shadow root
+now has its whole web view covered, at every Screenshot privacy level, Hide nothing included: its
+fields may be in a closed shadow root, which no script can see. A plain custom element doesn't do
+this. A web view whose page's own scripts are off (`defaultWebpagePreferences.allowsContentJavaScript`
+false) stays covered whole, as before: it can declare a closed shadow root in its HTML, which no
+script can see. With the page's scripts on, a password field in such a declared closed root still
+can't be found (see the README). A new public event, `PintivEvent.webViewCoveredWhole` (with
+`reason`: `timeout`, `script_error`, `js_off`, `loading`, `zoom`, `frame` or `closed_root`), counts
+each web view the feedback screenshot covered whole for one of those reasons, at most once per web
+view per screenshot (moving, animating, a stale answer or a page too large aren't counted); it goes
+to your `onEventWithProperties` and to pintiv's usage counts (unless `usageAnalytics` is off), never
+with a URL or anything from the page. No new permission or Info.plist key; still iOS 15.1 or later.
+
+App Review (formerly Build review): in tester builds (Debug, TestFlight, or `apiHost: .staging`;
+never an App Store install), while the project's setting is on, the SDK saves each screen once
+per build, always masked at least at Screenshot privacy's default level (Hide sensitive fields) whatever the project's
+level says (secure, password, one-time code and card fields and your marked views always; web
+views unless you opted them out), with the keyboard painted over, at most 1,600 pixels on its
+longest edge, and the tap that led to the next screen, so the team can click through the
+build in pintiv's web app. No new setup line: it starts after feedback was first opened in a
+launch, when the project's settings say so for this build. pintiv's server is asked first and gets
+an image only when it doesn't have that screen; at most one image a second, never while feedback
+is open, never in Low Data Mode, never while `isEnabled` is false, never on excluded screens.
+Screens that couldn't be sent wait in `Application Support/pintiv/build-review` (at most 20 or
+10 MB, 7 days; deleted on `reset()`). The project's settings request now names the build
+(`X-Pintiv-Build`, `X-Pintiv-App-Version`, `X-Pintiv-App-Build`). New events:
+`buildReviewCaptureSaved` and `buildReviewCaptureSkipped` (`reason`), also in pintiv's anonymous
+usage counts. See "App Review" in the README and "What the SDK keeps on the device".
+
+**Where users may get stuck** (counts only): when the project's plan includes it (`GET /v1/sdk/config`'s
+`stuckSignals`), the SDK counts per screen and app version the rage taps (3 or more taps within 1 s
+within 40 pt), the taps with no response (on something that looks tappable, where nothing changes within 600 ms), and
+the repeated backtracking between the same two screens (3 or more within 60 s), with the sessions
+and the top elements (an accessibility identifier as `id:…`, or a view type), and sends them once
+a day (`POST /v1/sdk/stuck-signals`), at most once. Never text, screenshots, recordings, positions
+or user IDs. Only while `usageAnalytics` and `isEnabled` are on: turning either off deletes the
+counts not sent. Nothing runs at launch; it starts with the look for saved feedback (3 s active), and
+asks for the project's settings once a day in the background for it. No new public API, permission,
+Info.plist key or background mode. See "Where users may get stuck" in the README.
+
+Saved feedback that doesn't get lost or stuck, a `reset()` that keeps people apart without deleting
+saved feedback (and does nothing when there is nothing to forget), and resends that leave Low Data Mode alone. No new permission, Info.plist key or background
+mode; still iOS 15.1 or later.
+
+The public API, tidied before 1.0: no generic names reach your app, settings are properties, and
+there is one event hook. Every change below with its replacement. Code that uses only the
+deprecated names still compiles (with a deprecation warning) and works as before; they go at 1.0.
+
+Removed from the public API (package-only now; nothing replaces them, because apps get screenshots
+through feedback, never from a capture call):
+
+- `CaptureMode` (with `preferenceOrder` and `fallbackOrder`), `CaptureOptions`, `CaptureResult`
+  (with `jpegData`, `width`, `height`, `bytes`, `mode`, `failedModes`, `windowCount`,
+  `maskRects`, `mainThreadMilliseconds` and `totalMilliseconds`), `CaptureUnavailableReason` and
+  `CaptureOutcome` (with `result`): generic names `import FeedbackUI` brought into your app. They are internal now,
+  as `PintivCaptureMode`, `PintivCaptureOptions`, `PintivCaptureResult`,
+  `PintivCaptureUnavailableReason` and `PintivCaptureOutcome`.
+- `PintivCapture` (`capture(_:in:)`, `capture(_:in:completion:)`, `preferredScene()` and
+  `defaultMode`).
+- `MaskGeometry` (`outputScale(canvasSize:screenScale:maxLongEdge:)`,
+  `pixelSize(canvasSize:scale:)`, `imageRect(forCanvasRect:scale:imagePixelSize:)` and
+  `canvasRect(forWindowRect:windowFrameOnCanvas:)`).
+- `PintivSettings` (its one member, `isCaptureEnabled`). To keep screenshots off a screen, list it in
+  `Pintiv.excludedScreens`: feedback there opens text only. There is no app-wide switch in code any more.
+  To turn screenshots off for a whole app, use App settings › Privacy in the dashboard.
+
+pintiv's own sample apps reach capture through an unsupported SPI (`@_spi(PintivInternal)`
+`PintivCaptureBench`), which an app must not use: it may change or go in any version.
+
+Still public, unchanged: `import FeedbackUI`, and the masking API it re-exports from
+`FeedbackCore` (`pintivMasked`, `pintivExcludedFromCapture` and `.pintivMask()`), now the only
+public names in `FeedbackCore`.
+
+Deprecated (still work in 0.x; removed at 1.0):
+
+| Deprecated | Use instead |
+| --- | --- |
+| `Pintiv.setScreen(_:)` | `Pintiv.screen` (a `String?` property; reads back the name kept) |
+| `Pintiv.excludeScreens(_:)` | `Pintiv.excludedScreens` (a `[String]` property; reads back the names kept, each once) |
+| `Pintiv.setTheme(_:)` | `Pintiv.theme` (a `PintivTheme` property) |
+| `Pintiv.setContext(_:)` | `Pintiv.context` (a `[String: String]` property; reads back the pairs kept) |
+| `Pintiv.onEvent(_:)` | `Pintiv.onEventWithProperties(_:)`, the one event hook: the same events, with their properties |
+| `PintivTour.show()` (`Pintiv.tour.show()`) | `PintivTour.resetPinModeTips()`: the same call, named for what it does (the tips show again the next time pinned feedback opens) |
+
+New:
+
+- Sample feedback: with a sandbox key (`pk_test_`) and before the app's
+  first feedback sent with a sandbox key (the config's `sandboxSamples`), pinned feedback shows three sample pins tagged
+  Sample, "Samples · sandbox key only" above the tab bar, and each sample's thread; after Send,
+  a 🔥 and a sample reply from "{App name} team" land on the person's own feedback. On screen
+  only: no sample, its thread, its 🔥 or its reply is saved or sent (the person's own comment is
+  sent as any feedback is). New events `sandboxSamplesShown`, `sandboxSampleOpened`
+  (`PintivEventProperties.sample`: 1 to 3) and `sandboxSampleReplyShown`, also in pintiv's
+  anonymous usage counts (which sample, never its text; none with `usageAnalytics: false`).
+- `Pintiv.screen`, `Pintiv.excludedScreens`, `Pintiv.theme` and `Pintiv.context` can be read, as
+  `isEnabled` and `showsFloatingButton` can. They are what the deprecated methods set.
+- `configure` trims spaces and line breaks around the project key. An app that passed a key with
+  spaces around it starts with fresh local pintiv state after the upgrade (the key is the trimmed
+  one now): its cached project settings and sign-in session, and feedback saved offline under the
+  untrimmed key may not be sent (it expires at 7 days).
+- A Release build configured with a sandbox key (`pk_test_…`) logs a warning once per launch
+  (never the key): App Store builds take the project's live key. Debug builds log nothing.
+- The docs now cover `PintivTheme.defaultPrimary` (pintiv's blue) and
+  `PintivTheme.dynamic(light:dark:)` (a light and a dark `0xRRGGBB` value), both unchanged.
+- The doc comments say what `configure` and `screen` do: `configure` starts sending the feedback
+  saved offline earlier (when any wait) once the app has been active 3 seconds or feedback opens,
+  and the screen's name is sent with the feedback as its screen ID.
+- **Pinned feedback's top.** × top left leaves pinned feedback and the filter button sits top right in the same
+  style. The Done bar after a Send is gone: × closes, and the toast reads "Sent. Tap anywhere for
+  another."
+- **The pins are there when pinned feedback opens** (with the project's pins on for the person): your own
+  show "Y" (VoiceOver: "Your pin N: …"), others' keep their numbers, and a pin you just sent shows
+  "Y" too. While you write a comment, others' pins and the filter button stay on screen and move
+  with it; the pins don't open threads under the field, and the filter button waits until the
+  comment is sent or closed.
+- **The dropped pin has a white center.** The pin you drop (and its magnifier's copy and the pin
+  on the screenshot's preview) sits on a white backing with a 2 pt white edge, so it shows on any
+  screen.
+- **The filters follow the web's.** Show (All or Mine), App version, When, Status and Type, Reset
+  and "Show N pins", with the same defaults; ticking both types is no type filter, statuses the
+  project no longer has are dropped (12 at most), up to 20 versions are picked (1 to 64
+  characters, no comma), and a picked version the list lacks still shows as a row. The filter
+  button's badge counts the filters that differ from the defaults; VoiceOver reads "Filters" (with
+  the count). Adds `pinsFiltersOpened`; `pinsFiltersApplied` also says which filters differ
+  (`filters` in `onEventWithProperties`; yes or no for each in pintiv's usage counts, never a value).
+- **The comment field** has a grab handle on top, then Screenshot, Images (up to 3), Draw and
+  Updates above the text, each an icon with its word. The ⋯ type menu is gone: the feedback's type
+  stays at its default.
+- **The hint pill shows with pins on too:** "Tap anywhere to leave feedback" shows until a pin
+  drops, drawn under the pins (a pin in its band stays in sight), and makes way for an open thread
+  and the archive toast.
+- **Draw from the field.** Draw puts the keyboard down and opens the tools: the color button first
+  (no ×), then arrow, box, pen, highlight, hide and undo, with Done beside the bar; Done goes back
+  to the field with the keyboard, and the drawing goes with the screenshot. The pencil in pinned feedback
+  and the tools' × and Next are gone. Others' pins step aside while drawing. `toolboxOpened` and
+  `toolboxClosed` now count Draw and Done.
+- **Drawing colors.** The color button shows the color in use; tapping it offers red, orange,
+  yellow, green, blue, black and white, and "Custom color…" (iOS's color picker). The last color
+  stays picked while the app runs. Until the server takes more colors, each mark is sent as the
+  nearest of red, yellow, blue and white (the phone shows the real color).
+- **Swipe the field down to drop the pin somewhere else.** The keyboard and field slide away, the
+  unsent pin lifts off and pinned feedback shows "Tap where it's wrong. Your text is kept."; the next tap
+  drops the pin there and the field comes back with the same text, images and drawing. When the
+  spot is under the keyboard, the frozen screen slides up so the pin stays above the field. The
+  handle does the same (VoiceOver: "Close the comment, keep the text"). Adds `pinRedropped`
+  (`via`: `swipe_down`), sent instead of a second `pinPlaced`.
+- **The hints** read "1. Navigate to the screen you want / 2. Then tap this icon to drop feedback"
+  (after a drag, "1. Scroll or go to the screen you want / …"), in a bubble wide enough that
+  neither line wraps.
+- **The thread's upvote box.** The upvote is its own box at the right of the feedback (a chevron
+  over the count), yours outlined in the brand color; VoiceOver reads "Upvote, N" or "Remove your
+  upvote, N". 👍 is no longer a chip on the feedback; 👍 in its reactions still upvotes.
+  `pinUpvoted` and `pinUnupvoted` now carry `from` (`box` or `picker`), in My feedback's thread
+  too, and an upvote no longer also sends `reactionAdded` or `reactionRemoved`.
+- **Reactions under the text.** On the feedback and on each reply, reactions start under the text,
+  lined up with it, in a row that wraps; a message with none shows the add-reaction icon at the end
+  of its first line. Replies take reactions now (needs a pintiv server with the reply reaction
+  routes); `reactionAdded` and `reactionRemoved` say what was reacted to (`target` in `onEventWithProperties`:
+  `feedback`, `reply` or `team_reply`; `on` in pintiv's usage counts).
+- **Edit your own feedback.** The thread's ⋯ on it is Edit, Archive, Delete. Edit turns the text
+  into a field (cursor at the end, the keyboard up) with Cancel and Save, and shows until the team
+  replies. If the team acted meanwhile (a reply, or a status the thread doesn't show), Save keeps
+  the text and says "The team has replied, so this can't be edited now.", and Edit leaves the menu.
+  `commentEdited` is now sent.
+- **Archive your own feedback.** The thread's ⋯ on the person's own feedback has Archive (when the
+  project's My feedback is on: without it, Archive is left out, as nothing could restore it): it hides
+  the feedback for them only (their pin leaves their screen; others still see it), with Undo for 5
+  seconds, and My feedback ends with "Archived (n) ›", where Restore puts it back. Adds the events
+  `feedbackArchived` and `feedbackRestored` (with `from`), in pintiv's usage counts too; the toast's
+  Undo is sent with `from=toast`. Needs a pintiv server with the archive routes.
+- **Delete your own feedback and replies.** Last in the menu, Delete (after a confirmation) takes the
+  feedback, its pin and its thread away for everyone, before or after a team reply; the person's
+  own replies get ⋯ › Delete while no team reply follows them (if the server still refuses, "The
+  team has replied, so this can't be changed now." shows under the reply and its ⋯ goes).
+  `commentDeleted` is now sent.
+- **Screenshot privacy.** Screenshots follow the app's setting in pintiv's dashboard (App
+  settings › Privacy › Screenshot privacy), picked up the next time feedback opens, with no app
+  update and no code: passwords, card details and what your app marks private (the default), only
+  passwords and card details (`pintivMasked` and `.pintivMask()` are ignored), or nothing. An older
+  server, or a value this version doesn't know, keeps the default. The level goes with the
+  screenshot for pintiv's counts (`screenshotHiding`); it isn't stored.
+- **Password and one-time-code fields are always covered.** At every Screenshot privacy level,
+  Hide nothing included, secure text fields (`isSecureTextEntry`, SwiftUI's `SecureField`) and
+  fields whose `textContentType` is `.password`, `.newPassword` or `.oneTimeCode` are covered on
+  the device before the screenshot leaves capture: the feedback's screenshot, pinned feedback and the
+  screenshot feedback prompt's thumbnail. At Hide nothing nothing else is covered (card fields, what your
+  app marks private and the rest of web views show), and the level sent stays `none`. `pintivMasked = false`
+  doesn't unmask them.
+- **Web pages' password and one-time-code fields are covered too.** At every Screenshot privacy
+  level, Hide nothing included, the SDK asks each web view it doesn't cover whole (every one at
+  Hide nothing; one you opted out at the other levels) for its `input type="password"` fields and
+  the inputs whose `autocomplete` holds `current-password`, `new-password` or `one-time-code`, in
+  the page and its same-origin frames, and covers them like native fields, in the feedback's
+  screenshot, pinned feedback and the screenshot feedback prompt's thumbnail. When it can't be sure (no answer
+  within about 150 ms, the script fails, JavaScript off, the page loading, a frame from another
+  origin, the web view scrolling or moving) it covers the whole web view for that screenshot. The
+  script runs in a content world of its own and changes nothing on the page; the levels that
+  already cover whole web views don't change.
+- **More fields are masked.** Text inputs whose `textContentType` is a password, a new password, a
+  one-time code or a card's number, security code, expiration, type or cardholder name are now
+  masked like secure fields, so a password shown with a "show password" button stays hidden.
+  SwiftUI's `.privacySensitive()` isn't seen; use `.pintivMask()`.
+- At Hide nothing, feedback saved offline, or feedback being sent while its send is under way, keeps its
+  screenshot (only password and one-time-code fields masked) on the device until it sends.
+
+Upgrade notes:
+
+- `configure(projectKey:apiHost:haptics:usageAnalytics:diagnostics:)` now takes `Bool?` for
+  `haptics`, `usageAnalytics` and `diagnostics`, `nil` by default. Calls that pass `true` or `false`
+  compile unchanged and set it. Leaving one out keeps what an earlier `configure` in this launch
+  said (on until one said `false`), so a second `configure` never turns an opt-out back on.
+- `Pintiv.reset()` no longer deletes saved feedback or its hashing key. Each item keeps the identity
+  and install ID it was saved under and still sends as its sender: an anonymous one anonymously
+  (with its own install ID), an identified one when that user is identified again (or it is
+  deleted at 7 days with `userChanged`), a session one with that person's session or signed out
+  of pintiv. None is listed to the next person, in My feedback or anywhere else. A send under way
+  when `reset()` runs, or a comment still in its Undo seconds, keeps its feedback as saved feedback
+  of its sender. `reset()` also forgets every other host's install ID (a host used again gets a
+  new one), and signing out of pintiv keeps saved feedback too. To withdraw consent, set
+  `isEnabled = false`.
+- `Pintiv.reset()` does nothing when nothing was set since the last `reset()` (no identity token,
+  no non-empty context, no pintiv sign-in session) and this install sent or saved no feedback
+  since then (feedback sent, a pin reply, a reaction, an upvote or a draft started counts), in this
+  launch or an earlier one, and feedback isn't open, as for a signed-out app calling it at every launch. Otherwise it separates in full,
+  as before: a new install ID, identity, context and session cleared, the draft dropped and
+  feedback closed, My feedback cleared and the tour started over. An app with its own accounts
+  needn't identify users for this: sending feedback is enough. One bool,
+  `dev.pintiv.resetClean`, is kept in the app's UserDefaults for this. The first `reset()` on an
+  install (or after upgrading) always separates in full.
+- **The privacy manifest changed:** Device ID now has the purposes App Functionality and Analytics
+  (the usage counts carry the install ID as `X-Install-Id`), and it declares a second
+  required-reason API, the system boot time (`35F9.1`, `CACurrentMediaTime`, to time durations on
+  the device; only durations leave it). In App Store Connect, add Analytics to **Device ID**
+  (unless the app passes `usageAnalytics: false`). It also declares **Photos or Videos**, linked
+  to the user, for App Functionality, not used for tracking: the images a person attaches to a
+  comment or a reply (up to 3, from the system's photo picker). In App Store Connect, answer Photos
+  or Videos the same way.
+- Saved feedback no longer forces `completeUntilFirstUserAuthentication` file protection: it takes
+  the app's default data protection (its Data Protection entitlement, or iOS's default). With a
+  stricter default (`complete`), it can't be read while the device is locked and waits until it
+  is unlocked.
+
+Fixed:
+
+- Opening the thread's ⋯ menu, or anything in it, no longer brings the keyboard up.
+- On iOS 26, a pin dropped near the top or bottom edge of a table, collection or scroll view points
+  at the content under it, never at UIKit's scroll edge effect (the blur along the visible edges).
+- No feedback is lost mid-upload: Send writes it to the outbox just before the upload starts,
+  exactly as sent, and removes it once the send ends without needing it (sent, refused or
+  cancelled). It is written only when it fits beside the feedback already waiting (it never deletes
+  other saved feedback for room); otherwise it goes from memory as before. While it is being sent, it isn't
+  listed in My feedback, can't be discarded and no resend sends it. If the app ends mid-upload, a
+  later resend sends it under the same `Idempotency-Key`. The send holds iOS background time
+  (`beginBackgroundTask`) from when the upload starts until it ends.
+- Saved feedback no longer gets stuck when the identity or session changes. Feedback made with no
+  identity token is sent anonymously even if someone is identified now (it still isn't listed in
+  their My feedback). Feedback made in a pintiv sign-in session is sent with the current session
+  when it is that session or a newer one of the same person, otherwise signed out of pintiv (never
+  with another person's session); before, it waited forever. Feedback made by an identified user
+  waits for that user (`identify(token:)` of the same user now sends it).
+- The backoff of saved feedback that failed (30 seconds, doubling to an hour, after a `5xx`, `408`,
+  `401` or `429`) is kept in its file, so it holds across launches. Before, it was in
+  memory only, and failing feedback was sent again at every launch.
+
+Changed:
+
+- **No sending at launch.** `configure` no longer looks at the folder of feedback saved offline or
+  sends it: it only starts a 3-second wait. Saved feedback is looked for once the app has been
+  active for 3 seconds (after each launch and each return to the foreground; going to the
+  background before then drops the wait) or when feedback opens, whichever comes first, so it
+  never competes with the app's own launch work. The network coming back, Low Data Mode ending, an
+  `identify` and `isEnabled` turned on again send it only after that first look. The person's
+  own Send is never delayed. The Android SDK does the same.
+- A `429`, `5xx` or `408` at Send is no longer told as offline: the feedback is kept and tried again
+  later, and the pill says "Saved. Sends in a little while." After a `429` it
+  isn't tried before the server's `Retry-After` (30 seconds to an hour).
+- The fallback author names, used when an older server sends no name, read "App user" and
+  "Another app user" (were "A tester" and "Another tester").
+- `PintivEvent` adds `pinsFiltersOpened` and `pinRedropped`, and `PintivEventProperties` adds
+  `filters` and `target`: a `switch` over `PintivEvent` needs its `default` case, as before.
+- The "Saved…" and "sent" pills now sit above the Undo toast, and a pill goes
+  when a new Undo toast comes up under it, so they never overlap.
+- Resends of saved feedback, the usage counts (`POST /v1/sdk/events`) and the error reports
+  (`POST /v1/sdk/diagnostics`) never use a network in Low Data Mode; the person's own Send does.
+  Saved feedback goes when the network leaves Low Data Mode or at the next trigger.
+- `isEnabled = false` stops saved feedback uploading: no resend runs, and one under way stops before
+  its next item. Turning it on again sends what waits.
+- `savedReportExpired`'s `reason` adds `unreadable` (saved feedback deleted unread: it can't be
+  decoded, its name is one the SDK never makes, or its screenshot or an image is missing or the
+  wrong size; a missing screenshot at resend was `refused` before) and `userChanged` (feedback made
+  by an identified user still waiting for that user at 7 days; it was `age` before). The reasons
+  are now `age`, `limit`, `signOut`, `hostChange`, `refused`, `unreadable` and `userChanged`.
+- Saved feedback carries a format `version` (2); older items without it are read as version 1.
+- Two `configure` calls at the same time agree on whether the project changed (they run one at a
+  time).
+
 ## [0.4.0] - 2026-12-10
 
 One call for every Send feedback button, commenting on pins (the dock on the keyboard, threads and

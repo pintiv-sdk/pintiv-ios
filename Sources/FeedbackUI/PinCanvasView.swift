@@ -108,35 +108,38 @@ final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
     }
 }
 
-/// The pin (the design's "Feedback pin"): the teardrop with the speech bubble cut out of it,
-/// so the screenshot shows through the bubble. Its tip marks the tapped spot.
+/// The pin (the design's "Feedback pin"): two layers, a white backing (the teardrop filled
+/// white, with a white edge outside it) under the teardrop with the speech bubble cut out of it,
+/// so the bubble shows white, not the screenshot, on any background. Its tip marks the tapped spot.
 final class PinView: UIView {
     /// The pin's drawn size (the design's 27 × 32 pt); the view is larger, for a 44 pt touch
     /// target and room for the white edge and the shadow.
     static let bodyHeight: CGFloat = 32
     static let bodyWidth: CGFloat = (bodyHeight * PintivPinPath.designSize.width / PintivPinPath.designSize.height).rounded()
     static let viewSize = CGSize(width: 44, height: 48)
-    /// The white edge around the pin and inside the bubble (half of the stroke shows).
+    /// The white edge outside the pin (the outline's stroke is twice this: its outer half shows).
     static let edgeWidth: CGFloat = 2
 
     private var color: UIColor
-    /// The white edge, under the fill, carrying the shadow.
+    /// The white backing: the outline filled white with the white edge around it. It fills the
+    /// bubble, so the bubble reads white on any screen.
     private let edge = CAShapeLayer()
+    /// The brand-colored pin, the bubble cut out (even-odd), on top of the backing.
     private let fill = CAShapeLayer()
 
     init(color: UIColor) {
         self.color = color
         super.init(frame: CGRect(origin: .zero, size: Self.viewSize))
         backgroundColor = .clear
-        edge.fillRule = .evenOdd
+        edge.fillColor = UIColor.white.cgColor
         edge.strokeColor = UIColor.white.cgColor
         edge.lineWidth = Self.edgeWidth * 2
         edge.lineJoin = .round
-        edge.shadowColor = UIColor(red: 0x04 / 255.0, green: 0x08 / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor
-        edge.shadowOpacity = 0.3
-        edge.shadowRadius = 2
-        edge.shadowOffset = CGSize(width: 0, height: 2)
+        PintivPinPath.applyShadow(to: edge)
         fill.fillRule = .evenOdd
+        // The design gives the pin its own shadow too: it shades the backing's edge and the top
+        // of the bubble a little.
+        PintivPinPath.applyShadow(to: fill)
         layer.addSublayer(edge)
         layer.addSublayer(fill)
         applyColor()
@@ -167,9 +170,7 @@ final class PinView: UIView {
     }
 
     private func applyColor() {
-        let resolved = color.resolvedColor(with: traitCollection).cgColor
-        edge.fillColor = resolved
-        fill.fillColor = resolved
+        fill.fillColor = color.resolvedColor(with: traitCollection).cgColor
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -179,10 +180,11 @@ final class PinView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let path = PintivPinPath.path(in: Self.bodyRect)
         edge.frame = bounds
-        edge.path = path
+        edge.path = PintivPinPath.outline(in: Self.bodyRect)
+        edge.shadowPath = PintivPinPath.backingShadowPath(in: Self.bodyRect, edgeWidth: Self.edgeWidth)
         fill.frame = bounds
-        fill.path = path
+        fill.path = PintivPinPath.path(in: Self.bodyRect)
+        fill.shadowPath = PintivPinPath.shadowPath(in: Self.bodyRect)
     }
 }

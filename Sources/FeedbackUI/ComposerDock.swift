@@ -22,7 +22,11 @@ enum DockStrings {
     static func imagesValue(_ count: Int, of limit: Int) -> String { "\(count) of \(limit)" }
     static let imagesLimit = "Up to 3 images."
     static let draw = "Draw"
-    static let drawHint = "Draw on the screenshot."
+    static let drawHint = "Opens the drawing tools. The keyboard goes down."
+    /// The grab handle on top of the dock (and its VoiceOver action): the dock goes down, the pin
+    /// lifts and the next tap drops it again.
+    static let handle = "Close the comment, keep the text"
+    static let handleHint = "Tap where it's wrong to drop the pin again."
     static let updates = "Updates"
     static let updatesOnHint = "You'll hear back when the team replies."
     static let updatesOffHint = "Sign in to hear back when the team replies."
@@ -40,20 +44,15 @@ enum DockStrings {
     static let updatesPopoverHint = "Turns updates off for this feedback."
     static let updatesOnAnnouncement = "Updates on."
     static let updatesOffAnnouncement = "Updates off for this feedback."
-    static let more = "More"
-    static let typeMenuTitle = "What is it?"
-    static let typeProblem = "Something's wrong"
-    static let typeIdea = "An idea"
     static let selected = "Selected"
     static let sent = "Sent"
-    static let savedOffline = "Saved. Sends when you're back online"
+    /// After Send in pin mode, which stays on.
+    static let sentTapAgain = "Sent. Tap anywhere for another."
+    static let savedOffline = "Saved on your device. We'll send it when you're back online."
     static let undo = "Undo"
     static let undoHint = "Takes the comment back before it is sent."
     static let dismissToast = "Dismiss"
     static let undone = "Comment back for editing"
-    static let done = "Done"
-    static let doneHint = "Closes feedback."
-    static let commentAgain = "Tap anywhere to comment again"
     static let yourPin = "Your comment"
     static let notSent = "Couldn't send. It's kept for the next time you open feedback."
     static let notSentGone = "Couldn't send your earlier comment."
@@ -99,7 +98,8 @@ struct ComposerDockView: View {
 
     // MARK: Switches
 
-    /// The switches in order (the menu ⋯ comes after them).
+    /// The switches in order, as the design draws them: Screenshot, Images, Draw, Updates (no ⋯:
+    /// the feedback's type stays at its default).
     private var chipSpecs: [DockChipSpec] {
         var specs: [DockChipSpec] = []
         if model.canHaveScreenshot {
@@ -125,7 +125,6 @@ struct ComposerDockView: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: DockSwitchesFit.gap) {
                 ForEach(specs) { spec in chip(spec, showsTitle: !iconOnly.contains(spec.kind)) }
-                typeMenu
             }
             .padding(.vertical, 1)
         }
@@ -176,12 +175,6 @@ struct ComposerDockView: View {
                 }
             }
         }
-    }
-
-    /// Type is optional, under ⋯ ("Something's wrong" or "An idea"; the chosen one again clears it).
-    private var typeMenu: some View {
-        DockTypeMenuButton(type: model.type, theme: theme) { model.hideUpdatesPopover(); model.choose($0) }
-            .frame(width: DockSwitchesFit.menuWidth(font: DockChip.uiFont(UIContentSizeCategory(sizeCategory))), height: 44)
     }
 
     // MARK: The field with Send inside
@@ -306,11 +299,6 @@ enum DockSwitchesFit {
     /// Which words give way to icons, in this order, until the row fits.
     static let giveWayOrder: [DockChipSpec.Kind] = [.draw, .updates, .screenshot]
 
-    /// The ⋯'s width: a 44 pt target, wider when the text size makes its symbol wider.
-    static func menuWidth(font: UIFont) -> CGFloat {
-        max(minTarget, ceil(symbolWidth("ellipsis", font: font)) + sidePadding * 2)
-    }
-
     /// A symbol's width at the chips' text size (semibold, as drawn).
     static func symbolWidth(_ name: String, font: UIFont) -> CGFloat {
         let semibold = UIFont.systemFont(ofSize: font.pointSize, weight: .semibold)
@@ -328,7 +316,7 @@ enum DockSwitchesFit {
 
     static func rowWidth(_ specs: [DockChipSpec], iconOnly: Set<DockChipSpec.Kind>, font: UIFont) -> CGFloat {
         let chips = specs.reduce(CGFloat(0)) { $0 + width($1, showsTitle: !iconOnly.contains($1.kind), font: font) }
-        return chips + menuWidth(font: font) + gap * CGFloat(specs.count)
+        return chips + gap * CGFloat(max(0, specs.count - 1))
     }
 
     /// The chips that show their icon only so the row fits `available` (none when it fits, or
@@ -372,20 +360,39 @@ private struct DockSwitchesWidthKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-// MARK: After Send: the toast and the bar
+// MARK: After Send: the toast and the sent pin
 
-/// "Sent" (or "Saved. Sends when you're back online") with Undo and ×, for 5 seconds.
+/// "Sent" (or "Saved on your device. We'll send it when you're back online.") with Undo and ×,
+/// for 5 seconds; or, in the `.archived` style, "Archived. It's in My feedback › Archived." with
+/// Undo alone, as accent text.
 final class UndoToastView: UIView {
+    enum Style: Equatable {
+        /// After Send: Undo as a filled button, then ×.
+        case sent
+        /// After Archive: one line in the dark bar, Undo as accent-colored text on the
+        /// right, no ×.
+        case archived
+    }
+
+    let style: Style
     let label = UILabel()
     let undoButton = UIButton(type: .system)
     let closeButton = UIButton(type: .system)
     var onUndo: (() -> Void)?
     var onDismiss: (() -> Void)?
+    /// The × shows (the "Sent" toast's). The "Archived" toast has Undo alone.
+    var showsClose = true {
+        didSet {
+            closeButton.isHidden = !showsClose
+            setNeedsLayout()
+        }
+    }
 
-    init(theme: PintivTheme) {
+    init(theme: PintivTheme, style: Style = .sent) {
+        self.style = style
         super.init(frame: .zero)
         backgroundColor = theme.inverseSurface
-        layer.cornerRadius = 20
+        layer.cornerRadius = style == .archived ? 12 : 20
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.2
         layer.shadowRadius = 8
@@ -404,6 +411,23 @@ final class UndoToastView: UIView {
             var attributes = attributes
             attributes.font = UIFont.preferredFont(forTextStyle: .body)
             return attributes
+        }
+        if style == .archived {
+            // 14 pt text, on one line at a phone's width at the default text size; it wraps
+            // (never cut off) when it doesn't fit. Undo as the accent's text.
+            label.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14))
+            undo = UIButton.Configuration.plain()
+            undo.baseForegroundColor = theme.tipAction
+            undo.title = DockStrings.undo
+            undo.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
+            undo.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = UIFontMetrics(forTextStyle: .subheadline)
+                    .scaledFont(for: .systemFont(ofSize: 14, weight: .semibold))
+                return attributes
+            }
+            showsClose = false
+            closeButton.isHidden = true
         }
         undoButton.configuration = undo
         undoButton.accessibilityHint = DockStrings.undoHint
@@ -432,17 +456,23 @@ final class UndoToastView: UIView {
     @objc private func undoTapped() { onUndo?() }
     @objc private func closeTapped() { onDismiss?() }
 
+    /// The text's left inset, and the bar's least height.
+    private var leading: CGFloat { style == .archived ? 16 : 24 }
+    private var minHeight: CGFloat { style == .archived ? 44 : 52 }
+
     private var buttonSizes: (CGSize, CGSize) {
         let undo = undoButton.sizeThatFits(CGSize(width: 200, height: 200))
-        return (CGSize(width: max(44, undo.width), height: max(36, undo.height)), CGSize(width: 44, height: 44))
+        return (CGSize(width: max(44, ceil(undo.width)), height: max(36, ceil(undo.height))),
+                CGSize(width: showsClose ? 44 : (style == .archived ? 4 : 12), height: 44))
     }
 
     override func sizeThatFits(_ size: CGSize) -> CGSize {
         let (undo, close) = buttonSizes
-        let labelWidth = max(40, size.width - 24 - 12 - undo.width - close.width - 4)
+        let labelWidth = max(40, size.width - leading - 12 - undo.width - close.width - 4)
         let text = label.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude))
-        let height = max(52, ceil(text.height) + 24)
-        return CGSize(width: min(size.width, ceil(24 + text.width + 12 + undo.width + close.width + 4)), height: height)
+        let height = max(minHeight, ceil(text.height) + (style == .archived ? 20 : 24))
+        return CGSize(width: min(size.width, ceil(leading + min(text.width, labelWidth) + 12 + undo.width + close.width + 4)),
+                      height: height)
     }
 
     override func layoutSubviews() {
@@ -452,86 +482,18 @@ final class UndoToastView: UIView {
                                    width: close.width, height: close.height)
         undoButton.frame = CGRect(x: closeButton.frame.minX - undo.width, y: (bounds.height - undo.height) / 2,
                                   width: undo.width, height: undo.height)
-        label.frame = CGRect(x: 24, y: 0, width: max(0, undoButton.frame.minX - 12 - 24), height: bounds.height)
+        label.frame = CGRect(x: leading, y: 0, width: max(0, undoButton.frame.minX - 12 - leading), height: bounds.height)
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
     }
 }
 
-/// The bar that keeps pin mode on after Send: "Done" and "Tap anywhere to comment again".
-final class SentBarView: UIView {
-    let doneButton = UIButton(type: .system)
-    let label = UILabel()
-    var onDone: (() -> Void)?
-
-    init(theme: PintivTheme) {
-        super.init(frame: .zero)
-        backgroundColor = theme.inverseSurface
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.2
-        layer.shadowRadius = 10
-        layer.shadowOffset = CGSize(width: 0, height: 3)
-        var done = UIButton.Configuration.filled()
-        done.baseBackgroundColor = theme.primary
-        done.baseForegroundColor = theme.onPrimary
-        done.cornerStyle = .capsule
-        done.image = UIImage(systemName: "checkmark", withConfiguration: UIImage.SymbolConfiguration(textStyle: .subheadline, scale: .small))
-        done.imagePadding = 6
-        done.title = DockStrings.done
-        done.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = UIFont.preferredFont(forTextStyle: .headline)
-            return attributes
-        }
-        doneButton.configuration = done
-        doneButton.accessibilityHint = DockStrings.doneHint
-        doneButton.accessibilityIdentifier = "pintiv.sentBar.done"
-        doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-        label.text = DockStrings.commentAgain
-        label.font = UIFont.preferredFont(forTextStyle: .subheadline)
-        label.adjustsFontForContentSizeCategory = true
-        label.textColor = theme.onInverseSurface
-        label.numberOfLines = 2
-        label.accessibilityIdentifier = "pintiv.sentBar.text"
-        addSubview(doneButton)
-        addSubview(label)
-        accessibilityIdentifier = "pintiv.sentBar"
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
-
-    @objc private func doneTapped() { onDone?() }
-
-    private var doneSize: CGSize {
-        let fitted = doneButton.sizeThatFits(CGSize(width: 240, height: 200))
-        return CGSize(width: max(44, ceil(fitted.width)), height: max(44, ceil(fitted.height)))
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let done = doneSize
-        let labelWidth = max(40, size.width - 8 - done.width - 16 - 20)
-        let text = label.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude))
-        let height = max(done.height + 8, ceil(text.height) + 16)
-        return CGSize(width: min(size.width, ceil(8 + done.width + 16 + text.width + 20)), height: height)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        layer.cornerRadius = min(bounds.height / 2, 28)
-        let done = doneSize
-        doneButton.frame = CGRect(x: 6, y: (bounds.height - done.height) / 2, width: done.width, height: done.height)
-        let x = doneButton.frame.maxX + 14
-        label.frame = CGRect(x: x, y: 0, width: max(0, bounds.width - x - 18), height: bounds.height)
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
-    }
-}
-
-/// A sent comment's pin on the frozen screen: filled, with the person icon ("the pin becomes
-/// yours"). Not interactive: its thread opens once the server has it.
+/// A sent comment's pin on the frozen screen: the person's own pin's "Y" disc, filled with a
+/// white ring, as pin mode draws their pins ("the pin becomes yours"). Not interactive: its
+/// thread opens once the server has it.
 final class SentPinView: UIView {
     /// The pin's spot, normalized to the screenshot.
     let position: CGPoint
-    private let icon = UIImageView()
+    let label = UILabel()
 
     init(position: CGPoint, theme: PintivTheme) {
         self.position = position
@@ -544,11 +506,12 @@ final class SentPinView: UIView {
         layer.shadowOpacity = 0.25
         layer.shadowRadius = 4
         layer.shadowOffset = CGSize(width: 0, height: 2)
-        icon.image = UIImage(systemName: "person.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
-        icon.tintColor = theme.onPrimary
-        icon.contentMode = .center
-        icon.frame = bounds
-        addSubview(icon)
+        label.text = PintivStrings.yourPinMark
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = theme.onPrimary
+        label.textAlignment = .center
+        label.frame = bounds
+        addSubview(label)
         isUserInteractionEnabled = false
         isAccessibilityElement = true
         accessibilityLabel = DockStrings.yourPin
@@ -602,6 +565,8 @@ final class HeldSend {
         let debugDelay = UserDefaults.standard.double(forKey: "pintivDebugUndoSeconds")
         if debugDelay > 0 { delay = debugDelay }
         #endif
+        // Told "Sent" from now: a reset before the upload keeps it for its sender.
+        services.sending.setHeld(draftId: draftId, held: true)
         timer = Task { [weak self] in
             do {
                 try await clock.sleep(seconds: delay)
@@ -619,6 +584,12 @@ final class HeldSend {
         isCommitted = true
         timer?.cancel()
         timer = nil
+        // Still held until the send has its copy on the device or ends (the network clears it):
+        // a reset in between keeps it for its sender.
+        // Background time for the whole send, so it finishes (or is saved) when the app leaves
+        // the front mid-upload. The report is also on the device before it goes
+        // (`PintivNetwork.submitOrSave`): if iOS ends the time first, a later flush sends it.
+        let hold = BackgroundHold(HeldSend.backgroundTasks, name: "pintiv.send")
         let task = services.sending.beginSubmitOrSave(draftId: draftId)
         onCommitted?()
         // Holds itself until the result comes back, so the outcome is handled (kept on failure,
@@ -628,8 +599,13 @@ final class HeldSend {
             self.onResult?(outcome)
             self.onResult = nil
             self.onCommitted = nil
+            hold.end()
         }
     }
+
+    /// iOS's background time for a send (tests give a fake).
+    static var backgroundTasks: OutboxBackgroundTasks = UIKitBackgroundTasks()
+
 
     /// Takes the comment back while it still waits. False once it was sent.
     @discardableResult
@@ -638,6 +614,7 @@ final class HeldSend {
         isUndone = true
         timer?.cancel()
         timer = nil
+        services.sending.setHeld(draftId: draftId, held: false)
         return true
     }
 
@@ -647,57 +624,29 @@ final class HeldSend {
         isUndone = true
         timer?.cancel()
         timer = nil
+        services.sending.setHeld(draftId: draftId, held: false)
     }
 }
 
 
-/// The dock's ⋯ (type, optional): a UIKit button with its menu (SwiftUI's `Menu` cost about
-/// 300 ms of main-thread time the first time the dock showed). The menu is made on each change.
-struct DockTypeMenuButton: UIViewRepresentable {
-    let type: FeedbackType?
-    let theme: PintivTheme
-    let choose: (FeedbackType) -> Void
+/// One stretch of background time from iOS, ended once: by `end()`, or when iOS says the time
+/// is up (then at once, or iOS would end the app).
+@MainActor
+final class BackgroundHold {
+    private let tasks: OutboxBackgroundTasks
+    private var task: UIBackgroundTaskIdentifier = .invalid
 
-    final class Coordinator {
-        var shown: FeedbackType??
+    init(_ tasks: OutboxBackgroundTasks, name: String) {
+        self.tasks = tasks
+        task = tasks.begin(name: name) { [weak self] in
+            PintivFailSafe.onMain(.upload) { self?.end() }
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> UIButton {
-        let button = UIButton(type: .system)
-        button.showsMenuAsPrimaryAction = true
-        button.accessibilityLabel = DockStrings.more
-        button.accessibilityIdentifier = "pintiv.dock.more"
-        update(button)
-        context.coordinator.shown = .some(type)
-        return button
-    }
-
-    /// Only when the type changed: typing redraws the dock, and the button needn't follow.
-    func updateUIView(_ button: UIButton, context: Context) {
-        guard context.coordinator.shown != .some(type) else { return }
-        context.coordinator.shown = .some(type)
-        update(button)
-    }
-
-    private func update(_ button: UIButton) {
-        var configuration = UIButton.Configuration.filled()
-        configuration.image = UIImage(systemName: "ellipsis",
-                                      withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote, scale: .large))
-        configuration.cornerStyle = .capsule
-        configuration.baseBackgroundColor = type == nil ? theme.surfaceContainer : theme.primaryContainer
-        configuration.baseForegroundColor = type == nil ? theme.onSurfaceVariant : theme.accentText
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 8, bottom: 7, trailing: 8)
-        // 30 pt tall inside the 44 pt target, as the chips.
-        configuration.background.backgroundInsets = NSDirectionalEdgeInsets(top: 7, leading: 0, bottom: 7, trailing: 0)
-        button.configuration = configuration
-        let choose = self.choose
-        let current = type
-        button.menu = UIMenu(title: "", children: [
-            UIAction(title: DockStrings.typeProblem, state: current == .problem ? .on : .off) { _ in choose(.problem) },
-            UIAction(title: DockStrings.typeIdea, state: current == .idea ? .on : .off) { _ in choose(.idea) },
-        ])
-        button.accessibilityValue = current == .problem ? DockStrings.typeProblem : current == .idea ? DockStrings.typeIdea : nil
+    func end() {
+        guard task != .invalid else { return }
+        let ending = task
+        task = .invalid
+        tasks.end(ending)
     }
 }

@@ -36,21 +36,31 @@ package enum UsageEventSpec {
     package static let screenCountBuckets = ["0", "1", "2-3", "4-10", "11+"]
     package static let tourTips = ["where_to_find", "where_to_find_text", "tap", "adjust", "after_send"]
     package static let drawTools = ["arrow", "box", "pen", "highlight", "hide"]
-    package static let expiryReasons = ["age", "limit", "signOut", "hostChange", "refused"]
+    package static let pinFilterSources = ["bar", "top_right"]
+    /// `reason` on `buildReviewCaptureSkipped` (App Review).
+    package static let buildReviewSkipReasons = ["lowData", "excludedScreen", "captureFailed", "screenChanged", "limit",
+                                                 "refused"]
+    package static let expiryReasons = ["age", "limit", "signOut", "hostChange", "refused", "unreadable", "userChanged"]
     /// `charsBucket` on `commentSent`: a comment's length as a bucket, never the text.
     package static let charsBuckets = ["1-19", "20-49", "50-99", "100-199", "200+"]
     /// `emoji` on `reactionAdded` and `reactionRemoved`: the reaction's fixed key.
     package static let reactionEmojis = ["thumbs_up", "eyes", "heart", "tada", "joy"]
-    /// `on` on the reaction events and `emojiPickerOpened` (the web's; iOS never sends it).
+    /// `on` on the reaction events (the web and iOS) and `emojiPickerOpened` (the web's only).
     package static let reactionTargets = ["feedback", "reply", "team_reply"]
     /// `from` on the reaction events (the web's; iOS never sends it).
     package static let reactionSources = ["chip", "picker", "frequent", "search"]
-    /// `from` on `pinUpvoted` and `pinUnupvoted` (the web's; iOS never sends it).
+    /// `from` on `pinUpvoted` and `pinUnupvoted` (iOS sends `box` and `picker`).
     package static let upvoteSources = ["box", "picker", "similar"]
+    /// The filters `pinsFiltersApplied` says differ from their defaults, each a yes or no.
+    package static let filterNames = ["show", "appVersion", "when", "status", "type"]
     /// `via` on `updatesToggled`: `app` (the app's identity covers the person) or `pintiv`.
     package static let updatesVia = ["app", "pintiv"]
     /// `source` on `imageAttached` (iOS only ever sends `picker`).
     package static let imageSources = ["picker", "paste", "drop"]
+
+    /// `reason` on `webViewCoveredWhole`: why a web view in a screenshot was covered whole instead
+    /// of only its page's password and one-time-code fields.
+    package static let webViewCoverReasons = ["timeout", "script_error", "js_off", "loading", "zoom", "frame", "closed_root", "no_root_watch"]
 
     /// What every event may carry (all optional).
     package static let common: [String: Prop] = [
@@ -84,6 +94,7 @@ package enum UsageEventSpec {
         "pickScreenCancelled": ["sent": count],
         "launcherMoved": ["side": Prop(.oneOf(["left", "right"]), required: true)],
         "pinModeLeftToScroll": [:],
+        "pinRedropped": ["via": Prop(.oneOf(["swipe_down"]), required: true)],
         "pinPlaced": [:],
         "areaSelected": [:],
         "reviewOpened": [:],
@@ -118,14 +129,31 @@ package enum UsageEventSpec {
             "byScreen": Prop(.count, required: false),
             "offscreen": Prop(.count, required: false),
         ],
+        // The sandbox samples: `sample` is 1 to 3.
+        "sandboxSamplesShown": [:],
+        "sandboxSampleOpened": ["sample": count],
+        "sandboxSampleReplyShown": [:],
         "pinOpened": [:],
         "pinsStepped": [:],
-        // `from`: where (the web's; iOS never sends it).
+        // `from`: where (`box` or `picker` on iOS).
         "pinUpvoted": ["from": Prop(.oneOf(upvoteSources), required: false)],
         "pinUnupvoted": ["from": Prop(.oneOf(upvoteSources), required: false)],
         "pinReplySent": [:],
-        "pinsScopeChanged": ["scope": Prop(.oneOf(["mine", "all"]), required: true)],
-        "pinsFiltersApplied": ["count": count],
+        // `from`: the web's pin mode tools at the bottom (`bar`) or a phone browser's filter (`top_right`); this SDK doesn't send it.
+        "pinsScopeChanged": ["scope": Prop(.oneOf(["mine", "all"]), required: true), "from": Prop(.oneOf(pinFilterSources), required: false)],
+        "pinsFiltersApplied": [
+            "count": count,
+            "from": Prop(.oneOf(pinFilterSources), required: false),
+            "show": Prop(.bool, required: false),
+            "appVersion": Prop(.bool, required: false),
+            "when": Prop(.bool, required: false),
+            "status": Prop(.bool, required: false),
+            "type": Prop(.bool, required: false),
+        ],
+        "pinsFiltersOpened": [:],
+        // The web's pin mode tools (sdk-web sends them); this SDK doesn't.
+        "pinModeToolPicked": ["tool": Prop(.oneOf(["comment"] + drawTools), required: true)],
+        "pinModeColorChanged": ["kind": Prop(.oneOf(["default", "custom"]), required: true)],
         "edgeMarkerClicked": [:],
         "toolboxOpened": [:],
         "toolboxClosed": [:],
@@ -139,6 +167,16 @@ package enum UsageEventSpec {
         "screenshotPromptAccepted": [:],
         "screenshotPromptDismissed": [:],
         "poweredByTapped": [:],
+        "buildReviewCaptureSaved": [:],
+        "buildReviewCaptureSkipped": ["reason": Prop(.oneOf(buildReviewSkipReasons), required: true)],
+        // App Review in pin mode: a review pin's thread opened, the open-a-screen tip shown or dismissed.
+        "buildReviewAskShown": [:],
+        "buildReviewAskDismissed": [:],
+        "buildReviewTeamPinOpened": [:],
+        // These two mirror the spec's list of events (the web's Where people get stuck delivery: its
+        // signals sent or dropped); iOS doesn't send them.
+        "stuckSignalsSent": ["count": count],
+        "stuckSignalsDropped": ["reason": Prop(.oneOf(["old", "retries", "refused", "lost"]), required: true)],
         "tourTipShown": ["tip": tip],
         "tourTipDone": ["tip": tip],
         "tourSkipped": ["tip": tip],
@@ -154,8 +192,14 @@ package enum UsageEventSpec {
         "commentUndone": [:],
         "commentEdited": [:],
         "commentDeleted": [:],
-        // The spec takes any one emoji as `emoji` (and the five keys, which iOS sends); `on` and
-        // `from` mirror the spec's list (the web sends them; iOS never does).
+        // Archive (the web and iOS): the person's own feedback archived from the thread's ⋯, and
+        // put back from the toast's Undo or My feedback › Archived. Stored as
+        // `sdk_feedback_archived` and `sdk_feedback_restored`, apart from the server's own counts.
+        "feedbackArchived": ["from": Prop(.oneOf(["menu"]), required: true)],
+        "feedbackRestored": ["from": Prop(.oneOf(["toast", "my_feedback"]), required: true)],
+        // The spec takes any one emoji as `emoji` (and the five keys, which iOS sends); `on` is
+        // what was reacted to (the web and iOS send it); `from` mirrors the spec's list (the web
+        // sends it; iOS never does).
         "reactionAdded": ["emoji": Prop(.oneOf(reactionEmojis), required: true),
                           "on": Prop(.oneOf(reactionTargets), required: false),
                           "from": Prop(.oneOf(reactionSources), required: false)],
@@ -187,6 +231,9 @@ package enum UsageEventSpec {
         "pinsBrowseShown": ["count": count],
         "pinsBrowseHidden": [:],
         "pinOpenedFromBrowse": [:],
+        // A web view in a screenshot covered whole: its page couldn't be read for its password and
+        // one-time-code fields. Only the reason, never a URL or the page's content.
+        "webViewCoveredWhole": ["reason": Prop(.oneOf(webViewCoverReasons), required: true)],
     ]
 
     /// Every property `name` may carry: `common`, then its own.

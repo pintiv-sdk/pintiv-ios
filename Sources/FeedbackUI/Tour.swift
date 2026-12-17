@@ -37,7 +37,7 @@ struct TourState: Equatable, Codable {
     var visits = 0
     /// The tips already shown.
     var seen: Set<TourTip> = []
-    /// "Skip tips" was tapped: the step tips are over (until `Pintiv.tour.show()` or `reset()`).
+    /// "Skip tips" was tapped: the step tips are over (until `Pintiv.tour.resetPinModeTips()` or `reset()`).
     var skipped = false
     /// The last config's `tour` (nil until a config was read), for the next launches: the
     /// where-to-find tips show before feedback ever opens, with no network. Used only for the
@@ -169,7 +169,7 @@ enum TourRules {
         return config.tips && !state.skipped && !state.seen.contains(tip)
     }
 
-    /// `Pintiv.tour.show()`: the step tips show again (seen and skipped forgotten); the
+    /// `Pintiv.tour.resetPinModeTips()`: the step tips show again (seen and skipped forgotten); the
     /// where-to-find tips keep their state.
     static func showingAgain(_ state: TourState) -> TourState {
         var state = state
@@ -658,7 +658,7 @@ final class TourCoordinator {
         setAnchor(nil)
     }
 
-    /// `Pintiv.tour.show()`: the step tips show again the next time pin mode opens.
+    /// `Pintiv.tour.resetPinModeTips()`: the step tips show again the next time pin mode opens.
     func showAgain() {
         if state != nil {
             update(TourRules.showingAgain)
@@ -1014,11 +1014,18 @@ public struct PintivTour: Sendable {
     }
 
     /// Forgets that the pin mode tips were seen or skipped, so they show again the next time pin
-    /// mode opens. The where-to-find tip isn't shown again.
-    public func show() {
+    /// mode opens. Shows nothing now. The where-to-find tip isn't shown again.
+    public func resetPinModeTips() {
         PintivFailSafe.run(.other) {
             PintivFailSafe.onMain(.other) { TourCoordinator.shared.showAgain() }
         }
+    }
+
+    /// Deprecated: `resetPinModeTips()`, the same call under a name that says it shows nothing
+    /// now (the tips show the next time pin mode opens).
+    @available(*, deprecated, renamed: "resetPinModeTips()")
+    public func show() {
+        resetPinModeTips()
     }
 
     /// Holds the view weakly until the main thread reads it.

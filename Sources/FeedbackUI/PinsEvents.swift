@@ -2,23 +2,33 @@ import FeedbackNetwork
 import Foundation
 
 // Pins' events, counts only: each maps to a public `PintivEvent` and its properties, sent
-// to the host's `onEvent` and `onEventWithProperties` handlers.
+// to the host's `onEventWithProperties` handler (and the deprecated `onEvent` one).
 
 enum PinsUIEvent: Equatable {
     /// Pins showed: how many, and how each was placed.
     case shown(count: Int, anchored: Int, byScroll: Int, byScreen: Int, offscreen: Int)
     case opened
     case stepped
-    case upvoted
-    case unupvoted
+    /// The upvote given or taken back: from the thread's upvote box, or 👍 in its reaction picker.
+    case upvoted(from: PinThreadModel.UpvoteSource)
+    case unupvoted(from: PinThreadModel.UpvoteSource)
     case replySent
     case scopeChanged(PinsScope)
-    case filtersApplied(count: Int)
+    /// The filter button opened the filters sheet.
+    case filtersOpened
+    /// "Show N pins": the badge's count, and which filters differ from their defaults (names only).
+    case filtersApplied(count: Int, filters: [PinFilterField])
     case screenshotRemoved
     /// A reaction other than thumbs up (which is `upvoted`/`unupvoted`) was given or taken back.
     /// For the tests' log only: the thread's model sends `reactionAdded`/`reactionRemoved` itself
     /// (`CommentEvents.reaction`, in pin mode), so nothing is mapped here.
     case reacted(PinReactionKey, on: Bool)
+    /// App Review: a review pin's thread opened.
+    case reviewPinOpened
+    /// App Review: the tip "Your team asked you to open …" showed.
+    case reviewAskShown
+    /// App Review: the tip's "Got it".
+    case reviewAskDismissed
 }
 
 @MainActor
@@ -37,13 +47,18 @@ enum PinsEvents {
                                                       offscreen: max(0, offscreen)))
         case .opened: return (.pinOpened, .none)
         case .stepped: return (.pinsStepped, .none)
-        case .upvoted: return (.pinUpvoted, .none)
-        case .unupvoted: return (.pinUnupvoted, .none)
+        case let .upvoted(from): return (.pinUpvoted, PintivEventProperties(from: from.rawValue))
+        case let .unupvoted(from): return (.pinUnupvoted, PintivEventProperties(from: from.rawValue))
         case .replySent: return (.pinReplySent, .none)
         case let .scopeChanged(scope): return (.pinsScopeChanged, PintivEventProperties(scope: scope.rawValue))
-        case let .filtersApplied(count): return (.pinsFiltersApplied, PintivEventProperties(count: max(0, count)))
+        case .filtersOpened: return (.pinsFiltersOpened, .none)
+        case let .filtersApplied(count, filters):
+            return (.pinsFiltersApplied, PintivEventProperties(count: max(0, count), filters: filters.map(\.rawValue)))
         case .screenshotRemoved: return (.screenshotRemoved, .none)
         case .reacted: return nil
+        case .reviewPinOpened: return (.buildReviewTeamPinOpened, .none)
+        case .reviewAskShown: return (.buildReviewAskShown, .none)
+        case .reviewAskDismissed: return (.buildReviewAskDismissed, .none)
         }
     }
 

@@ -9,8 +9,9 @@ let package = Package(
         .iOS("15.1"),
     ],
     products: [
-        // `import FeedbackUI` gives the whole public API (`Pintiv`, plus FeedbackCore's masking
-        // and capture types, which it re-exports).
+        // `import FeedbackUI` gives the whole public API: `Pintiv` and its types, plus FeedbackCore's
+        // masking API (`pintivMasked`, `pintivExcludedFromCapture`, `.pintivMask()`), which it
+        // re-exports. Every public name starts with `Pintiv` or `pintiv`; capture is package-only.
         .library(name: "Pintiv", targets: ["FeedbackCore", "FeedbackUI"]),
     ],
     targets: [

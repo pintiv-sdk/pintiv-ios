@@ -76,6 +76,8 @@ struct PressableStyle: ButtonStyle {
 /// hosting `SheetRootView`. The overlay sizes it to its content and lifts it with the keyboard.
 final class SheetContainerView: UIView {
     private(set) var host: UIHostingController<SheetRootView>?
+    /// The grab handle on top of the dock (pin mode only: the overlay shows it and takes its tap).
+    let handle = DockHandleButton()
     /// Space kept free at the bottom of the content (the home indicator, when no keyboard).
     var bottomInset: CGFloat = 0 {
         didSet { if bottomInset != oldValue { setNeedsLayout() } }
@@ -91,6 +93,8 @@ final class SheetContainerView: UIView {
         layer.shadowOffset = CGSize(width: 0, height: -2)
         accessibilityViewIsModal = false
         accessibilityIdentifier = "pintiv.sheet"
+        handle.isHidden = true
+        addSubview(handle)
     }
 
     @available(*, unavailable)
@@ -107,7 +111,7 @@ final class SheetContainerView: UIView {
         let controller = UIHostingController(rootView: content)
         controller.view.backgroundColor = .clear
         parent.addChild(controller)
-        addSubview(controller.view)
+        insertSubview(controller.view, belowSubview: handle)
         controller.didMove(toParent: parent)
         host = controller
         setNeedsLayout()
@@ -125,5 +129,35 @@ final class SheetContainerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         host?.view.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - bottomInset))
+        handle.frame = CGRect(x: (bounds.width - DockHandleButton.size.width) / 2, y: 0,
+                              width: DockHandleButton.size.width, height: DockHandleButton.size.height)
+    }
+}
+
+/// The grab handle on top of the dock: a 36 × 5 pt capsule 5 pt from the top, in a 64 × 16 pt
+/// target that stays clear of the switches' capsules. A tap does what swiping the dock down does.
+final class DockHandleButton: UIControl {
+    static let size = CGSize(width: 64, height: 16)
+    private let capsule = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        capsule.backgroundColor = PintivTheme.dynamic(light: 0xC8CBD6, dark: 0x5A5F78)
+        capsule.layer.cornerRadius = 2.5
+        capsule.isUserInteractionEnabled = false
+        addSubview(capsule)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityLabel = DockStrings.handle
+        accessibilityHint = DockStrings.handleHint
+        accessibilityIdentifier = "pintiv.dock.handle"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        capsule.frame = CGRect(x: (bounds.width - 36) / 2, y: 5, width: 36, height: 5)
     }
 }

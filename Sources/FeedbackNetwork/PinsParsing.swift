@@ -291,7 +291,8 @@ extension PinReply {
                         createdAt: PinsJSON.date(object["createdAt"]),
                         images: PinImage.parseList(object["images"], base: imageBase),
                         imagesRefused: refused, editedAt: PinsJSON.date(object["editedAt"]),
-                        byline: PinByline.parse(object["byline"]))
+                        byline: PinByline.parse(object["byline"]),
+                        reactions: PinReaction.parseList(object["reactions"], byEmoji: true))
     }
 
     /// `POST /v1/sdk/feedback/{id}/replies`'s answer.
@@ -349,19 +350,31 @@ extension ReactionState {
     }
 }
 
+extension ReplyReactionState {
+    /// The reply reaction routes' answer; nil when it isn't an object with a `reactions` list.
+    /// An empty list is valid: the reply has none now.
+    package static func parse(_ data: Data) -> ReplyReactionState? {
+        guard let object = PinsJSON.object(data, maxBytes: HTTPTransport.maxResponseBytes),
+              object["reactions"] is [Any] else { return nil }
+        return ReplyReactionState(reactions: PinReaction.parseList(object["reactions"], byEmoji: true))
+    }
+}
+
 extension PinReaction {
     /// The most entries read from an answer's `reactions` (the rest are ignored).
     static let maxEntriesRead = 20
 
     /// `reactions` (`SdkReactions`): empty when missing, not a list or without a valid entry.
     /// Otherwise all five, in the spec's order: unknown keys and repeats are dropped, and a
-    /// reaction the answer left out counts 0, not given.
-    package static func parseList(_ value: Any?) -> [PinReaction] {
+    /// reaction the answer left out counts 0, not given. `byEmoji` (a reply's, whose entries
+    /// need not carry the old key): an entry without a known `reaction` is read by its `emoji`.
+    package static func parseList(_ value: Any?, byEmoji: Bool = false) -> [PinReaction] {
         guard let list = value as? [Any] else { return [] }
         var found: [PinReactionKey: PinReaction] = [:]
         for item in list.prefix(maxEntriesRead) {
             guard let object = item as? [String: Any],
-                  let key = (object["reaction"] as? String).flatMap(PinReactionKey.init(rawValue:)),
+                  let key = (object["reaction"] as? String).flatMap(PinReactionKey.init(rawValue:))
+                    ?? (byEmoji ? (object["emoji"] as? String).flatMap(PinReactionKey.init(emoji:)) : nil),
                   found[key] == nil else { continue }
             found[key] = PinReaction(key: key, count: PinsJSON.integer(object["count"], in: 0...PinSummary.maxCount) ?? 0,
                                      reacted: PinsJSON.bool(object["reacted"]) ?? false)

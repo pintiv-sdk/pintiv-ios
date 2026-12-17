@@ -55,28 +55,57 @@ enum PinsGate {
     }
 }
 
-/// The filters sheet's choices. Empty sets mean "all".
+/// The filters by name, as `pinsFiltersApplied`'s `filters` reports the ones that differ from
+/// their defaults, in this order (`UsageEventSpec.filterNames`). `show` is Show: Mine.
+enum PinFilterField: String, CaseIterable, Equatable {
+    case show
+    case appVersion
+    case when
+    case status
+    case type
+}
+
+/// The filters sheet's choices. Empty sets mean "all". The same rules as the web's filters.
 struct PinFilters: Equatable {
+    /// The most versions picked at once (the API's contract).
+    static let maxVersions = 20
+    /// The most statuses offered and picked (the API's contract).
+    static let maxStatuses = 12
+    /// The longest version string that can be picked.
+    static let maxVersionLength = 64
+
     /// Empty means "All versions".
     var versions: Set<String> = []
     var since: PinsSince = .allTime
     var statusIds: Set<String> = []
+    /// Empty, or both kinds: all.
     var types: Set<FeedbackType> = []
 
-    /// Where the sheet starts: on the running version.
+    /// A version that can be picked: 1 to 64 characters, no comma (the query's separator).
+    static func isValidVersion(_ version: String) -> Bool {
+        !version.isEmpty && version.count <= maxVersionLength && !version.contains(",")
+    }
+
+    /// Where the sheet starts: on the running version (All versions without a valid one).
     static func initial(runningVersion: String?) -> PinFilters {
-        guard let runningVersion, !runningVersion.isEmpty else { return PinFilters() }
+        guard let runningVersion, isValidVersion(runningVersion) else { return PinFilters() }
         return PinFilters(versions: [runningVersion])
     }
 
     var isAllVersions: Bool { versions.isEmpty }
 
-    /// Ticks or unticks a version: picking one unticks "All versions"; clearing them all means All.
+    /// The types as they filter: both kinds is the same as none (all).
+    var effectiveTypes: Set<FeedbackType> {
+        types.count >= 2 ? [] : types
+    }
+
+    /// Ticks or unticks a version: picking one unticks "All versions"; clearing them all means
+    /// All. An invalid version, or a 21st, is refused.
     mutating func toggleVersion(_ version: String) {
-        guard !version.isEmpty else { return }
+        guard Self.isValidVersion(version) else { return }
         if versions.contains(version) {
             versions.remove(version)
-        } else if versions.count < PinsPage.maxVersions {
+        } else if versions.count < Self.maxVersions {
             versions.insert(version)
         }
     }
@@ -88,27 +117,58 @@ struct PinFilters: Equatable {
 
     /// The badge: how many filters are on (versions, when, status, type: one each when not "all").
     var activeCount: Int {
-        (versions.isEmpty ? 0 : 1) + (since == .allTime ? 0 : 1) + (statusIds.isEmpty ? 0 : 1) + (types.isEmpty ? 0 : 1)
+        (versions.isEmpty ? 0 : 1) + (since == .allTime ? 0 : 1) + (statusIds.isEmpty ? 0 : 1)
+            + (effectiveTypes.isEmpty ? 0 : 1)
+    }
+
+    /// These filters with only what can still apply: statuses the project's first 12 (`known`, the
+    /// sheet's chips) still has, in the config's spelling, and valid versions, each list capped.
+    func sanitized(knownStatusIds known: [String]) -> PinFilters {
+        var byLowercased: [String: String] = [:]
+        for id in known.prefix(Self.maxStatuses) where byLowercased[id.lowercased()] == nil {
+            byLowercased[id.lowercased()] = id
+        }
+        var clean = self
+        clean.statusIds = Set(statusIds.sorted().compactMap { byLowercased[$0.lowercased()] }.prefix(Self.maxStatuses))
+        clean.versions = Set(versions.filter(Self.isValidVersion).sorted().prefix(Self.maxVersions))
+        return clean
+    }
+
+    /// The filters (App version, When, Status, Type) that differ from `defaults`, in
+    /// `PinFilterField`'s order.
+    func changedFields(from defaults: PinFilters) -> [PinFilterField] {
+        var fields: [PinFilterField] = []
+        if versions != defaults.versions { fields.append(.appVersion) }
+        if since != defaults.since { fields.append(.when) }
+        if statusIds != defaults.statusIds { fields.append(.status) }
+        if effectiveTypes != defaults.effectiveTypes { fields.append(.type) }
+        return fields
     }
 
     /// How many filters (versions, when, status, type: one each) differ from `defaults`.
     func changedCount(from defaults: PinFilters) -> Int {
-        (versions == defaults.versions ? 0 : 1) + (since == defaults.since ? 0 : 1)
-            + (statusIds == defaults.statusIds ? 0 : 1) + (types == defaults.types ? 0 : 1)
+        changedFields(from: defaults).count
     }
 
-    /// The filter button's badge (and `pinsFiltersApplied`'s count): the filters that differ from
-    /// where the sheet starts (`initial(runningVersion:)`, so the running version alone is not
-    /// counted), and Show: Mine as one more (All is the default).
+    /// The filters that differ from where the sheet starts (`initial(runningVersion:)`, so the
+    /// running version alone doesn't count), with Show: Mine first (All is the default).
+    func changedFilters(scope: PinsScope, runningVersion: String?) -> [PinFilterField] {
+        (scope == .mine ? [.show] : []) + changedFields(from: .initial(runningVersion: runningVersion))
+    }
+
+    /// The filter button's badge (and `pinsFiltersApplied`'s count): how many filters differ from
+    /// their defaults (`changedFilters(scope:runningVersion:)`).
     func badgeCount(scope: PinsScope, runningVersion: String?) -> Int {
-        changedCount(from: .initial(runningVersion: runningVersion)) + (scope == .mine ? 1 : 0)
+        changedFilters(scope: scope, runningVersion: runningVersion).count
     }
 
     /// `GET /v1/sdk/pins`'s query for these choices. Lists are sorted, so the same choices make
-    /// the same query (and URL).
+    /// the same query (and URL); invalid versions go, and each list keeps to its cap.
     func query(screen: String, scope: PinsScope) -> PinsQuery {
-        PinsQuery(screen: screen, scope: scope, versions: versions.sorted(), since: since,
-                  statusIds: statusIds.sorted(), types: types.sorted { $0.rawValue < $1.rawValue })
+        PinsQuery(screen: screen, scope: scope,
+                  versions: Array(versions.filter(Self.isValidVersion).sorted().prefix(Self.maxVersions)),
+                  since: since, statusIds: Array(statusIds.sorted().prefix(Self.maxStatuses)),
+                  types: effectiveTypes.sorted { $0.rawValue < $1.rawValue })
     }
 
     /// Whether a pin passes (the same rules the server applies, for the "Show N pins" count and a
@@ -122,6 +182,7 @@ struct PinFilters: Equatable {
         if !statusIds.isEmpty {
             guard let statusId = pin.statusId, statusIds.contains(statusId) else { return false }
         }
+        let types = effectiveTypes
         if !types.isEmpty {
             guard let type = pin.type, types.contains(type) else { return false }
         }

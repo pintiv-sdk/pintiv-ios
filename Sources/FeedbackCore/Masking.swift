@@ -18,7 +18,11 @@ public extension UIView {
     /// `View.pintivMask(_:)`). Defaults to `false` for every other view; set `true` to mark a view
     /// private.
     ///
-    /// Secure text inputs (`isSecureTextEntry`) are masked whatever this says.
+    /// Secure text inputs (`isSecureTextEntry`) and password and one-time-code fields
+    /// (`textContentType` `.password`, `.newPassword` or `.oneTimeCode`) are masked whatever this
+    /// says, at every Hide in screenshots level. So are the password and one-time-code inputs of
+    /// the page in a web view opted out with `false`: pintiv asks the page for them before each
+    /// screenshot, and covers the whole web view when the page can't answer for sure.
     /// Set on the main thread, like any UIView property.
     var pintivMasked: Bool {
         get { pintivMaskSetting ?? PintivWebViews.isWebView(self) }
@@ -74,7 +78,7 @@ public extension View {
     /// (`NavigationStack`, `TabView`, a `UIViewControllerRepresentable`): those web views belong
     /// to their own controllers and stay masked. This keeps a sheet's or a cover's web view, drawn
     /// over the area, masked. It unmasks nothing else: secure fields and `pintivMasked` views stay
-    /// masked.
+    /// masked, and so do the password and one-time-code inputs of the opted-out web view's page.
     ///
     /// Works by placing a transparent, non-interactive UIKit marker view over the view's layout
     /// frame, which the capture's view walk finds. The marker covers the layout frame, so:

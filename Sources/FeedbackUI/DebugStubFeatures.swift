@@ -13,12 +13,15 @@ final class StubFeatures: @unchecked Sendable {
     private let myFeedbackOff: Bool
     private let myFeedbackExtras: Bool
     private let currentVersion: String
+    /// What the person archived (shared with the pins stub, which leaves those pins out).
+    let archive: StubArchive
 
-    init(similarFails: Bool, myFeedbackOff: Bool, myFeedbackExtras: Bool = false,
+    init(similarFails: Bool, myFeedbackOff: Bool, myFeedbackExtras: Bool = false, archive: StubArchive = StubArchive(),
          currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0") {
         self.similarFails = similarFails
         self.myFeedbackOff = myFeedbackOff
         self.myFeedbackExtras = myFeedbackExtras
+        self.archive = archive
         self.currentVersion = currentVersion.isEmpty ? "1.0" : String(currentVersion.prefix(64))
     }
 
@@ -94,6 +97,9 @@ final class StubFeatures: @unchecked Sendable {
             return Self.ok(["items": items])
         case (.get, "/v1/sdk/me/feedback"):
             if myFeedbackOff { return StubPins.featureOff }
+            if request.query.contains(where: { $0.name == "archived" && $0.value == "true" }) {
+                return Self.ok(["items": archive.archivedItemsJSON()])
+            }
             return Self.ok(myFeedbackBody())
         default:
             break
@@ -151,5 +157,97 @@ final class StubFeatures: @unchecked Sendable {
         HTTPResponse(status: status, headers: ["Content-Type": "application/json"],
                      body: Data(#"{"error":{"code":"\#(code)","message":"stub"}}"#.utf8))
     }
+}
+/// The person's own archive (`POST` and `DELETE /v1/sdk/me/feedback/{id}/archive`, and
+/// `GET /v1/sdk/me/feedback?archived=true`), in memory for the debug stub: two archived fixtures
+/// to start with, kept 90 days on the list (a paid plan's), plus what's archived during the run
+/// (the pins stub leaves those pins out). Bounded. Nothing leaves the device.
+final class StubArchive: @unchecked Sendable {
+    struct Entry {
+        var id: String
+        var preview: String
+        var createdAt: Date
+        var archivedAt: Date
+    }
+
+    static let keptDays: Double = 90
+    static let maxEntries = 50
+    private let lock = NSLock()
+    private var entries: [Entry]
+    private var froms: [String] = []
+    /// Previews of feedback that can be archived (the pins stub's own pins), by ID.
+    var preview: (String) -> String? = { _ in nil }
+
+    init(now: Date = Date()) {
+        let day: TimeInterval = 86_400
+        entries = [
+            Entry(id: "archived_2", preview: "The total doesn't include my coupon. It shows the full price even though the code was accepted.",
+                  createdAt: now.addingTimeInterval(-20 * day), archivedAt: now.addingTimeInterval(-9 * day)),
+            Entry(id: "archived_1", preview: "The payment sheet closes before I can confirm the order.",
+                  createdAt: now.addingTimeInterval(-30 * day), archivedAt: now.addingTimeInterval(-18 * day)),
+        ]
+    }
+
+    /// `/v1/sdk/me/feedback/{id}/archive`.
+    static func handles(_ request: APIRequest) -> Bool {
+        let parts = request.path.split(separator: "/")
+        return parts.count == 6 && parts[2] == "me" && parts[3] == "feedback" && parts[5] == "archive"
+            && (request.method == .post || request.method == .delete)
+    }
+
+    /// The archive routes' `from` values the server knows.
+    static let sources: Set<String> = ["menu", "my_feedback", "toast"]
+
+    /// Each archive or restore request's `from`, oldest first, as the server would count it
+    /// (`other` for one it doesn't know). The last 50.
+    var receivedFroms: [String] { lock.pintivLocked { froms } }
+
+    func isArchived(_ id: String) -> Bool { lock.pintivLocked { entries.contains { $0.id == id } } }
+
+    /// `204`, or `404` for an ID the stub doesn't know as the person's own.
+    func answer(_ request: APIRequest) -> HTTPResponse {
+        let parts = request.path.split(separator: "/").map(String.init)
+        guard parts.count == 6 else { return Self.notFound }
+        let id = parts[4]
+        let known = preview(id)
+        // `from` as the server takes it: `menu`, `my_feedback` or `toast`, anything else counted
+        // as `other`, never refused.
+        let from = request.query.first { $0.name == "from" }?.value
+        let source = from.flatMap { Self.sources.contains($0) ? $0 : nil } ?? "other"
+        let done: Bool = lock.pintivLocked {
+            froms.append(source)
+            if froms.count > Self.maxEntries { froms.removeFirst(froms.count - Self.maxEntries) }
+            if request.method == .delete {
+                guard entries.contains(where: { $0.id == id }) || known != nil else { return false }
+                entries.removeAll { $0.id == id }
+                return true
+            }
+            guard let known else { return entries.contains { $0.id == id } }
+            if !entries.contains(where: { $0.id == id }) {
+                entries.insert(Entry(id: id, preview: known, createdAt: Date(), archivedAt: Date()), at: 0)
+                if entries.count > Self.maxEntries { entries.removeLast(entries.count - Self.maxEntries) }
+            }
+            return true
+        }
+        return done ? HTTPResponse(status: 204, headers: [:], body: Data()) : Self.notFound
+    }
+
+    /// The archived list's items, newest archived first, in the spec's item shape plus
+    /// `archivedAt` and `listUntil`.
+    func archivedItemsJSON() -> [[String: Any]] {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return lock.pintivLocked { entries }.sorted { $0.archivedAt > $1.archivedAt }.map { entry in
+            ["id": entry.id, "preview": entry.preview, "statusId": "open", "shippedVersion": NSNull(),
+             "teamReplies": 0, "hasNewReply": false, "createdAt": formatter.string(from: entry.createdAt),
+             "archivedAt": formatter.string(from: entry.archivedAt),
+             "listUntil": formatter.string(from: entry.archivedAt.addingTimeInterval(Self.keptDays * 86_400)),
+             // The person's own screenshot, as the server links it (drawn by `DebugThumbnails`).
+             "thumbnailUrl": "https://\(DebugThumbnails.host)/\(entry.id).jpg"]
+        }
+    }
+
+    private static let notFound = HTTPResponse(status: 404, headers: ["Content-Type": "application/json"],
+                                               body: Data(#"{"error":{"code":"not_found","message":"stub"}}"#.utf8))
 }
 #endif

@@ -67,11 +67,22 @@ package struct FeaturesSetup: Sendable, Equatable {
     package var remoteOff: Bool
     /// `branding`'s theme and accent colors (pintiv's own without a config).
     package var branding: BrandingConfig
+    /// `screenshotHiding` (`ScreenshotHidingValue`): what capture hides; `standard` without a
+    /// config.
+    package var screenshotHiding: String
+    /// The config's `sandboxSamples`: false without a config.
+    package var sandboxSamples: Bool
+    /// The config's `appName`: nil without a config or one.
+    package var appName: String?
 
     package init(levels: FeatureLevels = .allOff, poweredBy: Bool = true, statuses: [PinStatus] = [],
                  identityIsTester: Bool = false, tour: TourConfig? = nil, remoteOff: Bool = false,
-                 branding: BrandingConfig = .none) {
+                 branding: BrandingConfig = .none, screenshotHiding: String = ScreenshotHidingValue.standard,
+                 sandboxSamples: Bool = false, appName: String? = nil) {
+        self.sandboxSamples = sandboxSamples
+        self.appName = appName
         self.branding = branding
+        self.screenshotHiding = ScreenshotHidingValue.parse(screenshotHiding)
         self.levels = levels
         self.poweredBy = poweredBy
         self.statuses = statuses

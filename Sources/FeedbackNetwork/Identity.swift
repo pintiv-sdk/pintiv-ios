@@ -412,6 +412,12 @@ package final class SessionStore: @unchecked Sendable {
         token.range(of: "^pses_[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
     }
 
+    /// The session for this project when it is in memory (never reads the Keychain): cheap on
+    /// any thread.
+    package func cachedToken(projectKey: String) -> String? {
+        lock.pintivLocked { cache[projectKey] ?? nil }
+    }
+
     /// The session for this project, if any. May read the Keychain: not on the main thread.
     package func token(projectKey: String) -> String? {
         lock.lock()
@@ -567,6 +573,9 @@ package final class InstallIDStore: @unchecked Sendable {
     private let lock = NSLock()
     /// The memory copy, by defaults key: one entry per host used in this process.
     private var cached: [String: String] = [:]
+    /// After a reset forgot every host but this one (until the stored IDs are removed): any
+    /// other host's stored ID counts as gone. Guarded by `lock`.
+    private var keepOnly: String?
     private let defaults: UserDefaults
 
     package init(defaults: UserDefaults = .standard) {
@@ -590,7 +599,8 @@ package final class InstallIDStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let id = cached[key] { return id }
-        if let stored = defaults.string(forKey: key), InstallIDStore.isValid(stored) {
+        let forgotten = keepOnly.map { $0 != key } ?? false
+        if !forgotten, let stored = defaults.string(forKey: key), InstallIDStore.isValid(stored) {
             cached[key] = stored
             return stored
         }
@@ -602,6 +612,31 @@ package final class InstallIDStore: @unchecked Sendable {
 
     /// A new random install ID (a lowercase UUID).
     package static func makeID() -> String { UUID().uuidString.lowercased() }
+
+    /// Forgets the install ID of every host but `base` (`Pintiv.reset()`): another host used
+    /// again gets a new one, so nothing of the person before can be listed or linked there. The
+    /// app's defaults are in memory: a pass over their keys, only at a reset.
+    /// Memory only (callable under other locks): the stored IDs go in `removeForgottenHosts()`.
+    package func forgetOtherHosts(than base: APIBase) {
+        let keep = InstallIDStore.defaultsKey(for: base)
+        lock.pintivLocked {
+            for key in cached.keys where key != keep { cached[key] = nil }
+            keepOnly = keep
+        }
+    }
+
+    /// Removes the stored IDs `forgetOtherHosts` forgot (a pass over the defaults' keys), with
+    /// no lock held while the defaults run (their change notifications run the app's code).
+    package func removeForgottenHosts() {
+        guard let keep = lock.pintivLocked({ keepOnly }) else { return }
+        let prefix = InstallIDStore.defaultsKey + "."
+        var stale = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) && $0 != keep }
+        if keep != InstallIDStore.defaultsKey { stale.append(InstallIDStore.defaultsKey) }
+        // Only those not made again since (a host used again got a new ID).
+        let made = lock.pintivLocked { Set(cached.keys) }
+        for key in stale where !made.contains(key) { defaults.removeObject(forKey: key) }
+        lock.pintivLocked { if keepOnly == keep { keepOnly = nil } }
+    }
 
     /// Replaces `base`'s install ID with a new random one (`Pintiv.reset()`: the next user's
     /// feedback can't be linked to this user's) and returns the one it replaced, for revoking the
@@ -618,5 +653,68 @@ package final class InstallIDStore: @unchecked Sendable {
         let previous = cached[key] ?? stored
         cached[key] = made
         return previous
+    }
+}
+
+/// Whether anything about a person was set since the last `Pintiv.reset()`: an identity token,
+/// context or a pintiv sign-in session. One bool in the app's user defaults, so it holds across
+/// launches (a session outlives the process; an identity or context set in an earlier launch
+/// was sent with that launch's install ID). Absent (a new install, or an upgrade from before it):
+/// not clean, so the first `reset()` always forgets everything.
+package final class ResetMarker: @unchecked Sendable {
+    static let defaultsKey = "dev.pintiv.resetClean"
+    private let lock = NSLock()
+    /// The memory copy (nil: not read yet).
+    private var cached: Bool?
+    /// Bumped by every `markSet()`: a reset's `markClean(ticket:)` writes "clean" only when
+    /// nothing was set since its ticket.
+    private var sets = 0
+    private let defaults: UserDefaults
+
+    package init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// True only after a `reset()` with nothing set since.
+    package var isClean: Bool {
+        lock.pintivLocked {
+            if let cached { return cached }
+            let stored = defaults.bool(forKey: ResetMarker.defaultsKey)
+            cached = stored
+            return stored
+        }
+    }
+
+    /// Something about a person was set: the next `reset()` forgets everything. Writes only when
+    /// it changes.
+    package func markSet() {
+        let write: Bool = lock.pintivLocked {
+            sets += 1
+            if cached == false { return false }
+            cached = false
+            return true
+        }
+        // Outside the lock: the defaults' change notifications run code of the app's.
+        if write { defaults.set(false, forKey: ResetMarker.defaultsKey) }
+    }
+
+    /// Taken by a reset before it clears anything (see `markClean(ticket:)`).
+    package func ticket() -> Int {
+        lock.pintivLocked { sets }
+    }
+
+    /// A `reset()` forgot everything (its Keychain work included): nothing is set now, unless
+    /// something was set since `ticket` (then it stays set).
+    package func markClean(ticket: Int) {
+        let write: Bool = lock.pintivLocked {
+            guard sets == ticket else { return false }
+            cached = true
+            return true
+        }
+        guard write else { return }
+        defaults.set(true, forKey: ResetMarker.defaultsKey)
+        // Something set while it was written: it stays set.
+        let changed: Bool = lock.pintivLocked { sets != ticket }
+        if changed { defaults.set(false, forKey: ResetMarker.defaultsKey) }
     }
 }

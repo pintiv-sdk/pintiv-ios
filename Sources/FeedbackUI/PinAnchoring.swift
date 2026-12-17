@@ -240,7 +240,8 @@ enum PinViewTree {
 
     /// The deepest visible view whose bounds hold `point` (in `root`'s coordinates), front-most
     /// first, reaching views with `isUserInteractionEnabled` off too. Hidden and transparent views
-    /// (and their subviews) are skipped, as are scroll indicators. The app's own classes are
+    /// (and their subviews) are skipped, as are scroll indicators and UIKit's scroll edge effect
+    /// (`isSystemDecoration`). The app's own classes are
     /// never asked anything (their `point(inside:)` or `hitTest` may expect an event or change
     /// state): only UIKit's known touch pass-through containers (such as iOS 26's full-screen
     /// bar host) are, so the content under them is found; one that takes no touch itself is
@@ -250,7 +251,7 @@ enum PinViewTree {
         guard depth < maxDepth, !root.isHidden, root.alpha > 0.01, root.bounds.contains(point) else { return nil }
         let passThrough = depth > 0 && isSystemPassThrough(root)
         if passThrough, !root.point(inside: point, with: nil) { return nil }
-        for subview in root.subviews.reversed() where !isScrollIndicator(subview) {
+        for subview in root.subviews.reversed() where !isScrollIndicator(subview) && !isSystemDecoration(subview) {
             if let hit = deepestView(at: subview.convert(point, from: root), in: subview, depth: depth + 1) {
                 return hit
             }
@@ -267,13 +268,35 @@ enum PinViewTree {
     /// system framework (never an app's class, whatever its name). Cached per class.
     @MainActor
     static func isSystemPassThrough(_ view: UIView) -> Bool {
+        isSystemClass(of: view, named: passThroughNames, cache: &passThroughClasses)
+    }
+
+    /// Class name parts of UIKit's decorations over or under a scroll view's content that never
+    /// take a touch: iOS 26's scroll edge effect (`ScrollEdgeEffectView` and its backdrop, the blur
+    /// along the visible edges, each in a full-size touch pass-through container inside every
+    /// table, collection and scroll view). Never a pin's target: the content under them is.
+    static let decorationNames = ["ScrollEdgeEffect"]
+    @MainActor private static var decorationClasses: [ObjectIdentifier: Bool] = [:]
+
+    /// Whether `view` is one of UIKit's decorations: a known name, from a system framework (never
+    /// an app's class, whatever its name). Cached per class. Looked past like a scroll indicator.
+    @MainActor
+    static func isSystemDecoration(_ view: UIView) -> Bool {
+        isSystemClass(of: view, named: decorationNames, cache: &decorationClasses)
+    }
+
+    /// Whether `view`'s class has one of `names` in its name and comes from a system framework.
+    /// Cached per class (at most 512 classes).
+    @MainActor
+    private static func isSystemClass(of view: UIView, named names: [String],
+                                      cache: inout [ObjectIdentifier: Bool]) -> Bool {
         let type: AnyClass = type(of: view)
         let key = ObjectIdentifier(type)
-        if let known = passThroughClasses[key] { return known }
+        if let known = cache[key] { return known }
         let name = NSStringFromClass(type)
-        let result = passThroughNames.contains { name.contains($0) }
+        let result = names.contains { name.contains($0) }
             && Bundle(for: type).bundlePath.contains("/System/Library/")
-        if passThroughClasses.count < 512 { passThroughClasses[key] = result }
+        if cache.count < 512 { cache[key] = result }
         return result
     }
 

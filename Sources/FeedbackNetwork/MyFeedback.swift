@@ -77,6 +77,11 @@ package struct MyFeedbackItem: Sendable, Equatable, Identifiable {
     /// The person's own screenshot's thumbnail (`thumbnailUrl`): `https` on the API's own host
     /// only, else nil.
     package var thumbnailURL: URL?
+    /// When the person archived it (`archivedAt`): only on the archived list's items.
+    package var archivedAt: Date?
+    /// Until when it stays on the person's archived list (`listUntil`): only on the archived
+    /// list's items.
+    package var listUntil: Date?
 
     package static let maxItems = 100
     package static let maxReplies = 20
@@ -86,7 +91,9 @@ package struct MyFeedbackItem: Sendable, Equatable, Identifiable {
     package init(id: String, preview: String, statusId: String? = nil, shippedVersion: String? = nil,
                  teamReplies: [PinReply] = [], teamReplyCount: Int? = nil, hasNewReply: Bool = false,
                  createdAt: Date? = nil, newReplyCount: Int? = nil, upvotes: Int = 0, shippedAt: Date? = nil,
-                 thumbnailURL: URL? = nil) {
+                 thumbnailURL: URL? = nil, archivedAt: Date? = nil, listUntil: Date? = nil) {
+        self.archivedAt = archivedAt
+        self.listUntil = listUntil
         self.id = id
         self.preview = preview
         self.statusId = statusId
@@ -140,27 +147,34 @@ package struct MyFeedbackItem: Sendable, Equatable, Identifiable {
                               newReplyCount: PinsJSON.integer(object["newReplyCount"], in: 0...PinSummary.maxCount),
                               upvotes: PinsJSON.integer(object["upvoteCount"], in: 0...PinSummary.maxCount) ?? 0,
                               shippedAt: PinsJSON.date(object["fixedAt"]),
-                              thumbnailURL: thumbnailURL(object["thumbnailUrl"], hosts: thumbnailHosts))
+                              thumbnailURL: thumbnailURL(object["thumbnailUrl"], hosts: thumbnailHosts),
+                              archivedAt: PinsJSON.date(object["archivedAt"]), listUntil: PinsJSON.date(object["listUntil"]))
     }
 
-    /// `{ items: [...] }`, newest first (sorted again by `createdAt` when every item has one);
+    /// `{ items: [...] }`, newest first (sorted again by `createdAt` when every item has one;
+    /// `archived`: the archived list, newest archived first, by `archivedAt`);
     /// nil when it isn't an object with an `items` list. Bad items and repeated IDs are dropped;
     /// at most `maxItems` kept. A thumbnail link is kept only on one of `thumbnailHosts`.
-    package static func parseList(_ data: Data, thumbnailHosts: Set<String> = []) -> [MyFeedbackItem]? {
+    package static func parseList(_ data: Data, thumbnailHosts: Set<String> = [],
+                                  archived: Bool = false) -> [MyFeedbackItem]? {
         guard let object = PinsJSON.object(data, maxBytes: APIRequests.maxMyFeedbackResponseBytes),
               let list = object["items"] as? [Any] else { return nil }
         var seen = Set<String>()
         var items: [MyFeedbackItem] = []
         for value in list {
             guard let item = parse(value, thumbnailHosts: thumbnailHosts), !seen.contains(item.id) else { continue }
+            // The archived list's items all carry `archivedAt`: one without it is from a server
+            // that doesn't know `archived=true` (it answered with the ordinary list), so it's left out.
+            if archived, item.archivedAt == nil { continue }
             seen.insert(item.id)
             items.append(item)
             if items.count == maxItems { break }
         }
-        if items.allSatisfy({ $0.createdAt != nil }) {
+        let key: (MyFeedbackItem) -> Date? = archived ? { $0.archivedAt } : { $0.createdAt }
+        if items.allSatisfy({ key($0) != nil }) {
             // A stable sort: equal dates keep the server's order.
             items = items.enumerated().sorted { lhs, rhs in
-                let left = lhs.element.createdAt ?? .distantPast, right = rhs.element.createdAt ?? .distantPast
+                let left = key(lhs.element) ?? .distantPast, right = key(rhs.element) ?? .distantPast
                 return left == right ? lhs.offset < rhs.offset : left > right
             }.map(\.element)
         }

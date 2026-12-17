@@ -26,6 +26,41 @@ enum ThreadOpenedFrom: String, Equatable, Sendable {
     case pinMode = "pin_mode"
 }
 
+/// What a reaction was on, for `reactionAdded`'s and `reactionRemoved`'s `target`.
+enum ReactionEventTarget: String, Equatable, Sendable {
+    /// The feedback itself.
+    case feedback
+    /// A reply from the person or another app user.
+    case reply
+    /// A reply from the app's team.
+    case teamReply = "team_reply"
+
+    /// A reply's target, by who wrote it.
+    init(replyBy author: PinAuthor) {
+        self = author == .team ? .teamReply : .reply
+    }
+}
+
+/// Where an archive or a restore came from, for `feedbackArchived`'s and `feedbackRestored`'s
+/// `from`.
+enum FeedbackArchiveFrom: String, Equatable, Sendable {
+    /// The thread's ⋯ menu.
+    case menu
+    /// The "Archived" toast's Undo.
+    case toast
+    /// My feedback › Archived's Restore.
+    case myFeedback = "my_feedback"
+
+    /// The archive route's `from`: the same place.
+    var route: ArchiveSource {
+        switch self {
+        case .menu: return .menu
+        case .toast: return .toast
+        case .myFeedback: return .myFeedback
+        }
+    }
+}
+
 /// How the screenshot was kept at "Send without the screenshot?", for
 /// `screenshotRemoveCancelled`'s `via`.
 enum ScreenshotKeptVia: String, Equatable, Sendable {
@@ -72,6 +107,11 @@ enum CommentEvents {
         PintivStore.shared.emit(.commentFieldOpened)
     }
 
+    /// The dock was swiped down and the unsent pin dropped somewhere else, the comment kept.
+    static func pinRedropped(via: PinRedropVia) {
+        PintivStore.shared.emit(.pinRedropped, properties: PintivEventProperties(via: via.rawValue))
+    }
+
     /// A comment from the field was sent (Undo's time ran out, or it was committed early).
     static func sent(chars: Int, screenshot: CommentScreenshotState, images: Int, drew: Bool, updates: Bool) {
         PintivStore.shared.emit(.commentSent, properties: sentProperties(chars: chars, screenshot: screenshot,
@@ -92,21 +132,33 @@ enum CommentEvents {
         PintivStore.shared.emit(.commentUndone)
     }
 
-    /// The author edited their comment or reply. iOS has no edit yet: nothing calls this.
+    /// The author edited their comment (the thread's ⋯ › Edit, then Save), once the server took it.
     static func edited() {
         PintivStore.shared.emit(.commentEdited)
     }
 
-    /// The author deleted their comment or reply. iOS has no delete yet: nothing calls this.
+    /// The author deleted their own feedback or reply (the server took it).
     static func deleted() {
         PintivStore.shared.emit(.commentDeleted)
     }
 
+    /// The person archived their own feedback (the server took it).
+    static func archived(from: FeedbackArchiveFrom) {
+        PintivStore.shared.emit(.feedbackArchived, properties: PintivEventProperties(from: from.rawValue))
+    }
+
+    /// The person restored their archived feedback (the server took it).
+    static func restored(from: FeedbackArchiveFrom) {
+        PintivStore.shared.emit(.feedbackRestored, properties: PintivEventProperties(from: from.rawValue))
+    }
+
     // MARK: Threads and reactions
 
-    /// A reaction the server took (`on`: added). 👍 too (the upvote also sends `pinUpvoted`).
-    static func reaction(_ key: PinReactionKey, on: Bool) {
-        PintivStore.shared.emit(on ? .reactionAdded : .reactionRemoved, properties: PintivEventProperties(emoji: key.rawValue))
+    /// A reaction the server took (`on`: added), on `target`. Never the feedback's upvote (its
+    /// box or 👍 in its reactions): that is `pinUpvoted`/`pinUnupvoted`.
+    static func reaction(_ key: PinReactionKey, on: Bool, target: ReactionEventTarget) {
+        PintivStore.shared.emit(on ? .reactionAdded : .reactionRemoved,
+                                properties: PintivEventProperties(emoji: key.rawValue, target: target.rawValue))
     }
 
     static func threadOpened(from: ThreadOpenedFrom) {

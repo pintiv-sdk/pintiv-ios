@@ -22,6 +22,15 @@ final class MyFeedbackModel: ObservableObject {
     @Published private(set) var isFeatureOff = false
     /// The thread open in the sheet, if any.
     @Published private(set) var thread: PinThreadModel?
+    /// What the person archived (`GET /v1/sdk/me/feedback?archived=true`), newest archived first,
+    /// at most `MyFeedbackItem.maxItems`: the list's "Archived (n) ›" row and its screen.
+    @Published private(set) var archivedItems: [MyFeedbackItem] = []
+    @Published private(set) var archivedLoadState: LoadState = .idle
+    /// My feedback › Archived is on show.
+    @Published private(set) var showsArchived = false
+    /// The archived items whose Restore is in flight, and those whose last Restore failed.
+    @Published private(set) var restoring: Set<String> = []
+    @Published private(set) var restoreFailed: Set<String> = []
 
     let setup: FeaturesSetup
     /// The running app's version, for "Update the app to get it".
@@ -33,6 +42,8 @@ final class MyFeedbackModel: ObservableObject {
     /// The thread's routes (`GET .../thread`, the upvote and "Add to this…"), as pin mode has them.
     private let pins: PinsClient?
     private var loadTask: Task<Void, Never>?
+    private var archivedTask: Task<Void, Never>?
+    private var restoreTasks: [String: Task<Void, Never>] = [:]
     /// The items marked seen already (at most `MyFeedbackItem.maxItems`: one per item).
     private var seenSent: Set<String> = []
     private(set) var isClosed = false
@@ -74,6 +85,11 @@ final class MyFeedbackModel: ObservableObject {
         MyFeedbackThumbnails.shared.clear()
         items = []
         loadState = .idle
+        archivedItems = []
+        archivedLoadState = .idle
+        showsArchived = false
+        restoring = []
+        restoreFailed = []
         return true
     }
 
@@ -118,6 +134,18 @@ final class MyFeedbackModel: ObservableObject {
             guard !Task.isCancelled else { return }
             self?.applyList(result)
         }
+        loadArchived()
+    }
+
+    /// Fetches the archived list (with the list, and again after a restore). One fetch at a time.
+    func loadArchived() {
+        guard !dropIfProjectChanged(), !isClosed, !isFeatureOff, archivedTask == nil, let client else { return }
+        archivedLoadState = .loading
+        archivedTask = Task { [weak self] in
+            let result = await client.myArchivedFeedback()
+            guard !Task.isCancelled else { return }
+            self?.applyArchived(result)
+        }
     }
 
     /// The chooser or the sheet went: the fetch and the thread are dropped and nothing new starts.
@@ -126,8 +154,55 @@ final class MyFeedbackModel: ObservableObject {
         isClosed = true
         loadTask?.cancel()
         loadTask = nil
+        archivedTask?.cancel()
+        archivedTask = nil
+        restoreTasks.values.forEach { $0.cancel() }
+        restoreTasks = [:]
         thread?.cancel()
         thread = nil
+    }
+
+    // MARK: Archived
+
+    /// "Archived (n) ›": shown last in the list when there are any.
+    var archivedCount: Int { archivedItems.count }
+
+    /// How many days archived feedback stays on the person's list (`listUntil` less `archivedAt`,
+    /// the app's plan's period), from the newest item that has both; nil when none has.
+    var archivedKeptDays: Int? {
+        for item in archivedItems {
+            guard let archivedAt = item.archivedAt, let until = item.listUntil else { continue }
+            let days = Int((until.timeIntervalSince(archivedAt) / 86_400).rounded())
+            if days > 0 { return min(days, 3650) }
+        }
+        return nil
+    }
+
+    /// Opens My feedback › Archived (when there is anything archived).
+    func openArchived() {
+        guard !dropIfProjectChanged(), !isClosed, thread == nil, !archivedItems.isEmpty else { return }
+        showsArchived = true
+    }
+
+    /// Back from Archived to My feedback.
+    func closeArchived() {
+        showsArchived = false
+    }
+
+    /// Restore: back in My feedback and the person's pins (`DELETE .../archive`, `from`
+    /// `my_feedback`). The item leaves the archived list and the list is fetched again; on failure
+    /// "Couldn't restore. Try again." shows under it.
+    func restore(_ item: MyFeedbackItem) {
+        guard !dropIfProjectChanged(), !isClosed, !restoring.contains(item.id), let pins,
+              archivedItems.contains(where: { $0.id == item.id }) else { return }
+        restoring.insert(item.id)
+        restoreFailed.remove(item.id)
+        let id = item.id
+        restoreTasks[id] = Task { [weak self] in
+            let result = await pins.setArchived(feedbackId: id, archived: false, from: .myFeedback)
+            guard !Task.isCancelled else { return }
+            self?.applyRestore(result, id: id)
+        }
     }
 
     // MARK: Threads
@@ -140,6 +215,8 @@ final class MyFeedbackModel: ObservableObject {
                                  replies: max(item.teamReplyCount, item.teamReplies.count), mine: true,
                                  preview: item.preview)
         let model = PinThreadModel(pin: summary, statuses: setup.statuses, client: pins)
+        // The upvote box (or 👍 in the picker) counts as in pin mode's thread.
+        model.onUpvoteToggled = { on, from in PinsEventLog.emit(on ? .upvoted(from: from) : .unupvoted(from: from)) }
         thread = model
         model.load()
         MyFeedbackEvents.emit(.itemOpened)
@@ -181,6 +258,42 @@ final class MyFeedbackModel: ObservableObject {
         case .failure(let failure):
             loadState = .failed
             PintivUILog.debug("my feedback: list failed")
+            if failure == .featureOff { featureWentOff() }
+        }
+    }
+
+    private func applyArchived(_ result: Result<[MyFeedbackItem], APIFailure>) {
+        archivedTask = nil
+        guard !dropIfProjectChanged(), !isClosed else { return }
+        switch result {
+        case .success(let list):
+            archivedItems = Array(list.prefix(MyFeedbackItem.maxItems))
+            archivedLoadState = .loaded
+        case .failure(let failure):
+            // Quiet: the list shows without its "Archived" row.
+            archivedLoadState = .failed
+            PintivUILog.debug("my feedback: archived list failed")
+            if failure == .featureOff { featureWentOff() }
+        }
+        if archivedItems.isEmpty { showsArchived = false }
+    }
+
+    private func applyRestore(_ result: Result<Void, APIFailure>, id: String) {
+        restoreTasks[id] = nil
+        restoring.remove(id)
+        guard !dropIfProjectChanged(), !isClosed else { return }
+        switch result {
+        case .success:
+            archivedItems.removeAll { $0.id == id }
+            if archivedItems.isEmpty { showsArchived = false }
+            CommentEvents.restored(from: .myFeedback)
+            PintivAccessibility.announce(OwnFeedbackStrings.restoredAnnouncement)
+            // Back in My feedback: the list is fetched again.
+            load()
+        case .failure(let failure):
+            restoreFailed.insert(id)
+            PintivAccessibility.announce(OwnFeedbackStrings.restoreFailed)
+            PintivUILog.debug("my feedback: restore failed")
             if failure == .featureOff { featureWentOff() }
         }
     }

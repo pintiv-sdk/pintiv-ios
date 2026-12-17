@@ -58,18 +58,52 @@ extension Pintiv {
     ///   for store and testers' builds (default `off`; the field is always sent, as the server
     ///   does). The SDK ignores it: this only lets tests check that, whatever it says.
     /// - `names=1` (with `pins=1`): the fixture pins' comments are by someone the app identified
-    ///   (`byline` `identified`, "Sam R.", as the spec's example); without it they are "A tester".
+    ///   (`byline` `identified`, "Sam R.", as the spec's example); without it they are "App user".
     ///   Every pin, thread and reply carries its `byline`, as the server does.
+    /// - `ownPin=1` (with `pins=1`): the first fixture pin on each screen is the person's own
+    ///   ("You", with the team's reply and one of their own), so its ⋯ offers Archive and Delete.
+    ///   `ownPin=2`: the same pin with no reply from the team (one of their own alone), so its ⋯
+    ///   also offers Edit. `PATCH /v1/sdk/feedback/{id}` edits the person's own comment while no
+    ///   team reply is on it (`409 edit_closed` after one; `404` for anyone else's), and a reply's
+    ///   delete is `409 edit_closed` once a team reply follows it, as the server does.
+    ///   `DELETE /v1/sdk/feedback/{id}` and `DELETE .../replies/{replyId}` take the person's own
+    ///   pin or reply off (`404` for anyone else's). `POST`/`DELETE
+    ///   /v1/sdk/me/feedback/{id}/archive` archive and restore the person's own (archived pins
+    ///   leave the list), and `GET /v1/sdk/me/feedback?archived=true` lists them after two
+    ///   archived fixtures, each `listUntil` 90 days after its `archivedAt`.
     /// - `appUpdates=person@example.com`: the app identified the person (the stub network gets a
     ///   made-up identity token, never a real one) and the config's answer to a request with it
     ///   says their updates go to that email (`updates`, `via` `app`), so Updates starts on with
     ///   its popover and pintiv's sign-in never shows.
+    /// - `hiding=standard|secure_fields_only|none`: the config's `screenshotHiding` (Hide in
+    ///   screenshots), sent as given, so an unknown value shows the SDK's fallback (`standard`);
+    ///   absent: the field is left out.
+    /// - `sandboxSamples=1`: the config's `sandboxSamples` is true (the stub's key is a sandbox
+    ///   key), so pin mode shows the sandbox samples; `appName=<name>`: the config's `appName`
+    ///   (absent: left out, so the app's display name signs the replies).
     ///
     /// With the pins routes answered (`pins=1`), each pin also has the five reactions
     /// (`PUT`/`DELETE .../reactions/{reaction}` toggle the caller's, kept per pin; `thumbs_up` is
-    /// the upvote), and replies take `multipart/form-data` with up to 3 images, answered with links
+    /// the upvote), each reply takes the same five as emoji (`PUT`/`DELETE
+    /// .../replies/{replyId}/reactions/{emoji}`, kept per reply; 👍 there is an ordinary
+    /// reaction), and replies take `multipart/form-data` with up to 3 images, answered with links
     /// on `127.0.0.1` (never loaded from anywhere: nothing leaves the device). A submission's own
     /// images come back on its thread the same way.
+    /// - `buildReview=1`: App Review is on for this build (the config's `reviewBuild.capture`,
+    ///   answered only to a tester build that names itself in full, as the server does), and the
+    ///   two capture routes are answered in memory: a screen is `image_needed` until its image
+    ///   came, then `exists`; taps are `recorded`. Each stored image (already masked) is also
+    ///   written to the app's Caches folder, `pintiv-debug-build-review/`, so the sample's
+    ///   screenshots can show what left the device. Debug builds with the stub only.
+    /// - `reviewPins=1` (with `buildReview=1`): App Review's review pins.
+    ///   `GET /v1/sdk/review-build/pins` answers one of the team's pins set to Team and testers on every screen ("Alex K.", `AK`, no replies yet), to a tester build that
+    ///   names itself in full only (else `403` `not_a_tester_build` or `400`, as the server); a
+    ///   reply on it (`POST /v1/sdk/feedback/{id}/replies` with the same build headers) is the
+    ///   caller's own ("You") and is kept in memory, so the pin shows it when opened again; with
+    ///   pins off (no `pins=1`), it is refused (`403` `feature_off`), as the server does today.
+    /// - `openRequests=Settings,Profile`: the screens the team asked this build's testers to open
+    ///   (`reviewBuild.openRequests`), sent with `buildReview=1` only.
+    ///
     /// Pass nil to go back to the real network.
     @_spi(PintivDebug)
     public static func useStubNetwork(_ script: String?) {
@@ -101,6 +135,10 @@ extension Pintiv {
             network.setProjectKeyProvider { PintivStore.shared.read(\.projectKey) ?? "pk_test_stub" }
             network.setBuildKindProvider { NetworkBridge.currentBuildKind }
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
+            network.setConfigObserver { [weak network] config, scope in
+                guard let network else { return }
+                BuildReviewRecorder.configFetched(config, scope: scope, network: network, buildKind: network.buildKind)
+            }
             network.setEventSink { event in
                 guard let mapped = PintivEvent(event) else { return }
                 PintivMain.run { PintivStore.shared.emit(mapped) }
@@ -110,12 +148,16 @@ extension Pintiv {
             network.retryPolicy = policy
             if stub.appUpdatesEmail != nil { network.identify(token: StubTransport.identityToken) }
             if stub.signedIn {
+                // A session: the next reset() has something to forget.
+                network.resetMarker.markSet()
+                NetworkBridge.network.resetMarker.markSet()
                 network.sessions.save(StubTransport.sessionToken, projectKey: network.sessionScope(PintivStore.shared.read(\.projectKey) ?? "pk_test_stub"),
                                       epoch: network.sessions.epoch)
             }
             let session = FeedbackSession.shared
             session.servicesProvider = {
-                FeedbackServices(sending: network, signIn: network, clock: network.clock, pins: network, features: network)
+                FeedbackServices(sending: network, signIn: network, clock: network.clock, pins: network, features: network,
+                                 reviewPins: network)
             }
             session.immediateDecision = { network.immediateOpenDecision() }
             session.awaitedDecision = { await network.openDecision() }
@@ -124,6 +166,8 @@ extension Pintiv {
             network.setOutboxEventSink(OutboxEvents.sink)
             // `-pintivDebugOutboxClear YES`: a UI test starts with no saved report (debug only).
             if UserDefaults.standard.bool(forKey: "pintivDebugOutboxClear") { network.outbox?.removeAll() }
+            // `-pintivDebugReviewAskClear YES`: App Review's tip starts not dismissed (debug only).
+            if UserDefaults.standard.bool(forKey: "pintivDebugReviewAskClear") { ReviewAskStore.shared.clear() }
             OutboxCoordinator.shared.network = { network }
             OutboxCoordinator.shared.hasWaiting = { network.hasSavedReports }
             StubConnectivity.shared.start(offline: stub.offline)
@@ -207,8 +251,25 @@ struct StubScript: Sendable {
     var pinsBrowse = "off"
     /// The fixture pins' authors are people the app identified.
     var names = false
+    /// The first fixture pin on each screen is the person's own (`mine`, by "You"), with the
+    /// team's reply and one of their own.
+    var ownPin = false
+    /// `ownPin=2`: the person's own pin has no team reply (Edit shows).
+    var ownPinOpen = false
     /// The config's `updates` email (`via` `app`), sent to a request with the identity token.
     var appUpdatesEmail: String?
+    /// The config's `screenshotHiding`, sent as given (absent unless `hiding=` is given; the SDK
+    /// reads anything it doesn't know as `standard`).
+    var screenshotHiding: String?
+    /// `sandboxSamples=1` and `appName=…`: the sandbox samples.
+    var sandboxSamples = false
+    var appName: String?
+    /// `buildReview=1`: App Review on, its routes answered in memory.
+    var buildReview = false
+    /// `reviewPins=1`: App Review's review pins answered in memory.
+    var reviewPins = false
+    /// `openRequests=`: the screens the team asked testers to open.
+    var openRequests: [String] = []
 
     init(_ text: String) {
         for pair in text.split(separator: ";") {
@@ -282,8 +343,24 @@ struct StubScript: Sendable {
                 tourText = parts[1].isEmpty ? nil : String(parts[1].prefix(200))
             case "names":
                 names = parts[1] == "1"
+            case "ownPin":
+                ownPin = parts[1] == "1" || parts[1] == "2"
+                ownPinOpen = parts[1] == "2"
             case "appUpdates":
                 appUpdatesEmail = parts[1].isEmpty ? nil : String(parts[1].prefix(320))
+            case "sandboxSamples":
+                sandboxSamples = parts[1] == "1"
+            case "appName":
+                appName = parts[1].isEmpty ? nil : String(parts[1].prefix(200))
+            case "hiding":
+                screenshotHiding = parts[1].isEmpty ? nil : String(parts[1].prefix(40))
+            case "buildReview":
+                buildReview = parts[1] == "1"
+            case "reviewPins":
+                reviewPins = parts[1] == "1"
+            case "openRequests":
+                openRequests = parts[1].split(separator: ",").map(String.init).filter(BuildReviewKey.isValid).prefix(10)
+                    .map { $0 }
             default:
                 continue
             }
@@ -304,12 +381,18 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
     private var idempotencyKeys: [String] = []
     private let pinsStub: StubPins
     private let featuresStub: StubFeatures
+    private let buildReviewStub = StubBuildReview()
+    private let reviewPinsStub = StubReviewPins()
 
     init(script: StubScript) {
         self.script = script
-        pinsStub = StubPins(names: script.names)
+        let archive = StubArchive()
+        let pinsStub = StubPins(names: script.names, ownPin: script.ownPin, ownPinOpen: script.ownPinOpen,
+                                archive: archive)
+        self.pinsStub = pinsStub
+        archive.preview = { [weak pinsStub] id in pinsStub?.ownPreview(id) }
         featuresStub = StubFeatures(similarFails: script.similarFails, myFeedbackOff: script.myFeedbackOff,
-                                    myFeedbackExtras: script.myFeedbackExtras)
+                                    myFeedbackExtras: script.myFeedbackExtras, archive: archive)
     }
 
     /// The idempotency keys seen, in order (for the stub's own checks).
@@ -347,6 +430,15 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
                 config["branding"] = ["poweredBy": false]
             }
             config["pinsBrowse"] = ["builds": script.pinsBrowse, "testers": script.pinsBrowse]
+            if let hiding = script.screenshotHiding { config["screenshotHiding"] = hiding }
+            config["sandboxSamples"] = script.sandboxSamples
+            if let appName = script.appName { config["appName"] = appName }
+            // As the server: capture only for a tester build named in full.
+            let namesTesterBuild = ["debug", "testflight", "internal"].contains(request.headers[BuildKind.headerName] ?? "")
+                && request.headers[AppBuild.versionHeader] != nil && request.headers[AppBuild.buildHeader] != nil
+            let capture = script.buildReview && namesTesterBuild
+            config["reviewBuild"] = ["capture": capture, "maxImageEdge": 1600, "maxScreensPerBuild": 400,
+                                     "openRequests": capture ? script.openRequests : [String]()] as [String: Any]
             // As the server: the person's updates only in an answer to their identity token.
             if let email = script.appUpdatesEmail, request.headers["Authorization"] != nil {
                 config["updates"] = ["via": "app", "email": email]
@@ -360,13 +452,37 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             }
             let body = (try? JSONSerialization.data(withJSONObject: config)) ?? Data()
             return .success(HTTPResponse(status: 200, headers: json, body: body))
+        case (.post, "/v1/sdk/review-build/screens"), (.post, "/v1/sdk/review-build/taps"):
+            if StubConnectivity.shared.isOffline { return .failure(.network) }
+            guard script.buildReview else {
+                return .success(HTTPResponse(status: 403, headers: json,
+                                             body: Data(#"{"error":{"code":"review_builds_off","message":"stub"}}"#.utf8)))
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            return .success(buildReviewStub.answer(request))
         case (.post, "/v1/submissions") where StubConnectivity.shared.isOffline,
              (_, _) where StubConnectivity.shared.isOffline && StubFeatures.handles(request):
             try? await Task.sleep(nanoseconds: 300_000_000)
             return .failure(.network)
+        case (_, _) where (script.pins || !script.features.isEmpty) && StubArchive.handles(request):
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if script.pinsOff, script.features.isEmpty { return .success(StubPins.featureOff) }
+            return .success(featuresStub.archive.answer(request))
         case (_, _) where !script.features.isEmpty && StubFeatures.handles(request):
             try? await Task.sleep(nanoseconds: 150_000_000)
             return .success(featuresStub.answer(request))
+        case (.get, "/v1/sdk/review-build/pins"):
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard script.buildReview, script.reviewPins else {
+                return .success(HTTPResponse(status: 403, headers: json,
+                                             body: Data(#"{"error":{"code":"review_builds_off","message":"stub"}}"#.utf8)))
+            }
+            return .success(reviewPinsStub.pins(request))
+        case (.post, let path) where script.buildReview && script.reviewPins && reviewPinsStub.isReply(path):
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            // As the server today: a reply on someone else's item needs pins (or similar) on.
+            guard script.pins || script.features["similar"] != nil else { return .success(StubPins.featureOff) }
+            return .success(reviewPinsStub.reply(request))
         case (_, let path) where script.pins && (path == "/v1/sdk/pins" || path.hasPrefix("/v1/sdk/feedback/")):
             try? await Task.sleep(nanoseconds: 150_000_000)
             if script.pinsOff { return .success(StubPins.featureOff) }
@@ -501,10 +617,20 @@ final class StubPins: @unchecked Sendable {
     /// The identified author of the fixtures (`names=1`): the spec's own example.
     static let identifiedName = "Sam R."
 
+    /// `ownPin=1`: the first fixture pin on each screen is the person's own.
+    private let ownPin: Bool
+    /// `ownPin=2`: that pin has no team reply.
+    private let ownPinOpen: Bool
+    /// The person's archive: their archived pins are left out of the list.
+    private let archive: StubArchive?
+
     init(now: @escaping () -> Date = Date.init,
          currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0",
-         names: Bool = false) {
+         names: Bool = false, ownPin: Bool = false, ownPinOpen: Bool = false, archive: StubArchive? = nil) {
         self.names = names
+        self.ownPin = ownPin
+        self.ownPinOpen = ownPinOpen
+        self.archive = archive
         self.now = now
         self.currentVersion = currentVersion.isEmpty ? "1.0" : String(currentVersion.prefix(64))
     }
@@ -525,6 +651,17 @@ final class StubPins: @unchecked Sendable {
         case (.put, 6) where parts[4] == "reactions", (.delete, 6) where parts[4] == "reactions":
             guard let key = PinReactionKey(rawValue: parts[5]) else { return Self.badRequest }
             return react(id: parts[3], key: key, on: request.method == .put)
+        case (.delete, 4):
+            return deleteOwn(id: parts[3])
+        case (.patch, 4):
+            return editOwn(id: parts[3], request: request)
+        case (.delete, 6) where parts[4] == "replies":
+            return deleteOwnReply(id: parts[3], replyId: parts[5])
+        case (.put, 8) where parts[4] == "replies" && parts[6] == "reactions",
+             (.delete, 8) where parts[4] == "replies" && parts[6] == "reactions":
+            // Emoji only, as the server: the old keys are refused.
+            guard let key = PinReactionKey(emoji: parts[7]) else { return Self.badRequest }
+            return reactReply(id: parts[3], replyId: parts[5], key: key, on: request.method == .put)
         default:
             return Self.notFound
         }
@@ -543,7 +680,8 @@ final class StubPins: @unchecked Sendable {
         let (all, shown): ([Pin], [Pin]) = lock.pintivLocked {
             let pins = pinsLocked(screen: screen)
             let shown = pins.filter { pin in
-                (!mineOnly || pin.mine)
+                !(pin.mine && archive?.isArchived(pin.id) == true)
+                    && (!mineOnly || pin.mine)
                     && (versions.isEmpty || versions.contains(pin.version))
                     && (statuses.isEmpty || pin.statusId.map(statuses.contains) == true)
                     && (types.isEmpty || pin.type.map { types.contains($0.rawValue) } == true)
@@ -622,6 +760,92 @@ final class StubPins: @unchecked Sendable {
         }
         guard let pin else { return Self.notFound }
         return Self.ok(["reactions": reactionsJSON(pin), "upvotes": pin.upvotes, "upvoted": pin.upvoted])
+    }
+
+    /// A reaction on a reply on or off (idempotent); `404` for a reply not in the pin's thread.
+    private func reactReply(id: String, replyId: String, key: PinReactionKey, on: Bool) -> HTTPResponse {
+        let reply: PinReply? = lock.pintivLocked {
+            var changed: PinReply?
+            _ = updateLocked(id) { pin in
+                guard let index = pin.replies.firstIndex(where: { $0.id == replyId }) else { return }
+                var reactions = pin.replies[index].reactions
+                if reactions.isEmpty { reactions = PinReactionKey.allCases.map { PinReaction(key: $0) } }
+                if let at = reactions.firstIndex(where: { $0.key == key }), reactions[at].reacted != on {
+                    reactions[at].reacted = on
+                    reactions[at].count = max(0, reactions[at].count + (on ? 1 : -1))
+                }
+                pin.replies[index].reactions = reactions
+                changed = pin.replies[index]
+            }
+            return changed
+        }
+        guard let reply else { return Self.notFound }
+        return Self.ok(["reactions": Self.replyReactionsJSON(reply)])
+    }
+
+    // MARK: The person's own feedback
+
+    /// The preview of one of the person's own pins (for the archive), nil for anyone else's.
+    func ownPreview(_ id: String) -> String? {
+        lock.pintivLocked { pinLocked(id) }.flatMap { $0.mine ? DeviceInfo.prefix($0.comment, scalars: PinSummary.maxPreviewLength) : nil }
+    }
+
+    /// `DELETE /v1/sdk/feedback/{id}`: the person's own pin goes; anyone else's is `404`.
+    private func deleteOwn(id: String) -> HTTPResponse {
+        let deleted: Bool = lock.pintivLocked {
+            for (screen, pins) in screens {
+                guard let pin = pins.first(where: { $0.id == id }) else { continue }
+                guard pin.mine else { return false }
+                screens[screen] = pins.filter { $0.id != id }
+                mineOrder.removeAll { $0 == id }
+                return true
+            }
+            return false
+        }
+        return deleted ? HTTPResponse(status: 204, headers: [:], body: Data()) : Self.notFound
+    }
+
+    /// `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the person's own reply goes, unless a
+    /// team reply follows it (`409 edit_closed`).
+    private func deleteOwnReply(id: String, replyId: String) -> HTTPResponse {
+        var deleted = false
+        var closed = false
+        lock.pintivLocked {
+            _ = updateLocked(id) { pin in
+                guard let index = pin.replies.firstIndex(where: { $0.id == replyId && $0.author == .you }) else { return }
+                guard !pin.replies[(index + 1)...].contains(where: { $0.author == .team }) else {
+                    closed = true
+                    return
+                }
+                pin.replies.remove(at: index)
+                deleted = true
+            }
+        }
+        if closed { return Self.editClosed }
+        return deleted ? HTTPResponse(status: 204, headers: [:], body: Data()) : Self.notFound
+    }
+
+    /// `PATCH /v1/sdk/feedback/{id}`: the person's own comment takes the text while no team reply
+    /// is on it (`409 edit_closed` after one); anyone else's is `404`.
+    private func editOwn(id: String, request: APIRequest) -> HTTPResponse {
+        guard let body = request.body,
+              let text = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["text"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.unicodeScalars.count <= PinThread.maxCommentLength else { return Self.badRequest }
+        let editedAt = now()
+        var answer = Self.notFound
+        lock.pintivLocked {
+            _ = updateLocked(id) { pin in
+                guard pin.mine else { return }
+                guard !pin.replies.contains(where: { $0.author == .team }) else {
+                    answer = Self.editClosed
+                    return
+                }
+                pin.comment = text
+                answer = Self.ok(["id": pin.id, "comment": text, "editedAt": Self.dates.string(from: editedAt)])
+            }
+        }
+        return answer
     }
 
     // MARK: Submissions with a pin
@@ -737,9 +961,25 @@ final class StubPins: @unchecked Sendable {
                                         text: "Thanks, we're looking into it.",
                                         createdAt: current.addingTimeInterval(-age * day + 7200)))
             }
+            let own = ownPin && index == 0
+            if own && ownPinOpen {
+                // The person's own, with nothing from the team yet: one reply of theirs.
+                replies = [
+                    PinReply(id: Self.fixtureId(screen: screen, index: 300), author: .you,
+                             text: "It happens every time on the second try.", createdAt: current.addingTimeInterval(-1800)),
+                ]
+            } else if own {
+                // The person's own: the team's reply, then one of theirs.
+                replies = [
+                    PinReply(id: Self.fixtureId(screen: screen, index: 200), author: .team,
+                             text: "Thanks! We're looking into it.", createdAt: current.addingTimeInterval(-3600)),
+                    PinReply(id: Self.fixtureId(screen: screen, index: 300), author: .you,
+                             text: "It happens every time on the second try.", createdAt: current.addingTimeInterval(-1800)),
+                ]
+            }
             return Pin(id: Self.fixtureId(screen: screen, index: index + 1), screen: screen, number: index + 1, x: x, y: y,
                        statusId: status, type: type, version: versions[index], createdAt: current.addingTimeInterval(-age * day),
-                       mine: false, upvotes: upvotes, upvoted: false, comment: comment, author: .tester,
+                       mine: own, upvotes: upvotes, upvoted: false, comment: comment, author: own ? .you : .tester,
                        identifiedName: names ? Self.identifiedName : nil, anchor: nil,
                        replies: replies, reactionCounts: [.eyes: index % 3, .heart: (index + 1) % 4, .tada: index == 1 ? 2 : 0])
         }
@@ -773,12 +1013,12 @@ final class StubPins: @unchecked Sendable {
         return bylineJSON(pin.author, reply: false)
     }
 
-    /// The `byline` of a role: "You", "A tester" (a reply's: "Another tester") or "The team".
+    /// The `byline` of a role: "You", "App user" (a reply's: "Another app user") or "The team".
     static func bylineJSON(_ author: PinAuthor, reply: Bool) -> [String: Any] {
         switch author {
         case .you: return ["kind": "you", "name": "You", "initial": "Y"]
         case .team: return ["kind": "team", "name": "The team", "initial": "T"]
-        case .tester: return ["kind": "tester", "name": reply ? "Another tester" : "A tester", "initial": "A"]
+        case .tester: return ["kind": "tester", "name": reply ? "Another app user" : "App user", "initial": "A"]
         }
     }
 
@@ -798,7 +1038,8 @@ final class StubPins: @unchecked Sendable {
     private func replyJSON(_ reply: PinReply) -> [String: Any] {
         var object: [String: Any] = ["id": reply.id, "author": reply.author.rawValue, "text": reply.text,
                                      "createdAt": Self.dates.string(from: reply.createdAt ?? now()), "editedAt": NSNull(),
-                                     "byline": Self.bylineJSON(reply.author, reply: true)]
+                                     "byline": Self.bylineJSON(reply.author, reply: true),
+                                     "reactions": Self.replyReactionsJSON(reply)]
         if reply.author == .you { object["images"] = reply.images.map(Self.imageJSON) }
         return object
     }
@@ -809,6 +1050,13 @@ final class StubPins: @unchecked Sendable {
             let count = key == .thumbsUp ? pin.upvotes : pin.reactionCounts[key] ?? 0
             let reacted = key == .thumbsUp ? pin.upvoted : pin.reacted.contains(key)
             return ["reaction": key.rawValue, "emoji": key.emoji, "count": count, "reacted": reacted]
+        }
+    }
+
+    /// A reply's reactions as the server sends them: only those given, by emoji.
+    private static func replyReactionsJSON(_ reply: PinReply) -> [[String: Any]] {
+        reply.reactions.filter { $0.count > 0 }.map { reaction in
+            ["emoji": reaction.emoji, "count": reaction.count, "reacted": reaction.reacted]
         }
     }
 
@@ -859,7 +1107,114 @@ final class StubPins: @unchecked Sendable {
                                                     body: Data(#"{"error":{"code":"image_too_large","message":"stub"}}"#.utf8))
     private static let unsupported = HTTPResponse(status: 415, headers: json,
                                                   body: Data(#"{"error":{"code":"unsupported_media_type","message":"stub"}}"#.utf8))
+    /// `409 edit_closed`: the team has acted on the feedback.
+    private static let editClosed = HTTPResponse(status: 409, headers: json,
+                                                 body: Data(#"{"error":{"code":"edit_closed","message":"stub"}}"#.utf8))
     private static let badRequest = HTTPResponse(status: 400, headers: json,
                                                  body: Data(#"{"error":{"code":"invalid_request","message":"stub"}}"#.utf8))
+}
+/// `reviewPins=1`: App Review's review pins, in memory, as the server answers them (one pin of
+/// the team's on every screen; the caller's replies kept for this launch).
+final class StubReviewPins: @unchecked Sendable {
+    static let pinId = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b"
+    private let lock = NSLock()
+    private var replies: [[String: Any]] = []
+
+    private static let json = ["Content-Type": "application/json"]
+
+    func isReply(_ path: String) -> Bool { path == "/v1/sdk/feedback/\(Self.pinId)/replies" }
+
+    /// The request names a tester build in full, as the server needs.
+    private static func namesTesterBuild(_ request: APIRequest) -> Bool {
+        ["debug", "testflight", "internal"].contains(request.headers[BuildKind.headerName] ?? "")
+            && request.headers[InstallReport.platformHeader] == "ios"
+            && request.headers[AppBuild.versionHeader] != nil && request.headers[AppBuild.buildHeader] != nil
+    }
+
+    private static func error(_ status: Int, _ code: String) -> HTTPResponse {
+        HTTPResponse(status: status, headers: json, body: Data(#"{"error":{"code":"\#(code)","message":"stub"}}"#.utf8))
+    }
+
+    func pins(_ request: APIRequest) -> HTTPResponse {
+        guard Self.namesTesterBuild(request) else { return Self.error(403, "not_a_tester_build") }
+        guard request.query.contains(where: { $0.name == "screen" && BuildReviewKey.isValid($0.value) }) else {
+            return Self.error(400, "invalid_request")
+        }
+        let kept: [[String: Any]] = lock.pintivLocked { replies }
+        let pin: [String: Any] = [
+            "id": Self.pinId, "x": 0.58, "y": 0.27, "author": "team",
+            "byline": ["name": "Alex K.", "initials": "AK"],
+            "comment": "Does the total include your coupon now? Tell us here if it doesn\u{2019}t.",
+            "createdAt": ISO8601DateFormatter().string(from: Date().addingTimeInterval(-20)),
+            "replyCount": kept.count, "replies": kept,
+        ]
+        let body = (try? JSONSerialization.data(withJSONObject: ["pins": [pin]])) ?? Data()
+        return HTTPResponse(status: 200, headers: Self.json, body: body)
+    }
+
+    func reply(_ request: APIRequest) -> HTTPResponse {
+        // As the server: the pin only for the build it is in (the same headers), else 404.
+        guard Self.namesTesterBuild(request) else { return Self.error(404, "not_found") }
+        guard request.headers["Content-Type"] == "application/json", let body = request.body,
+              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let text = object["text"] as? String, !text.isEmpty else { return Self.error(400, "invalid_request") }
+        let reply: [String: Any] = [
+            "id": UUID().uuidString.lowercased(), "author": "you",
+            "byline": ["kind": "you", "name": "You", "initial": "Y"], "text": text,
+            "createdAt": ISO8601DateFormatter().string(from: Date()), "editedAt": NSNull(), "images": [Any](),
+        ]
+        lock.pintivLocked {
+            replies.append(reply)
+            if replies.count > 20 { replies.removeFirst(replies.count - 20) }
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
+        return HTTPResponse(status: 201, headers: Self.json, body: data)
+    }
+}
+
+/// `buildReview=1`: the two capture routes, in memory, as the server answers them.
+final class StubBuildReview: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Set<String> = []
+    private var taps = 0
+
+    /// Where each stored image goes (Caches, so the system may clear it; masked images only).
+    static var folder: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("pintiv-debug-build-review", isDirectory: true)
+    }
+
+    func answer(_ request: APIRequest) -> HTTPResponse {
+        let json = ["Content-Type": "application/json"]
+        if request.path.hasSuffix("/taps") {
+            let object = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let count = (object?["taps"] as? [Any])?.count ?? 0
+            lock.pintivLocked { taps += count }
+            return HTTPResponse(status: 200, headers: json, body: Data(#"{"recorded":\#(count)}"#.utf8))
+        }
+        guard let type = request.headers["Content-Type"], let range = type.range(of: "boundary="), let body = request.body else {
+            return HTTPResponse(status: 400, headers: json, body: Data(#"{"error":{"code":"invalid_request","message":"stub"}}"#.utf8))
+        }
+        let parts = Multipart.parse(body, boundary: String(type[range.upperBound...]))
+        guard let meta = parts.first(where: { $0.name == "meta" }),
+              let object = try? JSONSerialization.jsonObject(with: meta.data) as? [String: Any],
+              let key = object["screenKey"] as? String else {
+            return HTTPResponse(status: 400, headers: json, body: Data(#"{"error":{"code":"invalid_request","message":"stub"}}"#.utf8))
+        }
+        let image = parts.first(where: { $0.name == "image" })?.data
+        let status: String = lock.pintivLocked {
+            if stored.contains(key) { return "exists" }
+            guard image != nil else { return "image_needed" }
+            stored.insert(key)
+            return "stored"
+        }
+        if status == "stored", let image, let folder = Self.folder {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name = String(key.map { $0.isLetter || $0.isNumber ? $0 : "_" }.prefix(80))
+            try? image.write(to: folder.appendingPathComponent(name + ".jpg"), options: [.atomic])
+        }
+        return HTTPResponse(status: status == "stored" ? 201 : 200, headers: json,
+                            body: Data(#"{"status":"\#(status)"}"#.utf8))
+    }
 }
 #endif

@@ -78,7 +78,9 @@ package final class SystemWebAuthenticator: WebAuthenticating, @unchecked Sendab
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<Result<URL, SignInFailure>, Never>) in
             let once = ResumeOnce(continuation)
-            DispatchQueue.main.async {
+            // `self` held for this one hop to the main queue (as before); the browser's completion
+            // holds it weakly.
+            DispatchQueue.main.async { [self] in
                 let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { [weak self] callback, error in
                     self?.release(ticket: mine)
                     if let callback {

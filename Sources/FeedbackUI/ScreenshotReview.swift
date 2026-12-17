@@ -755,8 +755,9 @@ final class ReviewMaskView: UIView {
     }
 }
 
-/// The pin on the review's screenshot: brand fill with the speech bubble cut out, white edge,
-/// soft shadow; its tip on the bottom center. Decorative.
+/// The pin on the review's screenshot: brand fill with the speech bubble cut out, on a white
+/// backing with a white edge (the bubble shows white), soft shadow; its tip on the bottom
+/// center. Decorative.
 final class ReviewPinView: UIView {
     var color: UIColor = PintivTheme.defaultPrimary {
         didSet { setNeedsLayout() }
@@ -770,16 +771,25 @@ final class ReviewPinView: UIView {
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         accessibilityElementsHidden = true
-        edge.fillColor = nil
-        edge.lineWidth = 3
+        // The dropped pin's white backing: the outline filled white, with the white edge outside
+        // it, so the bubble shows white, not the screenshot.
+        edge.fillColor = UIColor.white.cgColor
+        edge.lineWidth = Self.edgeWidth * 2
         edge.lineJoin = .round
         fill.fillRule = .evenOdd
+        // Each layer casts the design's shadow, as on the dropped pin.
+        PintivPinPath.applyShadow(to: edge)
+        PintivPinPath.applyShadow(to: fill)
         layer.addSublayer(edge)
         layer.addSublayer(fill)
-        layer.shadowColor = UIColor(red: 0.016, green: 0.031, blue: 0.22, alpha: 1).cgColor
-        layer.shadowOpacity = 0.3
-        layer.shadowRadius = 2
-        layer.shadowOffset = CGSize(width: 0, height: 1)
+    }
+
+    /// The white edge outside the pin (the design's 2 pt at 32 pt tall, scaled to this pin's 25).
+    static let edgeWidth: CGFloat = 1.5
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { setNeedsLayout() }
     }
 
     @available(*, unavailable)
@@ -793,7 +803,9 @@ final class ReviewPinView: UIView {
         fill.frame = bounds
         edge.strokeColor = UIColor.white.cgColor
         edge.path = PintivPinPath.outline(in: bounds)
+        edge.shadowPath = PintivPinPath.backingShadowPath(in: bounds, edgeWidth: Self.edgeWidth)
         fill.fillColor = color.resolvedColor(with: traitCollection).cgColor
         fill.path = PintivPinPath.path(in: bounds)
+        fill.shadowPath = PintivPinPath.shadowPath(in: bounds)
     }
 }

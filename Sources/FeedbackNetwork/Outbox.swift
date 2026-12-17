@@ -5,7 +5,7 @@ import Foundation
 /// the retries were spent). It holds the request exactly as it would have been sent: the `meta`
 /// JSON as first sent, the masked JPEG (in a file beside it), its own Idempotency-Key, and whose
 /// and where it is. Never a token: whose it is is a one-way hash (`OutboxIdentity`).
-package struct OutboxItem: Codable, Sendable, Equatable {
+package struct OutboxItem: Sendable, Equatable {
     /// The file name's stem: a random UUID made when it was saved (never the key itself).
     package var id: String
     package var idempotencyKey: String
@@ -40,6 +40,24 @@ package struct OutboxItem: Codable, Sendable, Equatable {
     /// when the session's customer was known: a newer session of the same customer sends it
     /// too. Nil (signed out, unknown, or an item saved before it): only that session does.
     package var customerHash: String? = nil
+    /// The saved format's version (`OutboxItem.currentVersion` when written; nil: an item saved
+    /// before the field, version 1). Older versions are read as they are: every field added since
+    /// is optional.
+    package var version: Int? = nil
+    /// How many times a resend of it failed with a `5xx`, `408`, `401` or `429` (nil: none).
+    package var failures: Int? = nil
+    /// Not tried again before this (the backoff after those failures), across launches.
+    package var notBefore: Date? = nil
+    /// Written by the composer's send just before it went, and not (yet) a saved report: true
+    /// until that send failed and kept it. One a later flush finds still `pending` (the app ended
+    /// mid-upload) is sent like any other, but isn't counted as a saved report sent.
+    package var pending: Bool? = nil
+
+    /// The version this SDK writes. 1: 0.4.0 and before (no `version` field). 2: `version`,
+    /// `failures` and `notBefore`.
+    package static let currentVersion = 2
+    /// The item's format version (1 for an item saved before the field).
+    package var formatVersion: Int { version ?? 1 }
 
     /// The attached images' sizes, in order (empty without any).
     package var imageSizes: [Int] { imageBytes ?? [] }
@@ -48,12 +66,53 @@ package struct OutboxItem: Codable, Sendable, Equatable {
     package var hasScreenshot: Bool { screenshotBytes > 0 }
 }
 
+// The item's file: the JSON its synthesized `Codable` wrote with `JSONEncoder` (dates as
+// milliseconds since 1970, `meta` as Base64, nil fields left out), read and written by hand.
+extension OutboxItem {
+    /// The item in `data`, nil when it isn't one (a field missing or of another type).
+    package init?(storedJSON data: Data) {
+        guard var json = StoredJSONReader(data) else { return nil }
+        self.init(id: json.string("id"), idempotencyKey: json.string("idempotencyKey"),
+                  createdAt: json.millisecondsDate("createdAt"), projectKey: json.string("projectKey"),
+                  scope: json.string("scope"), apiBase: json.string("apiBase"), installId: json.string("installId"),
+                  who: json.string("who"), sessionHash: json.optionalString("sessionHash"), meta: json.data("meta"),
+                  screenshotBytes: json.int("screenshotBytes"), comment: json.string("comment"),
+                  process: json.string("process"), epoch: json.int("epoch"),
+                  imageBytes: json.optionalIntArray("imageBytes"), customerHash: json.optionalString("customerHash"),
+                  version: json.optionalInt("version"), failures: json.optionalInt("failures"),
+                  notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"))
+        if json.failed { return nil }
+    }
+
+    /// The item's file, as `init(storedJSON:)` reads it.
+    package func storedJSON() throws -> Data {
+        var object: [String: Any] = [
+            "id": id, "idempotencyKey": idempotencyKey, "createdAt": try StoredJSONWriter.millisecondsDate(createdAt),
+            "projectKey": projectKey, "scope": scope, "apiBase": apiBase, "installId": installId, "who": who,
+            "meta": meta.base64EncodedString(), "screenshotBytes": screenshotBytes, "comment": comment,
+            "process": process, "epoch": epoch,
+        ]
+        if let sessionHash { object["sessionHash"] = sessionHash }
+        if let imageBytes { object["imageBytes"] = imageBytes }
+        if let customerHash { object["customerHash"] = customerHash }
+        if let version { object["version"] = version }
+        if let failures { object["failures"] = failures }
+        if let notBefore { object["notBefore"] = try StoredJSONWriter.millisecondsDate(notBefore) }
+        if let pending { object["pending"] = pending }
+        return try StoredJSONWriter.data(object)
+    }
+}
+
 /// How a send from the composer ended.
 package enum SubmitOutcome: Sendable, Equatable {
     /// The server took it (`2xx`), with the submission's ID when the body had one.
     case sent(String?)
-    /// No connection: saved in the outbox, to send itself later.
+    /// No connection: saved in the outbox, to send itself when the connection is back.
     case saved
+    /// Online, but the server couldn't take it now (`429`, `5xx` or `408` once the retries were
+    /// spent): saved in the outbox, to send itself later (after the server's `Retry-After` for a
+    /// `429`). Never told as "back online".
+    case savedRetryLater
     /// Refused, or failed and not saved.
     case failed(APIFailure)
 }
@@ -82,9 +141,14 @@ package enum OutboxExpiry: String, Sendable, Equatable {
     case signOut
     /// The app switched API hosts.
     case hostChange
-    /// The server refused it when it was sent again (a `4xx` other than `408`, `429` or `401`),
-    /// or it could no longer be sent as it was saved (its screenshot gone).
+    /// The server refused it when it was sent again (a `4xx` other than `408`, `429` or `401`).
     case refused
+    /// Deleted unread: its file couldn't be decoded, had a name the outbox never makes, or its
+    /// screenshot or an image was gone or not the size saved.
+    case unreadable
+    /// Older than 7 days, and never sendable in that time: it was made by an identified user who
+    /// wasn't identified again on this install (another user, or none, was).
+    case userChanged
 }
 
 /// Whose a saved report is, as one-way hashes the outbox can keep (never the tokens): HMAC-SHA256
@@ -159,7 +223,8 @@ package enum OutboxImages: Equatable {
 }
 
 /// The reports waiting to be sent, on disk: `Application Support/pintiv/outbox`, excluded from
-/// backup, each file written with `completeUntilFirstUserAuthentication` protection. One
+/// backup, each file with the app's default data protection (the app's entitlement, or iOS's
+/// default, `completeUntilFirstUserAuthentication`; never forced by the SDK). One
 /// `<id>.json` (the item), with a screenshot one `<id>.jpg`, and with attached images one
 /// `<id>.<n>.img` each (n from 1, at most 3), per report. At most 10 reports or 50 MB, images
 /// counted (the oldest goes first), and 7 days each.
@@ -177,6 +242,8 @@ package final class OutboxStore: @unchecked Sendable {
     private let clock: PintivClock
     private let fileManager = FileManager()
     private let lock = NSLock()
+    /// Reports deleted unread since the last `takeDroppedUnread()` (guarded by `lock`).
+    private var droppedUnread = 0
 
     package init(directory: URL, clock: PintivClock) {
         self.directory = directory
@@ -235,6 +302,16 @@ package final class OutboxStore: @unchecked Sendable {
         }
     }
 
+    /// How many reports were deleted unread (undecodable, a name the outbox never makes, a
+    /// screenshot or image gone or of the wrong size) since the last call; counts them once.
+    package func takeDroppedUnread() -> Int {
+        lock.pintivLocked {
+            let count = droppedUnread
+            droppedUnread = 0
+            return count
+        }
+    }
+
     /// The item `id` as it is on disk now (nil when it's gone or can't be read).
     package func item(id: String) -> OutboxItem? {
         guard OutboxStore.isSafeName(id) else { return nil }
@@ -249,30 +326,29 @@ package final class OutboxStore: @unchecked Sendable {
     /// Saves `item` (with its screenshot and attached images), then keeps the outbox within 10
     /// items and 50 MB by deleting the oldest others. Returns whether it was saved, and the items
     /// deleted for room. `keeping`: items never deleted for room (the one a flush is sending).
-    /// More than 3 images, or an empty or oversized one, saves nothing.
+    /// More than 3 images, or an empty or oversized one, saves nothing. `makeRoom` false: nothing
+    /// else is deleted; when it doesn't fit beside the others, nothing is saved.
     @discardableResult
     package func add(_ item: OutboxItem, screenshot: Data?, images: [Data] = [],
-                     keeping: Set<String> = []) -> (saved: Bool, dropped: [OutboxItem]) {
+                     keeping: Set<String> = [], makeRoom: Bool = true) -> (saved: Bool, dropped: [OutboxItem]) {
         lock.pintivLocked {
             var item = item
+            item.version = OutboxItem.currentVersion
             item.screenshotBytes = screenshot?.count ?? 0
             item.imageBytes = images.isEmpty ? nil : images.map(\.count)
             guard OutboxStore.isValidImageSizes(item.imageBytes) else { return (false, []) }
             guard item.size <= OutboxStore.maxBytes, OutboxStore.isSafeName(item.id) else { return (false, []) }
             guard prepareDirectory() else { return (false, []) }
             do {
+                // The app's default data protection (no option forces one), in a folder excluded
+                // from backup.
                 if let screenshot, !screenshot.isEmpty {
-                    try screenshot.write(to: imageURL(item.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    try screenshot.write(to: imageURL(item.id), options: [.atomic])
                 }
-                // The same protection as the screenshot (and the same folder, excluded from backup).
                 for (index, image) in images.enumerated() {
-                    try image.write(to: attachmentURL(item.id, index: index + 1),
-                                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    try image.write(to: attachmentURL(item.id, index: index + 1), options: [.atomic])
                 }
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .millisecondsSince1970
-                let data = try encoder.encode(item)
-                try data.write(to: itemURL(item.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                try writeItemLocked(item)
             } catch {
                 PintivNetLog.debug("outbox: couldn't save a report")
                 removeFilesLocked(item.id)
@@ -281,6 +357,11 @@ package final class OutboxStore: @unchecked Sendable {
             // Room: the oldest others go first until it fits.
             var kept = itemsLocked()
             var dropped: [OutboxItem] = []
+            if !makeRoom {
+                let fits = kept.count <= OutboxStore.maxItems && kept.reduce(0, { $0 + $1.size }) <= OutboxStore.maxBytes
+                if !fits { removeFilesLocked(item.id) }
+                return (fits, [])
+            }
             while kept.count > OutboxStore.maxItems || kept.reduce(0, { $0 + $1.size }) > OutboxStore.maxBytes {
                 guard let oldest = kept.first(where: { $0.id != item.id && !keeping.contains($0.id) }) else { break }
                 removeFilesLocked(oldest.id)
@@ -289,6 +370,53 @@ package final class OutboxStore: @unchecked Sendable {
             }
             return (true, dropped)
         }
+    }
+
+    /// Records a failed resend of `id` on disk (its `failures` and `notBefore`), so the backoff
+    /// holds across launches. Nothing when it's gone or can't be read.
+    package func recordFailure(id: String, failures: Int, notBefore: Date) {
+        update(id: id) {
+            $0.failures = failures
+            $0.notBefore = notBefore
+        }
+    }
+
+    /// Rewrites the item `id` with `change` (its files stay). False when it's gone or can't be
+    /// read or written.
+    @discardableResult
+    package func update(id: String, _ change: (inout OutboxItem) -> Void) -> Bool {
+        guard OutboxStore.isSafeName(id) else { return false }
+        return lock.pintivLocked {
+            guard let data = try? Data(contentsOf: itemURL(id)), var item = decode(data, stem: id) else { return false }
+            change(&item)
+            item.version = OutboxItem.currentVersion
+            do {
+                try writeItemLocked(item)
+                return true
+            } catch {
+                PintivNetLog.debug("outbox: couldn't update a report")
+                return false
+            }
+        }
+    }
+
+    /// Whether the item `id`'s file is there (read or not).
+    package func exists(id: String) -> Bool {
+        guard OutboxStore.isSafeName(id) else { return false }
+        return lock.pintivLocked { fileManager.fileExists(atPath: itemURL(id).path) }
+    }
+
+    /// Whether any report waits other than `excluding`, by listing the folder only.
+    package func hasItems(excluding: Set<String>) -> Bool {
+        lock.pintivLocked {
+            guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return false }
+            return names.contains { $0.hasSuffix(".json") && !excluding.contains(String($0.dropLast(5))) }
+        }
+    }
+
+    private func writeItemLocked(_ item: OutboxItem) throws {
+        let data = try item.storedJSON()
+        try data.write(to: itemURL(item.id), options: [.atomic])
     }
 
     /// Deletes the item `id`; returns it if it was there.
@@ -373,10 +501,8 @@ package final class OutboxStore: @unchecked Sendable {
     }
 
     private func decode(_ data: Data, stem: String) -> OutboxItem? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .millisecondsSince1970
         // Sizes are checked before they are added up (a file that isn't ours can't overflow them).
-        guard data.count <= OutboxStore.maxMetaBytes * 2, let item = try? decoder.decode(OutboxItem.self, from: data),
+        guard data.count <= OutboxStore.maxMetaBytes * 2, let item = OutboxItem(storedJSON: data),
               item.id == stem, item.meta.count <= OutboxStore.maxMetaBytes,
               (0...OutboxStore.maxBytes).contains(item.screenshotBytes),
               OutboxStore.isValidImageSizes(item.imageBytes) else { return nil }
@@ -392,7 +518,9 @@ package final class OutboxStore: @unchecked Sendable {
             let stem = String(name.dropLast(5))
             let url = directory.appendingPathComponent(name)
             guard OutboxStore.isSafeName(stem) else {
+                // A name the outbox never makes: deleted unread.
                 try? fileManager.removeItem(at: url)
+                droppedUnread += 1
                 continue
             }
             guard let data = try? Data(contentsOf: url) else {
@@ -403,6 +531,7 @@ package final class OutboxStore: @unchecked Sendable {
             guard let item = decode(data, stem: stem) else {
                 // Read, but not one of ours (or cut short): it can never be sent.
                 removeFilesLocked(stem)
+                droppedUnread += 1
                 continue
             }
             if item.hasScreenshot {
@@ -411,6 +540,7 @@ package final class OutboxStore: @unchecked Sendable {
                 guard size == item.screenshotBytes else {
                     // Its screenshot is gone or cut short: it can't be sent as it was.
                     removeFilesLocked(stem)
+                    droppedUnread += 1
                     continue
                 }
             }
@@ -420,6 +550,7 @@ package final class OutboxStore: @unchecked Sendable {
             guard imagesIntact else {
                 // An image is gone or cut short: likewise.
                 removeFilesLocked(stem)
+                droppedUnread += 1
                 continue
             }
             stems.insert(stem)
@@ -449,11 +580,28 @@ package final class OutboxStore: @unchecked Sendable {
         for index in 1...APIRequests.maxImages { try? fileManager.removeItem(at: attachmentURL(id, index: index)) }
     }
 
-    /// Makes the folder (protected, and excluded from backup with its parent `pintiv` folder).
+    /// Gives the folder (and its `pintiv` parent) the protection class of the folder above them
+    /// (Application Support: the app's default), when they differ. Best effort.
+    private func inheritContainerProtection() {
+        let parent = directory.deletingLastPathComponent()
+        let container = parent.lastPathComponent == "pintiv" ? parent.deletingLastPathComponent() : parent
+        guard let wanted = (try? fileManager.attributesOfItem(atPath: container.path))?[.protectionKey] as? FileProtectionType
+        else { return }
+        for folder in [directory, parent] where folder != container {
+            let current = (try? fileManager.attributesOfItem(atPath: folder.path))?[.protectionKey] as? FileProtectionType
+            if current != wanted { try? fileManager.setAttributes([.protectionKey: wanted], ofItemAtPath: folder.path) }
+        }
+    }
+
+    /// Makes the folder (with the app's default data protection, and excluded from backup with
+    /// its parent `pintiv` folder). A folder an earlier version made with a forced class
+    /// (`completeUntilFirstUserAuthentication`, which new files would inherit) gets its container's
+    /// class instead.
     private func prepareDirectory() -> Bool {
         do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            let existed = fileManager.fileExists(atPath: directory.path)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+            if existed { inheritContainerProtection() }
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             var folder = directory

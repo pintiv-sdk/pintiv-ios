@@ -5,9 +5,17 @@ import UIKit
 
 /// pintiv's public entry point.
 ///
-/// Every member can be called from any thread. Settings are only stored: nothing runs, captures
-/// or touches the network until feedback opens (`feedback(from:placement:)`, `open()`, or the
-/// optional floating button).
+/// Every member can be called from any thread. Settings are properties (`isEnabled`,
+/// `showsFloatingButton`, `screen`, `excludedScreens`, `theme`, `context`); actions are methods.
+/// Settings are only stored: nothing captures or asks for the project's settings until feedback
+/// opens (`feedback(from:placement:)`, `open()`, or the optional floating button), with two
+/// exceptions that start without an open: `configure` starts the wait before reports saved offline
+/// in an earlier launch are sent (see `configure(projectKey:apiHost:haptics:usageAnalytics:diagnostics:)`), and the
+/// intro tour fetches the project's settings once in the background for its first tip when the app
+/// set no tour anchor (from the second visit; see `tour`). With that same wait (the app active for
+/// 3 s), "Where people get stuck" starts: with `usageAnalytics` and `isEnabled` on, the project's
+/// settings are asked for once a day in the background, and when they say `stuckSignals`, the
+/// app's taps and screens are counted (counts only) and sent once a day.
 ///
 /// **Screenshot prompt and shake.** When the project turns them on in pintiv, a banner offers
 /// feedback after the person takes a screenshot (pintiv then takes its own masked capture; it
@@ -24,12 +32,23 @@ import UIKit
 /// builds log a warning. (The `PintivSignInCallbackScheme` Info.plist key is no longer read.)
 public enum Pintiv {
 
-    /// Stores the project's publishable key and the pintiv API to send to. No work, network or
-    /// capture happens here, so it is safe to call from
-    /// `application(_:didFinishLaunchingWithOptions:)`.
+    /// Stores the project's publishable key and the pintiv API to send to, and starts sending the
+    /// reports saved offline earlier (when the connection was down), if any wait, once the app has
+    /// been active for 3 seconds or feedback opens, whichever comes first. It is safe to call from
+    /// `application(_:didFinishLaunchingWithOptions:)`: the call itself only stores settings and,
+    /// on the main queue's next turn, arms that 3-second wait. `configure` reads no saved report and
+    /// sends no request; after the wait, a look at the saved reports' folder runs off the main
+    /// thread, and a request goes out only when a report waits (and `isEnabled` is true). No
+    /// capture happens until feedback opens; the project's settings are asked for only by an open,
+    /// by the intro tour's one background fetch for an app with no tour anchor (see `tour`), and
+    /// once a day after that wait for "Where people get stuck" (with `usageAnalytics` and
+    /// `isEnabled` on).
     ///
     /// - Parameters:
-    ///   - projectKey: the project's publishable key, from a project on `apiHost`.
+    ///   - projectKey: the project's publishable key, from a project on `apiHost`. Spaces and line
+    ///     breaks around it are trimmed. Use the sandbox key (`pk_test_…`) in development builds
+    ///     and the project's live key in App Store builds: a Release build given a sandbox key
+    ///     logs a warning once per launch (never the key).
     ///   - apiHost: `.production` (`https://api.pintiv.com`, the default) or `.staging`
     ///     (`https://staging.api.pintiv.com`), for example staging for internal or TestFlight
     ///     builds and production for App Store builds (see `PintivAPIHost`). Works the same in
@@ -42,49 +61,83 @@ public enum Pintiv {
     /// `reset()`.
     ///
     /// - Parameter haptics: whether pintiv plays its few haptic moments (a pin dropping, the pin
-    ///   landing, feedback sent, …). `true` by default; they also follow the system's haptics
+    ///   landing, feedback sent, …). On unless the app passed `false`: leaving it out (nil) keeps
+    ///   what an earlier `configure` in this launch said. They also follow the system's haptics
     ///   setting by themselves.
     ///
     /// - Parameter usageAnalytics: whether the SDK sends pintiv anonymous counts of its feedback flow
-    ///   (the events `onEvent` gets, with how long each step took and where feedback was left;
-    ///   never text, screenshots, screen names or user IDs). `true` by default; pass `false` to send
-    ///   none. See "What pintiv counts" in the SDK's docs.
+    ///   (the events `onEventWithProperties` gets, with how long each step took and where feedback was left;
+    ///   never text, screenshots, screen names or user IDs), and, when the project's plan includes
+    ///   it, "Where people get stuck" (per screen name: rage taps, taps that do nothing and back and
+    ///   forth, counts only). On unless the app passed `false`:
+    ///   leaving it out (nil) keeps what an earlier `configure` in this launch said, so a second
+    ///   `configure` never turns an opt-out back on. See "What pintiv counts" in the SDK's docs.
     ///
     /// - Parameter diagnostics: whether the SDK tells pintiv when it hits an error of its own (the
     ///   SDK and iOS versions, the error's type and the part of pintiv it happened in; never a
     ///   message, nothing about the app, the device or the person), once per error (its type, the
-    ///   part of pintiv and where pintiv caught it) per launch, at most 10 a launch. `true` by default; pass `false` to send none. Either way, such an error stays
+    ///   part of pintiv and where pintiv caught it) per launch, at most 10 a launch. On unless the
+    ///   app passed `false` (nil keeps an earlier `configure`'s choice); pass `false` to send none. Either way, such an error stays
     ///   inside pintiv: whatever pintiv shows closes and the floating button hides until the next
     ///   launch, instead of the app breaking. See "When pintiv itself hits an error" in the SDK's
     ///   docs.
-    public static func configure(projectKey: String, apiHost: PintivAPIHost = .production, haptics: Bool = true,
-                                 usageAnalytics: Bool = true, diagnostics: Bool = true) {
-        PintivFailSafe.setDiagnostics(diagnostics)
+    public static func configure(projectKey: String, apiHost: PintivAPIHost = .production, haptics: Bool? = nil,
+                                 usageAnalytics: Bool? = nil, diagnostics: Bool? = nil) {
+        // First, so an error inside configure itself already follows an explicit choice.
+        if let diagnostics { PintivFailSafe.setDiagnostics(diagnostics) }
         PintivFailSafe.run(.start) {
             configureGuarded(projectKey: projectKey, apiHost: apiHost, haptics: haptics, usageAnalytics: usageAnalytics,
                              diagnostics: diagnostics)
         }
     }
 
-    private static func configureGuarded(projectKey: String, apiHost: PintivAPIHost, haptics: Bool,
-                                         usageAnalytics: Bool, diagnostics: Bool) {
+    /// One `configure` at a time: two calls on different threads each see the other's whole
+    /// change, so they agree on whether the project or host changed (and only one drops the old
+    /// project's usage events and thumbnails).
+    private static let configureLock = NSLock()
+    /// For tests: how many configures (after the first) dropped the old project's usage events,
+    /// and how many found the project or host switched. Guarded by `configureLock`.
+    static var configureUsageDropsForTests = 0
+    static var configureSwitchesForTests = 0
+
+    private static func configureGuarded(projectKey: String, apiHost: PintivAPIHost, haptics: Bool?,
+                                         usageAnalytics: Bool?, diagnostics: Bool?) {
         let key = PintivLimits.clampedKey(projectKey)
-        var switched = false
-        // Another project or host: the usage events waiting were the old one's, and go before the
-        // new key is stored (a send then never carries them with it).
-        let before = PintivStore.shared.snapshot
-        if before.projectKey != nil, before.projectKey != key || before.apiHost != apiHost {
-            UsageAnalytics.projectChanged()
+        ProjectKeyCheck.warnIfSandboxKeyInRelease(key)
+        let (switched, _): (Bool, Bool) = configureLock.pintivLocked {
+            // Another project or host: the usage events waiting were the old one's, and go before
+            // the new key is stored (a send then never carries them with it).
+            let before = PintivStore.shared.snapshot
+            if before.projectKey != nil, before.projectKey != key || before.apiHost != apiHost {
+                UsageAnalytics.projectChanged()
+                configureUsageDropsForTests += 1
+            }
+            var switched = false
+            var diagnosticsOn = true
+            PintivStore.shared.update {
+                switched = $0.projectKey != key || $0.apiHost != apiHost
+                $0.projectKey = key
+                $0.apiHost = apiHost
+                // Left out: what an earlier configure said stays (true until one said false).
+                if let haptics { $0.haptics = haptics }
+                if let usageAnalytics { $0.usageAnalytics = usageAnalytics }
+                if let diagnostics { $0.diagnostics = diagnostics }
+                diagnosticsOn = $0.diagnostics
+            }
+            if switched, before.projectKey != nil { configureSwitchesForTests += 1 }
+            // Applied in the same order as stored: a concurrent configure can't leave the error
+            // reports or usage counts on after the app's opt-out.
+            PintivFailSafe.setDiagnostics(diagnosticsOn)
+            UsageAnalytics.settingsChanged()
+            // "Where people get stuck": off (its unsent counts dropped) when usage counts are, or
+            // for another project or API; otherwise nothing until the saved reports' look.
+            let stuckProjectChanged = switched && before.projectKey != nil
+            PintivFailSafe.onMain(.other) {
+                if stuckProjectChanged { StuckSignalsCoordinator.shared.projectChanged() }
+                StuckSignalsCoordinator.shared.settingsChanged()
+            }
+            return (switched, diagnosticsOn)
         }
-        PintivStore.shared.update {
-            switched = $0.projectKey != key || $0.apiHost != apiHost
-            $0.projectKey = key
-            $0.apiHost = apiHost
-            $0.haptics = haptics
-            $0.usageAnalytics = usageAnalytics
-            $0.diagnostics = diagnostics
-        }
-        UsageAnalytics.settingsChanged()
         // Another project or host: the old one's thumbnails go, even with My feedback closed.
         if switched { PintivFailSafe.onMain(.start) { MyFeedbackThumbnails.shared.clear(); MyFeedbackThumbnails.pinImages.clear() } }
         // The screenshot prompt and shake listen from here: one observer and a one-time hook,
@@ -94,8 +147,10 @@ public enum Pintiv {
         // counted as a visit (no network; see `TourCoordinator`). On the main queue's next turn,
         // so configure itself only stores settings.
         DispatchQueue.main.async { PintivFailSafe.onMain(.start) { TourCoordinator.shared.start() } }
-        // Reports saved offline: on the main queue's next turn, a look at the outbox's folder off
-        // the main thread, and a send only when something waits (see `OutboxCoordinator`).
+        // Reports saved offline: never looked for at launch. On the main queue's
+        // next turn only a wait is armed (two notification observers and, with the app already
+        // active, a 3 s timer); the folder is looked at, off the main thread, once the app has been
+        // active 3 s or feedback opens (see `OutboxLaunchGate`).
         DispatchQueue.main.async { PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.start() } }
         // A floating button shown before `configure` had no project to take kept Branding from: it
         // takes it now, on the main queue's next turn (once the host below is applied). Nothing
@@ -135,12 +190,30 @@ public enum Pintiv {
     }
 
     private static func setEnabled(_ newValue: Bool) {
-        PintivStore.shared.update { $0.isEnabled = newValue }
+        var wasOn = true
+        var configured = false
+        PintivStore.shared.update {
+            wasOn = $0.isEnabled
+            configured = $0.projectKey != nil
+            $0.isEnabled = newValue
+        }
+        // Saved reports upload only while it's on (an app turns it off to withdraw consent): a
+        // flush checks it before each report; turned on again (only then, once configured, and
+        // once the launch gate is open), what waits is sent.
+        if newValue, !wasOn, configured {
+            PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.flushIfWaiting() }
+        }
         // Off: the usage events waiting are dropped, and none are queued until it's on again.
         UsageAnalytics.settingsChanged()
+        // Off: "Where people get stuck" stops and drops its unsent counts (on again: from the next look).
+        PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.settingsChanged() }
         PintivFailSafe.onMain(.start) {
-            // Turned off: the chooser, its Safari view or its pin go too.
-            if !newValue { EntryCoordinator.shared.tearDown() }
+            // Turned off: the chooser, its Safari view or its pin go too, and App Review stops
+            // (it starts again only with a later config).
+            if !newValue {
+                EntryCoordinator.shared.tearDown()
+                BuildReviewRecorder.shared.stop()
+            }
             // Off: no screenshot banner or shake either (the banner goes).
             FeedbackTriggers.shared.refresh()
             FloatingButtonController.shared.refresh()
@@ -159,46 +232,107 @@ public enum Pintiv {
         }
     }
 
-    /// Names the screen on show, for excluding screens.
-    /// Pass nil when no named screen is on show. Names are cut to 100 characters.
-    public static func setScreen(_ name: String?) {
-        PintivFailSafe.run(.start) {
-            PintivStore.shared.update { $0.screen = name.map(PintivLimits.clampedScreenName) }
-            PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
+    /// The name of the screen on show (nil when no named screen is on show; the default). The
+    /// name is sent with the feedback left on that screen as its screen ID (`screenId`), so the
+    /// app's team can filter by it, and pins are kept per screen by it. It is also what
+    /// `excludedScreens` and the project's excluded screen IDs are matched against. Without a
+    /// name, the screen ID is the view controller's class name. Names are cut to 100 characters.
+    /// Never put a user's name, email or ID in one.
+    public static var screen: String? {
+        get { PintivFailSafe.value(.start, fallback: nil) { PintivStore.shared.read(\.screen) } }
+        set {
+            PintivFailSafe.run(.start) {
+                PintivStore.shared.update { $0.screen = newValue.map(PintivLimits.clampedScreenName) }
+                PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
+                // "Where people get stuck" sees the move (nothing while it doesn't count).
+                PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.screenNamed() }
+            }
         }
     }
 
-    /// Screens where pintiv never takes a screenshot: feedback opened on one goes straight to the
-    /// text-only sheet, and the floating button hides there. Replaces the previous list. At most
-    /// 100 names are kept (the last ones given); names are cut to 100 characters.
-    public static func excludeScreens(_ names: [String]) {
-        PintivFailSafe.run(.start) {
-            let kept = Set(names.suffix(PintivLimits.maxExcludedScreens).map(PintivLimits.clampedScreenName))
-            PintivStore.shared.update { $0.excludedScreens = kept }
-            PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
+    /// Screens where pintiv never takes a screenshot (matched against `screen`): feedback opened
+    /// on one goes straight to the text-only sheet, and the floating button hides there. Empty by
+    /// default. Setting it replaces the previous list. At most 100 names are kept (the last ones
+    /// given); names are cut to 100 characters, and a name given twice is kept once (reading the
+    /// list back gives the kept names, in the order first given).
+    public static var excludedScreens: [String] {
+        get { PintivFailSafe.value(.start, fallback: []) { PintivStore.shared.read(\.excludedScreenList) } }
+        set {
+            PintivFailSafe.run(.start) {
+                let kept = PintivLimits.keptExcludedScreens(newValue)
+                PintivStore.shared.update {
+                    $0.excludedScreenList = kept
+                    $0.excludedScreens = Set(kept)
+                }
+                PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
+            }
         }
     }
 
-    /// Sets the colors of pintiv's UI. Takes effect the next time feedback opens.
-    public static func setTheme(_ theme: PintivTheme) {
-        PintivFailSafe.run(.start) {
-            PintivStore.shared.update { $0.theme = theme }
-            PintivFailSafe.onMain(.button) { FloatingButtonController.shared.applyTheme() }
+    /// The colors of pintiv's UI (`PintivTheme.default` until set). A change takes effect the next
+    /// time feedback opens; the floating button takes it at once.
+    public static var theme: PintivTheme {
+        get { PintivFailSafe.value(.start, fallback: .default) { PintivStore.shared.read(\.theme) } }
+        set {
+            PintivFailSafe.run(.start) {
+                PintivStore.shared.update { $0.theme = newValue }
+                PintivFailSafe.onMain(.button) { FloatingButtonController.shared.applyTheme() }
+            }
         }
     }
 
-    /// Sets the handler for pintiv's events (counts only: they carry no personal data). Replaces
-    /// the previous handler; pass nil to remove it. Called on the main thread.
-    public static func onEvent(_ handler: (@MainActor (PintivEvent) -> Void)?) {
-        PintivFailSafe.run(.start) { PintivStore.shared.setEventHandler(handler) }
+    /// Context about the app's state, as string keys and values (for example a plan or a feature
+    /// flag). Empty by default. Setting it replaces the previous context. Sent with each
+    /// submission (`meta.context`) and shown to the app's team with the feedback. A pair with an
+    /// empty key, a key or value over 100 characters (Unicode code points) or a NUL character is
+    /// dropped, and at most 20 pairs are kept (the first keys in sorted order); silently, never an
+    /// error. Reading it gives the pairs kept. Kept in memory only, and cleared by `reset()`. Put
+    /// no secrets or personal data in it.
+    public static var context: [String: String] {
+        get { PintivFailSafe.value(.identity, fallback: [:]) { NetworkBridge.network.currentContext } }
+        set { PintivFailSafe.run(.identity) { NetworkBridge.network.setContext(newValue) } }
     }
 
-    /// Sets a second handler for pintiv's events, called with each event's properties (counts
-    /// only, see `PintivEventProperties`; empty for events that have none). Every event goes to
-    /// it, right after the `onEvent(_:)` handler, which is unchanged. Replaces the previous
-    /// handler; pass nil to remove it. Called on the main thread.
+    /// Sets the handler for pintiv's events, called with each event and its properties (counts
+    /// only: no screenshot, text, user or device data; see `PintivEventProperties`, empty for
+    /// events that have none). Replaces the previous handler; pass nil to remove it. Called on the
+    /// main thread. The one event hook: it gets every event `onEvent(_:)` got.
     public static func onEventWithProperties(_ handler: (@MainActor (PintivEvent, PintivEventProperties) -> Void)?) {
         PintivFailSafe.run(.start) { PintivStore.shared.setEventPropertiesHandler(handler) }
+    }
+
+    // MARK: Deprecated (kept for 0.x; removed at 1.0)
+
+    /// Deprecated: set `Pintiv.screen`.
+    @available(*, deprecated, message: "Set Pintiv.screen instead.")
+    public static func setScreen(_ name: String?) {
+        screen = name
+    }
+
+    /// Deprecated: set `Pintiv.excludedScreens`.
+    @available(*, deprecated, message: "Set Pintiv.excludedScreens instead.")
+    public static func excludeScreens(_ names: [String]) {
+        excludedScreens = names
+    }
+
+    /// Deprecated: set `Pintiv.theme`.
+    @available(*, deprecated, message: "Set Pintiv.theme instead.")
+    public static func setTheme(_ theme: PintivTheme) {
+        self.theme = theme
+    }
+
+    /// Deprecated: set `Pintiv.context`.
+    @available(*, deprecated, message: "Set Pintiv.context instead.")
+    public static func setContext(_ context: [String: String]) {
+        self.context = context
+    }
+
+    /// Deprecated: use `onEventWithProperties(_:)`, whose handler gets the same events with their
+    /// properties. Still works in 0.x: the handler set here gets each event, just before the
+    /// `onEventWithProperties(_:)` handler. Replaces the previous handler; pass nil to remove it.
+    @available(*, deprecated, message: "Use Pintiv.onEventWithProperties(_:); its handler gets the same events, with their properties.")
+    public static func onEvent(_ handler: (@MainActor (PintivEvent) -> Void)?) {
+        PintivFailSafe.run(.start) { PintivStore.shared.setEventHandler(handler) }
     }
 
     /// The one call for every Send feedback button in the app: what it does is set in pintiv's
@@ -221,7 +355,7 @@ public enum Pintiv {
     ///   settings" (`out`): pintiv's pin follows them to the screen they want, and they tap it
     ///   there (as `pointOut(from:)`).
     /// - **Ask first:** a short sheet first: "Point at the app" then does what "where" says, and,
-    ///   when the project has one, "Open your ideas board" opens the ideas board.
+    ///   when the project has one, "Explore ideas" opens the ideas board.
     ///
     /// The first open with a placement name and the project's production key (never a sandbox
     /// key) lists the button in the dashboard: the config request the open makes anyway carries
@@ -323,6 +457,35 @@ public enum Pintiv {
         }
     }
 
+    /// Prepares a web view's pages for screenshots from their first load: call it when the app
+    /// creates the `WKWebView` (before it loads a page). Pass the web view itself; anything else is
+    /// ignored.
+    ///
+    /// pintiv covers the password and one-time-code inputs of a web page it doesn't cover whole (at
+    /// Hide nothing, or a web view opted out with `pintivMasked = false`), asking the page for them
+    /// before each screenshot. Fields inside a closed shadow root can't be found by any script that
+    /// comes later, so pintiv adds a small script to the web view's `WKUserContentController` that
+    /// runs at the start of each page, in the page's own world, and keeps the closed shadow roots
+    /// the page makes. Without this call pintiv adds it when feedback first opens in a launch, so
+    /// only pages loaded after that have it; in a page loaded before, a custom element with a box
+    /// and no open shadow root covers the whole web view (an element that isn't a custom element,
+    /// such as a `div`, with a closed shadow root isn't seen).
+    ///
+    /// The script changes nothing on the page and sends nothing; the pages run it whether or not
+    /// feedback opens. Web views that share a `WKUserContentController` get it once. If the app
+    /// later removes its user scripts (as react-native-webview does when its props change), pintiv
+    /// adds it again before the next screenshot, for the pages loaded after that. Callable from any
+    /// thread (the work is done on the main thread). Never throws.
+    public static func prepareWebView(_ webView: UIView) {
+        PintivFailSafe.run(.capture) {
+            let view = WeakView(webView)
+            PintivFailSafe.onMain(.capture) {
+                guard let webView = view.view else { return }
+                ShadowRootWatch.install(in: webView)
+            }
+        }
+    }
+
     /// Holds the app's button weakly until the main thread reads its frame.
     private final class WeakView: @unchecked Sendable {
         weak var view: UIView?
@@ -340,29 +503,64 @@ public enum Pintiv {
             PintivFailSafe.onMain(.identity) {
                 NotificationCenter.default.post(name: ComposerModel.identityChanged, object: nil)
             }
+            // Reports this person saved earlier (for example in an earlier launch, before the app
+            // identified them again) can go now, once the launch gate is open (before, its look
+            // covers them).
+            PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.flushIfWaiting() }
         }
     }
 
-    /// Context about the app's state, as string keys and values (for example a plan or a feature
-    /// flag). Replaces the previous context. Sent with each submission (`meta.context`) and shown
-    /// to the app's team with the feedback. A pair with an empty key, a key or value over 100
-    /// characters (Unicode code points) or a NUL character is dropped, and at most 20 pairs are
-    /// kept (the first keys in sorted order); silently, never an error. Kept in memory only.
-    /// Put no secrets or personal data in it.
-    public static func setContext(_ context: [String: String]) {
-        PintivFailSafe.run(.identity) { NetworkBridge.network.identity.setContext(context) }
-    }
-
     /// Forgets the user: clears the identity token, the context, the end-user session (also
-    /// revoked on pintiv's side) and any unsent draft, and gives the installation a new random
+    /// revoked on pintiv's side) and any unsent draft, closes feedback, clears My feedback and
+    /// its thumbnails, starts the intro tour over, and gives the installation a new random
     /// install ID for the host in use (the old one is discarded), so the next user's feedback
-    /// can't be linked to this user's. Each host (`apiHost`) has its own install ID; another
-    /// host's isn't changed. Call it when the user signs out of the app.
+    /// can't be linked to this user's. Each host (`apiHost`) has its own install ID; every other
+    /// host's is forgotten too (a host used again gets a new one). Call it when the user signs out
+    /// of the app.
+    ///
+    /// It never deletes the reports saved to send later. Each keeps the identity and install ID
+    /// it was saved under and still sends as its sender: an anonymous one anonymously, an
+    /// identified one when that user is identified again (or it expires at 7 days with
+    /// `userChanged`), a session one with that person's session or signed out of pintiv. None is
+    /// listed to the next person. A send under way when `reset()` runs, or a comment still in its
+    /// Undo seconds, keeps its report as a saved report of its sender. To withdraw consent, set `isEnabled = false`.
+    ///
+    /// It does nothing only when there is nothing to forget: no identity token, non-empty context
+    /// or pintiv sign-in was set since the last `reset()`, and this install sent or saved no
+    /// feedback since then (a submission, a pin reply, a reaction, an upvote or a draft started),
+    /// in this launch or an earlier one, and feedback isn't open. So a signed-out app that calls
+    /// it at every launch keeps its install ID. The first call on an install, or after upgrading, always forgets
+    /// everything.
     public static func reset() {
         PintivFailSafe.run(.identity) { resetGuarded() }
     }
 
+    /// Whether `reset()` has anything to forget (see `reset()`).
+    static var resetHasSomethingToForget: Bool {
+        var something = NetworkBridge.network.hasSomethingToForget
+        // Feedback open (a draft, a screenshot of this person's screen): it closes.
+        if !something, Thread.isMainThread {
+            something = MainActor.assumeIsolated { FeedbackSession.shared.isOpen }
+        }
+        #if DEBUG
+        // The debug stub's own network (the samples' signed-in stub) counts too.
+        if !something, Thread.isMainThread {
+            something = MainActor.assumeIsolated { OutboxCoordinator.shared.network().hasSomethingToForget }
+        }
+        #endif
+        return something
+    }
+
     private static func resetGuarded() {
+        // App Review's screens are deleted whatever else there is to forget: its recording
+        // doesn't mark the install as having something to forget.
+        PintivFailSafe.onMain(.identity) { BuildReviewRecorder.shared.reset() }
+        // App Review's tip: "Got it" is forgotten for every build.
+        PintivFailSafe.onMain(.identity) { ReviewAskStore.shared.clear() }
+        guard resetHasSomethingToForget else {
+            PintivUILog.debug("reset: nothing set since the last reset; nothing to forget")
+            return
+        }
         // Each step guarded on its own: one that fails never keeps the user from being forgotten.
         // The usage events waiting go first, before the install ID changes.
         PintivFailSafe.run(.identity) { UsageAnalytics.reset() }
@@ -393,7 +591,7 @@ public enum Pintiv {
     /// The intro tour, built in: tips in pintiv's dark bubble that show once per
     /// install, each counted (`tourTipShown`, `tourTipDone`, `tourSkipped`), never its text.
     /// `Pintiv.tour.anchor(_:)` gives the app's own Send feedback row for the first tip;
-    /// `Pintiv.tour.show()` shows the pin mode tips again. The project's `tour` setting turns
+    /// `Pintiv.tour.resetPinModeTips()` shows the pin mode tips again the next time pin mode opens. The project's `tour` setting turns
     /// them off. `reset()` starts the tour over.
     public static var tour: PintivTour { PintivTour() }
 
@@ -420,7 +618,7 @@ public enum Pintiv {
 }
 
 /// Connects FeedbackNetwork to the public API: the project key and the API host come from
-/// `configure`, and its events go to the host's `onEvent` handler on the main thread.
+/// `configure`, and its events go to the host's event handlers on the main thread.
 enum NetworkBridge {
     /// Whether this process runs XCTest's unit tests: then the live config requests (an open's
     /// fresh config, the foreground's) are left to the tests' own seams.
@@ -432,6 +630,13 @@ enum NetworkBridge {
         network.setBuildKindProvider { currentBuildKind }
         network.setEventSink(eventSink)
         network.setOutboxEventSink(OutboxEvents.sink)
+        // Saved reports upload only while the app has pintiv on (`isEnabled`).
+        network.setUploadsAllowedProvider { PintivStore.shared.read(\.isEnabled) }
+        // App Review: a config fetched in this launch saying so starts it (never at launch).
+        network.setConfigObserver { [weak network] config, scope in
+            guard let network else { return }
+            BuildReviewRecorder.configFetched(config, scope: scope, network: network, buildKind: network.buildKind)
+        }
         loadState.pintivLocked {
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
             loadState.isLoaded = true
@@ -495,8 +700,12 @@ enum NetworkBridge {
 public enum PintivEvent: String, Sendable, CaseIterable {
     /// The overlay opened (with a screenshot or text-only).
     case opened
-    /// A pin was placed on the screenshot (moving it doesn't count again).
+    /// A pin was placed on the screenshot (moving it doesn't count again, nor does dropping it
+    /// again after the field was swiped down: that's `pinRedropped`).
     case pinPlaced
+    /// The field was swiped down and the unsent pin dropped somewhere else, its text, images and
+    /// drawing kept (property: `via`: `swipe_down`).
+    case pinRedropped
     /// The user cancelled; the overlay closed and the screenshot was freed.
     case cancelled
     /// A submission reached pintiv (the server answered with success).
@@ -557,19 +766,23 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case pinOpened
     /// ‹ or › stepped to another pin.
     case pinsStepped
-    /// A pin was upvoted.
+    /// A pin was upvoted (property: `from`: `box`, the thread's upvote box, or `picker`, 👍 in
+    /// its reactions).
     case pinUpvoted
-    /// A pin's upvote was taken back.
+    /// A pin's upvote was taken back (property: `from`, as `pinUpvoted`).
     case pinUnupvoted
     /// A reply was sent in a pin's thread (the server answered with success).
     case pinReplySent
     /// Mine | All was switched (property: `scope`).
     case pinsScopeChanged
-    /// The filters were applied ("Show N pins"; property: `count`, as the filter button's badge).
+    /// The filters were applied ("Show N pins"; properties: `count`, as the filter button's
+    /// badge, and `filters`, which of them differ from their defaults).
     case pinsFiltersApplied
-    /// The drawing tools opened in pin mode (the pencil).
+    /// The filter button opened the filters sheet.
+    case pinsFiltersOpened
+    /// The drawing tools opened: the field's Draw (the keyboard drops).
     case toolboxOpened
-    /// The drawing tools folded back to the pencil (×); the drawings stay.
+    /// The drawing tools closed with Done, back to the field; the drawings stay.
     case toolboxClosed
     /// A drawing mark was finished (property: `tool`: `arrow`, `box`, `pen`, `highlight` or `hide`).
     case drawToolUsed
@@ -622,8 +835,11 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// A report saved offline was discarded from My feedback.
     case savedReportDiscarded
     /// A report saved offline was deleted unsent, once per report (property: `reason`: `age`
-    /// (7 days), `limit` (10 reports or 50 MB: the oldest went), `signOut` (`reset()` or signing
-    /// out), `hostChange` or `refused` (the server refused it for good)).
+    /// (7 days), `limit` (10 reports or 50 MB: the oldest went), `signOut` (no longer sent by
+    /// iOS: neither `reset()` nor signing out deletes saved reports), `hostChange`, `refused` (the server refused it for good), `unreadable` (deleted
+    /// unread: its file couldn't be decoded, or its screenshot or an image was gone or the wrong
+    /// size) or `userChanged` (7 days old, never sendable: made by an identified user, or under a
+    /// token without a `sub`, who wasn't identified again)).
     case savedReportExpired
     /// The comment field (the dock) opened for a new comment: after a pin, after the drawing's
     /// Next, or text only.
@@ -633,14 +849,26 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case commentSent
     /// Undo on the "Sent" toast took the comment back.
     case commentUndone
-    /// The author edited their comment or reply. iOS has no edit yet: never sent for now.
+    /// The author edited their feedback (the thread's ⋯ › Edit, then Save), once the server took
+    /// it.
     case commentEdited
-    /// The author deleted their comment or reply. iOS has no delete yet: never sent for now.
+    /// The author deleted their own feedback or reply (the thread's ⋯ › Delete), once the server
+    /// took it.
     case commentDeleted
-    /// A reaction was added in a pin's thread, once the server took it (property: `emoji`;
-    /// 👍 is the upvote and also sends `pinUpvoted`).
+    /// The person archived their own feedback (the thread's ⋯ › Archive), once the server took
+    /// it: hidden for them only (property: `from`: `menu`). Also in pintiv's usage counts
+    /// (`sdk_feedback_archived`, with `from` only).
+    case feedbackArchived
+    /// The person put their archived feedback back, once the server took it (property: `from`:
+    /// `toast`, the "Archived" toast's Undo, or `my_feedback`, Restore in My feedback ›
+    /// Archived). Also in pintiv's usage counts (`sdk_feedback_restored`, with `from` only).
+    case feedbackRestored
+    /// A reaction was added in a pin's thread, once the server took it (properties: `emoji` and
+    /// `target`: `feedback`, `reply` or `team_reply`). The feedback's upvote (its box, or 👍 in
+    /// its reactions) sends `pinUpvoted` instead; 👍 on a reply is an ordinary reaction.
     case reactionAdded
-    /// A reaction was taken back in a pin's thread (property: `emoji`).
+    /// A reaction was taken back in a pin's thread (properties: `emoji` and `target`, as
+    /// `reactionAdded`). Taking back the feedback's upvote sends `pinUnupvoted` instead.
     case reactionRemoved
     /// A pin's thread opened (property: `from`: `pin_mode`).
     case threadOpened
@@ -664,6 +892,38 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// and `via`: `app` when the app's identity covers the person (the Updates popover and
     /// switch); `pintiv` when pintiv's own sign-in turned them on). Never the email or a name.
     case updatesToggled
+    /// A web view in the screenshot was covered whole because its page couldn't be read for its
+    /// password and one-time-code fields (a web view pintiv asks: every one at Hide nothing, an
+    /// opted-out one at the other levels). At most one per web view per screenshot. Property:
+    /// `reason`: `timeout` (no answer in 150 ms), `script_error`, `js_off` (JavaScript off in the
+    /// web view's configuration: its preferences or its default page preferences), `loading`, `zoom` (`pageZoom` set), `frame` (a frame pintiv can't read),
+    /// `closed_root` (a form-associated custom element without an open shadow root) or
+    /// `no_root_watch` (a document pintiv read had no shadow root watch, the page script that
+    /// records closed shadow roots, and held a custom element with a box and no open shadow root;
+    /// for example the page loaded before feedback first opened and the app didn't call
+    /// `Pintiv.prepareWebView(_:)` for the web view). Never a URL or anything from the page.
+    case webViewCoveredWhole
+    /// The sandbox samples showed in pin mode: 3 sample pins, on screen only, while the project
+    /// uses a sandbox key (`pk_test_`) and has no test report yet.
+    case sandboxSamplesShown
+    /// A sandbox sample's thread opened (property: `sample`, 1 to 3).
+    case sandboxSampleOpened
+    /// The sample reply showed on the person's own feedback after Send (on screen only).
+    case sandboxSampleReplyShown
+    /// App Review (tester builds only): a screen's masked image was saved for this build, so
+    /// the team can click through it in pintiv's web app. Never the image, its text or the
+    /// screen's name.
+    case buildReviewCaptureSaved
+    /// App Review: a screen wasn't saved (property: `reason`: `lowData`, `excludedScreen`,
+    /// `captureFailed`, `screenChanged`, `limit` or `refused`).
+    case buildReviewCaptureSkipped
+    /// App Review (tester builds only): a review pin's thread opened in pin mode. Never the pin,
+    /// its text or anyone's name.
+    case buildReviewTeamPinOpened
+    /// App Review: the tip "Your team asked you to open …" showed in pin mode. Never the screen.
+    case buildReviewAskShown
+    /// App Review: the tip was dismissed ("Got it").
+    case buildReviewAskDismissed
 
     init?(_ event: NetworkEvent) {
         switch event {
@@ -714,7 +974,11 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// `savedReportSent`: the seconds the report waited on the device before it was sent.
     public let waitSeconds: Int?
     /// `savedReportExpired`: why the saved reports were deleted (`age`, `limit`, `signOut`,
-    /// `hostChange` or `refused`).
+    /// `hostChange`, `refused`, `unreadable` or `userChanged`). `buildReviewCaptureSkipped`: why
+    /// the screen wasn't saved (`lowData`, `excludedScreen`, `captureFailed`, `screenChanged`,
+    /// `limit` or `refused`). `webViewCoveredWhole`: why the web view was covered whole
+    /// (`timeout`, `script_error`, `js_off`, `loading`, `zoom`, `frame`, `closed_root` or
+    /// `no_root_watch`).
     public let reason: String?
     /// `commentSent`: the comment's length in characters as a bucket (`1-19`, `20-49`, `50-99`,
     /// `100-199` or `200+`), never the text.
@@ -731,19 +995,30 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// `reactionAdded` and `reactionRemoved`: the reaction (`thumbs_up`, `eyes`, `heart`, `tada`
     /// or `joy`).
     public let emoji: String?
-    /// `threadOpened`: `pin_mode`.
+    /// `threadOpened`: `pin_mode`. `feedbackArchived`: `menu`. `feedbackRestored`: `toast` or
+    /// `my_feedback`. `pinUpvoted` and `pinUnupvoted`: `box` (the thread's upvote box) or `picker`
+    /// (👍 in its reactions).
     public let from: String?
     /// `imageAttached`: how the images came (`picker` on iOS).
     public let source: String?
     /// `screenshotRemoveCancelled`: `keep` or `hide_part`. `updatesToggled`: `app` (the app's
-    /// identity covers the person's updates) or `pintiv` (pintiv's own sign-in).
+    /// identity covers the person's updates) or `pintiv` (pintiv's own sign-in). `pinRedropped`:
+    /// `swipe_down`.
     public let via: String?
+    /// `pinsFiltersApplied`: the filters that differ from their defaults, by name, in this order:
+    /// `show` (Mine), `appVersion`, `when`, `status`, `type`. Never a version, a status or text.
+    public let filters: [String]?
     /// `updatesToggled`: whether update emails are now on for the feedback being written.
     public let on: Bool?
+    /// `reactionAdded` and `reactionRemoved`: what was reacted to: `feedback`, `reply` or
+    /// `team_reply`. In pintiv's usage counts as `on`.
+    public let target: String?
     /// `placement_named`, on the open's events (`opened`, `chooserShown` and `pickScreenShown`):
     /// whether the open came from `Pintiv.feedback(from:placement:)` with a valid placement name.
     /// Never the name. For the app's handlers only: pintiv's anonymous usage counts don't carry it.
     public let placementNamed: Bool?
+    /// `sandboxSampleOpened`: which sandbox sample opened (1 to 3).
+    public let sample: Int?
 
     /// No properties.
     public static let none = PintivEventProperties()
@@ -753,8 +1028,12 @@ public struct PintivEventProperties: Sendable, Equatable {
          entry: String? = nil, haptics: Bool? = nil, tip: String? = nil, waitSeconds: Int? = nil,
          reason: String? = nil, charsBucket: String? = nil, screenshot: String? = nil, imagesCount: Int? = nil,
          drew: Bool? = nil, updates: Bool? = nil, emoji: String? = nil, from: String? = nil,
-         source: String? = nil, via: String? = nil, placementNamed: Bool? = nil, on: Bool? = nil) {
+         source: String? = nil, via: String? = nil, placementNamed: Bool? = nil, on: Bool? = nil,
+         filters: [String]? = nil, target: String? = nil, sample: Int? = nil) {
+        self.target = target
         self.on = on
+        self.filters = filters
+        self.sample = sample
         self.charsBucket = charsBucket
         self.screenshot = screenshot
         self.imagesCount = imagesCount
@@ -789,7 +1068,18 @@ enum PintivLimits {
     static let maxKeyLength = 200
 
     static func clampedScreenName(_ name: String) -> String { String(name.prefix(maxScreenNameLength)) }
-    static func clampedKey(_ key: String) -> String { String(key.prefix(maxKeyLength)) }
+
+    /// `excludedScreens`' rule: the last 100 names given, each cut to 100 characters, each kept
+    /// once (in the order first given).
+    static func keptExcludedScreens(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        return names.suffix(maxExcludedScreens).map(clampedScreenName).filter { seen.insert($0).inserted }
+    }
+    /// The key `configure` stores: spaces and line breaks around it trimmed, then cut to 200
+    /// characters.
+    static func clampedKey(_ key: String) -> String {
+        String(key.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxKeyLength))
+    }
 }
 
 /// Runs work on the main thread: at once when already there, otherwise asynchronously.
@@ -810,6 +1100,8 @@ final class PintivStore: @unchecked Sendable {
         var isEnabled = true
         var showsFloatingButton = false
         var screen: String?
+        /// `excludedScreens` as set (for reading it back), and as a set for lookups.
+        var excludedScreenList: [String] = []
         var excludedScreens: Set<String> = []
         var theme = PintivTheme.default
         var apiHost = PintivAPIHost.production

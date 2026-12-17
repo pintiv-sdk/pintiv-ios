@@ -48,15 +48,33 @@ package struct RemoteConfig: Sendable, Equatable {
     package var poweredBy: Bool = true
     /// `tour`: the intro tour's switches (its defaults when absent or malformed).
     package var tour: TourConfig = .default
+    /// `sandboxSamples`: show the sandbox samples in pin mode (a sandbox key,
+    /// feedback on, and no test report yet). False when absent or not a boolean.
+    package var sandboxSamples: Bool = false
+    /// `appName`: the app's display name, as the team named it (the samples'
+    /// reply is signed "{appName} team"). Nil when absent, empty after trimming, or over
+    /// `maxAppNameLength` characters.
+    package var appName: String?
     /// `updates` (`SdkAppUpdates`): the person the app identified is covered for update emails by
     /// the app's identity (`via` `app`, to their email). Only in an answer to a request that
     /// carried their identity token, and only for that person: memory only, never logged, never
     /// kept for the next launch.
     package var appUpdates: AppUpdates?
+    /// `screenshotHiding` (App settings › Privacy › Hide in screenshots): `standard`,
+    /// `secure_fields_only` or `none`; `standard` when absent or unknown (`ScreenshotHidingValue`).
+    package var screenshotHiding: String = ScreenshotHidingValue.standard
+    /// `reviewBuild` (App Review): whether this build saves its screens.
+    /// `.off` when absent or malformed.
+    package var buildReview: BuildReviewConfig = .off
+    /// `stuckSignals`: whether the SDK counts and sends "Where people get
+    /// stuck". False when absent or not a boolean: an answer without it turns counting off.
+    package var stuckSignals: Bool = false
 
     package static let defaultMaxUploadBytes = 5_242_880
     static let maxExcludedScreens = 500
     static let maxScreenIdLength = 200
+    /// `appName`'s longest value (the spec's `maxLength`).
+    package static let maxAppNameLength = 200
 
     package init(enabled: Bool = true, accentColor: String? = nil, logoURL: URL? = nil,
                  excludedScreenIds: Set<String> = [], maxUploadBytes: Int = RemoteConfig.defaultMaxUploadBytes,
@@ -117,10 +135,25 @@ package struct RemoteConfig: Sendable, Equatable {
         display = DisplayConfig.parse(object["display"])
         pins = PinsFeature.parse(object["features"])
         statuses = PinStatus.parseList(object["statuses"])
+        sandboxSamples = PinsJSON.bool(object["sandboxSamples"]) ?? false
+        appName = RemoteConfig.validAppName(object["appName"])
         features = FeatureLevels.parse(object["features"])
         poweredBy = PoweredByFlag.parse(object["branding"])
         tour = TourConfig.parse(object["tour"])
         appUpdates = AppUpdates.parse(object["updates"])
+        screenshotHiding = ScreenshotHidingValue.parse(object["screenshotHiding"])
+        buildReview = BuildReviewConfig.parse(object["reviewBuild"])
+        stuckSignals = PinsJSON.bool(object["stuckSignals"]) ?? false
+    }
+
+    /// `appName` trimmed, when it is a string of 1 to `maxAppNameLength` characters with no
+    /// control characters; nil otherwise.
+    package static func validAppName(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxAppNameLength,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return trimmed
     }
 
     /// The scheme when it is one the spec allows (`^[a-z][a-z0-9+.-]{1,62}$`, compared
@@ -130,6 +163,23 @@ package struct RemoteConfig: Sendable, Equatable {
         guard scheme.unicodeScalars.count <= 63,
               scheme.range(of: "^[a-z][a-z0-9+.-]{1,62}$", options: .regularExpression) != nil else { return nil }
         return scheme
+    }
+}
+
+/// The API's `ScreenshotHiding` values (`GET /v1/sdk/config`'s `screenshotHiding`, and
+/// `meta.screenshotHiding` on a submission). FeedbackUI turns them into capture's
+/// `ScreenshotHiding` level.
+package enum ScreenshotHidingValue {
+    package static let standard = "standard"
+    package static let secureFieldsOnly = "secure_fields_only"
+    package static let none = "none"
+    package static let all = [standard, secureFieldsOnly, none]
+
+    /// The value as sent, when it is one of `all`; `standard` for anything else (missing, `null`,
+    /// another type, an unknown or differently cased string).
+    package static func parse(_ value: Any?) -> String {
+        guard let text = value as? String, all.contains(text) else { return standard }
+        return text
     }
 }
 

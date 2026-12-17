@@ -27,6 +27,9 @@ protocol FeedbackSending: AnyObject, Sendable {
     /// returns, so a new draft (the next pin, right after Undo's time ran out) can't replace it
     /// under the send.
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never>
+    /// The draft is held for Undo's seconds (`held`), or not any more: a reset in those seconds
+    /// keeps it for its sender. Memory only.
+    func setHeld(draftId: UUID, held: Bool)
 }
 
 /// What the sign-in sheet needs from the network. In the app it is `PintivNetwork`.
@@ -55,6 +58,9 @@ extension SignInClient {
 }
 
 extension FeedbackSending {
+    /// Fakes: nothing to keep at a reset.
+    func setHeld(draftId: UUID, held: Bool) {}
+
     /// Fakes: the send starts in a task (they read their drafts as they like).
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> {
         Task { await self.submitOrSave(draftId: draftId) }
@@ -96,10 +102,13 @@ struct FeedbackServices {
     /// The features behind their own config level (drawing, similar feedback, My feedback, the screenshot prompt, shake and
     /// the footer): their config and routes. Nil: every one stays off and the footer shows.
     var features: FeaturesClient? = nil
+    /// App Review's review pins and the tip in pin mode Nil: none.
+    var reviewPins: ReviewPinsClient? = nil
 
     static var live: FeedbackServices {
         let network = NetworkBridge.network
-        return FeedbackServices(sending: network, signIn: network, clock: network.clock, pins: network, features: network)
+        return FeedbackServices(sending: network, signIn: network, clock: network.clock, pins: network, features: network,
+                                reviewPins: network)
     }
 }
 
@@ -119,16 +128,49 @@ protocol PinsClient: AnyObject, Sendable {
     func setUpvote(feedbackId: String, on: Bool) async -> Result<UpvoteState, APIFailure>
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}`.
     func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure>
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/replies/{replyId}/reactions/{reaction}`.
+    func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
+                          on: Bool) async -> Result<ReplyReactionState, APIFailure>
     /// `POST /v1/sdk/feedback/{id}/replies` with up to 3 images (multipart; JSON without
     /// images). The images are JPEGs already shrunk and stripped (`ImageShrinker`).
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure>
+    /// `POST` (archive) or `DELETE` (restore) `/v1/sdk/me/feedback/{id}/archive`: the person's own
+    /// feedback, hidden for them only.
+    func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure>
+    /// `DELETE /v1/sdk/feedback/{id}`: the person's own feedback, for everyone.
+    func deleteFeedback(feedbackId: String) async -> Result<Void, APIFailure>
+    /// `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the person's own reply.
+    func deleteReply(feedbackId: String, replyId: String) async -> Result<Void, APIFailure>
+    /// `PATCH /v1/sdk/feedback/{id}`: the person's own comment, edited (`editClosed` once the team
+    /// has acted on it).
+    func editFeedback(feedbackId: String, text: String) async -> Result<FeedbackEdited, APIFailure>
 }
 
 extension PinsClient {
+    /// Fakes without edit: refused, so the editor stays and says so.
+    func editFeedback(feedbackId: String, text: String) async -> Result<FeedbackEdited, APIFailure> {
+        .failure(.invalidRequest)
+    }
+
     /// Fakes without reactions: refused, so the UI rolls back.
     func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure> {
         .failure(.invalidRequest)
     }
+
+    /// Fakes without reply reactions: refused, so the UI rolls back.
+    func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
+                          on: Bool) async -> Result<ReplyReactionState, APIFailure> {
+        .failure(.invalidRequest)
+    }
+
+    /// Fakes without archive or delete: refused, so the thread stays and says so.
+    func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure> {
+        .failure(.invalidRequest)
+    }
+
+    func deleteFeedback(feedbackId: String) async -> Result<Void, APIFailure> { .failure(.invalidRequest) }
+
+    func deleteReply(feedbackId: String, replyId: String) async -> Result<Void, APIFailure> { .failure(.invalidRequest) }
 
     /// Fakes without reply images: the text alone.
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {

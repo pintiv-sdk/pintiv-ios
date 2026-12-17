@@ -27,9 +27,13 @@ package struct CaptureMetadata: Sendable, Equatable {
     package var safeAreaTop: Double
     package var safeAreaBottom: Double
     package var keyboardVisible: Bool
+    /// The hiding level the screenshot was masked at (`ScreenshotHidingValue`), sent as
+    /// `meta.screenshotHiding` with the screenshot, for pintiv's product analytics only
+    /// (`submission_received.screenshot_hiding`). Nil: not sent.
+    package var screenshotHiding: String?
 
     package init(width: Int, height: Int, orientation: Orientation, scale: Double, safeAreaTop: Double,
-                 safeAreaBottom: Double, keyboardVisible: Bool) {
+                 safeAreaBottom: Double, keyboardVisible: Bool, screenshotHiding: String? = nil) {
         self.width = width
         self.height = height
         self.orientation = orientation
@@ -37,6 +41,7 @@ package struct CaptureMetadata: Sendable, Equatable {
         self.safeAreaTop = safeAreaTop
         self.safeAreaBottom = safeAreaBottom
         self.keyboardVisible = keyboardVisible
+        self.screenshotHiding = screenshotHiding
     }
 }
 

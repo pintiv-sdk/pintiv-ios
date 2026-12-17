@@ -27,6 +27,18 @@ final class FeedbackTriggers {
 
     /// How long the banner stays without a tap.
     static let bannerLifetime: TimeInterval = 6
+
+    /// The banner's lifetime in this process: `bannerLifetime`, except in debug builds, where UI
+    /// tests that look inside the banner may stretch it with `-pintivDebugPromptSeconds <1…120>`
+    /// (each query can take seconds on a slow simulator), as `-pintivDebugUndoSeconds` does for
+    /// Undo. Anything else (absent, not a number, out of range) keeps 6 s.
+    static func currentBannerLifetime(debugSeconds: Double? = nil) -> TimeInterval {
+        #if DEBUG
+        let value = debugSeconds ?? UserDefaults.standard.double(forKey: "pintivDebugPromptSeconds")
+        if value.isFinite, value >= 1, value <= 120 { return value }
+        #endif
+        return bannerLifetime
+    }
     /// Shakes closer together than this count once.
     static let shakeCooldown: TimeInterval = 1.5
 
@@ -61,7 +73,7 @@ final class FeedbackTriggers {
     /// The capture flow on the screen on show, for an accepted banner.
     var startCapture: @MainActor () -> Void = { FeedbackSession.shared.startCapture(entry: .screenshotPrompt) }
     /// The banner's thumbnail: pintiv's own masked capture, small, in memory only.
-    var captureThumbnail: @MainActor () async -> UIImage? = { await FeedbackTriggers.maskedThumbnail() }
+    var captureThumbnail: @MainActor () async -> UIImage? = { await FeedbackTriggers.liveThumbnail() }
     /// Whether this shake is the system's shake to undo (typing that can be undone): then it's left
     /// to the system.
     var isShakeToUndo: @MainActor () -> Bool = { ShakeHook.isSystemShakeToUndo() }
@@ -235,7 +247,7 @@ final class FeedbackTriggers {
         }
         self.presenter = presenter
         isShowingBanner = true
-        timeout = scheduleTimeout(Self.bannerLifetime) { [weak self] in self?.dismiss(session: session) }
+        timeout = scheduleTimeout(Self.currentBannerLifetime()) { [weak self] in self?.dismiss(session: session) }
         PintivStore.shared.emit(.screenshotPromptShown)
         // The banner's window is excluded from capture, so the thumbnail is the app's screen. A
         // capture that fails (or a banner gone by then) leaves the blank tile.
@@ -258,12 +270,30 @@ final class FeedbackTriggers {
     /// A small masked capture of the screen on show: masks painted before the bitmap leaves the
     /// capture, the JPEG (tiny at this size) encoded off the main thread and dropped; nothing is
     /// written anywhere. Nil when there's no capture (capture off, no scene, one already running).
-    static func maskedThumbnail() async -> UIImage? {
-        var options = CaptureOptions(maxLongEdgePixels: thumbnailLongEdge, jpegQuality: 0.5)
-        options.keepsMaskedImage = true
+    /// Masked at the project's Hide in screenshots, from the cached config (`standard` without one).
+    static func maskedThumbnail(hiding: ScreenshotHiding = .standard) async -> UIImage? {
+        let options = thumbnailOptions(hiding: hiding)
         let outcome = await PintivCapture.capture(options, in: nil, onMasked: nil)
         guard let masked = outcome.result?.maskedImage else { return nil }
         return UIImage(cgImage: masked)
+    }
+
+    /// The thumbnail's capture options: small, the bitmap kept, masked at `hiding`.
+    static func thumbnailOptions(hiding: ScreenshotHiding) -> PintivCaptureOptions {
+        var options = PintivCaptureOptions(maxLongEdgePixels: thumbnailLongEdge, jpegQuality: 0.5)
+        options.keepsMaskedImage = true
+        options.hiding = hiding
+        return options
+    }
+
+    /// The level of the config in use (`standard` without one), for the thumbnail.
+    static func liveThumbnailHiding() -> ScreenshotHiding {
+        FeedbackSession.hiding(FeedbackSession.shared.servicesProvider().features?.featuresSetup())
+    }
+
+    /// `maskedThumbnail` at the level in the config in use.
+    static func liveThumbnail() async -> UIImage? {
+        await maskedThumbnail(hiding: liveThumbnailHiding())
     }
 
     /// The banner was tapped: it goes at once (its window gone before the capture starts), then
@@ -335,7 +365,7 @@ final class FeedbackTriggers {
             return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
         }
         openFeedback = { FeedbackSession.shared.open(FeedbackOpenRequest(entry: .shake, origin: nil, button: .shake)) }
-        captureThumbnail = { await FeedbackTriggers.maskedThumbnail() }
+        captureThumbnail = { await FeedbackTriggers.liveThumbnail() }
         startCapture = { FeedbackSession.shared.startCapture(entry: .screenshotPrompt) }
         isShakeToUndo = { ShakeHook.isSystemShakeToUndo() }
         now = { CACurrentMediaTime() }

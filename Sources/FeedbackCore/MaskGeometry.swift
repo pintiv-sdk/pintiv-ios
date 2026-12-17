@@ -8,11 +8,11 @@ import CoreGraphics
 ///   (status bar, notch, home indicator). Origin top-left. Every window frame and every mask rect
 ///   is converted into this space first, so rotation and safe areas need no extra mapping.
 /// - *image pixels*: the output bitmap, `canvas points × scale`, origin top-left.
-public enum MaskGeometry {
+package enum MaskGeometry {
 
     /// The scale that keeps the image's long edge at or under `maxLongEdge` pixels, never above
     /// the screen's own scale (no upscaling). Returns nil for an empty or invalid canvas.
-    public static func outputScale(canvasSize: CGSize, screenScale: CGFloat, maxLongEdge: CGFloat) -> CGFloat? {
+    package static func outputScale(canvasSize: CGSize, screenScale: CGFloat, maxLongEdge: CGFloat) -> CGFloat? {
         guard canvasSize.width.isFinite, canvasSize.height.isFinite,
               canvasSize.width > 0, canvasSize.height > 0,
               screenScale.isFinite, screenScale > 0,
@@ -24,7 +24,7 @@ public enum MaskGeometry {
 
     /// The output bitmap's size in whole pixels for a canvas drawn at `scale`.
     /// Rounded down, so the long edge never exceeds the cap the scale was computed from.
-    public static func pixelSize(canvasSize: CGSize, scale: CGFloat) -> CGSize {
+    package static func pixelSize(canvasSize: CGSize, scale: CGFloat) -> CGSize {
         CGSize(width: max(1, (canvasSize.width * scale + 0.0001).rounded(.down)),
                height: max(1, (canvasSize.height * scale + 0.0001).rounded(.down)))
     }
@@ -34,7 +34,7 @@ public enum MaskGeometry {
     /// The result is expanded outward to whole pixels (a mask never leaves a partly covered
     /// pixel unmasked) and clipped to the image. Returns nil when nothing of the rect is on the
     /// image, or when the input is not a finite, non-empty rect.
-    public static func imageRect(forCanvasRect rect: CGRect, scale: CGFloat, imagePixelSize: CGSize) -> CGRect? {
+    package static func imageRect(forCanvasRect rect: CGRect, scale: CGFloat, imagePixelSize: CGSize) -> CGRect? {
         guard isUsable(rect), scale.isFinite, scale > 0,
               imagePixelSize.width > 0, imagePixelSize.height > 0 else { return nil }
         let scaled = CGRect(x: rect.minX * scale, y: rect.minY * scale,
@@ -53,7 +53,7 @@ public enum MaskGeometry {
     /// Converts a rect in a window's own coordinates into canvas points, given the window's frame
     /// on the canvas. Windows of a scene usually sit at the origin, but a window can be offset
     /// (for example a floating window), so the origin is always applied.
-    public static func canvasRect(forWindowRect rect: CGRect, windowFrameOnCanvas: CGRect) -> CGRect {
+    package static func canvasRect(forWindowRect rect: CGRect, windowFrameOnCanvas: CGRect) -> CGRect {
         rect.offsetBy(dx: windowFrameOnCanvas.minX, dy: windowFrameOnCanvas.minY)
     }
 

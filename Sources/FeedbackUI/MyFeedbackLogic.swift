@@ -194,6 +194,16 @@ final class MyFeedbackSessionState {
     func clear() {
         featureOff = nil
     }
+
+    /// Whether My feedback can open for this install, as the chooser decides it: on under `setup`
+    /// and not found off this session for this project, host and level. Nil `setup`: off.
+    func isOn(_ setup: FeaturesSetup?,
+              gate: (PintivFeature, FeaturesSetup) -> Bool = { FeatureGate.isOn($0, $1) }) -> Bool {
+        guard let setup, gate(.myFeedback, setup) else { return false }
+        let store = PintivStore.shared
+        return !isFeatureOff(projectKey: store.read(\.projectKey), apiHost: store.read(\.apiHost),
+                             level: setup.levels.myFeedback)
+    }
 }
 
 /// My feedback's events, counts only: no IDs, text or versions.

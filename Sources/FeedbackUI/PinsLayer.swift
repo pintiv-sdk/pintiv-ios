@@ -39,7 +39,8 @@ final class PinsLayerView: UIView {
 }
 
 /// A numbered pin: a 28 pt white circle with a pintiv-blue 2 pt ring and number; the
-/// person's own pins are filled blue. Its touch target is 44 pt.
+/// person's own pins are filled blue with a white ring and show "Y" instead of the number. Its
+/// touch target is 44 pt.
 final class NumberedPinView: UIControl {
     static let diameter: CGFloat = 28
     static let touchSide: CGFloat = 44
@@ -47,17 +48,17 @@ final class NumberedPinView: UIControl {
     let pinId: String
     let number: Int
     private let circle = UIView()
-    private let label = UILabel()
+    let label = UILabel()
     /// The ring's color (the accent), resolved for the view's style.
     private let ringColor: UIColor
 
     /// Someone's pin is a white disc with an accent ring and the number in the accent (made
-    /// readable on white); the person's own is filled with the accent, its number in `onPrimary`
-    /// (white or near-black, whichever reads better on it).
+    /// readable on white); the person's own is filled with the accent, ringed in white, its "Y" in
+    /// `onPrimary` (white or near-black, whichever reads better on it), as a pin just sent.
     init(pin: PinSummary, theme: PintivTheme) {
         pinId = pin.id
         number = pin.number
-        ringColor = theme.primary
+        ringColor = pin.mine ? .white : theme.primary
         super.init(frame: CGRect(x: 0, y: 0, width: Self.touchSide, height: Self.touchSide))
         circle.isUserInteractionEnabled = false
         circle.layer.cornerRadius = Self.diameter / 2
@@ -68,9 +69,9 @@ final class NumberedPinView: UIControl {
         circle.layer.shadowRadius = 3
         circle.layer.shadowOffset = CGSize(width: 0, height: 1)
         addSubview(circle)
-        label.text = "\(pin.number)"
+        label.text = pin.mine ? PintivStrings.yourPinMark : "\(pin.number)"
         label.textAlignment = .center
-        label.font = .systemFont(ofSize: pin.number >= 100 ? 10 : 13, weight: .semibold)
+        label.font = .systemFont(ofSize: !pin.mine && pin.number >= 100 ? 10 : 13, weight: .semibold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
         label.textColor = pin.mine ? theme.onPrimary : theme.pinNumberOnWhite
@@ -78,7 +79,7 @@ final class NumberedPinView: UIControl {
         applyRingColor()
         isAccessibilityElement = true
         accessibilityTraits = .button
-        accessibilityLabel = PintivStrings.pinThreadLabel(number: pin.number, preview: pin.preview)
+        accessibilityLabel = PintivStrings.pinThreadLabel(number: pin.number, preview: pin.preview, mine: pin.mine)
         accessibilityHint = PintivStrings.pinThreadHint
         accessibilityIdentifier = "pintiv.pin.\(pin.number)"
     }
@@ -316,6 +317,8 @@ final class PinThreadPopoverView: UIView {
     /// The arrow's x in the popover's coordinates, and whether it points up (popover below the pin).
     var arrowX: CGFloat = 0 { didSet { setNeedsLayout() } }
     var pointsUp = true { didSet { setNeedsLayout() } }
+    /// The arrow toward the pin; false: the card alone (the sandbox samples' cards draw none).
+    var showsArrow = true { didSet { setNeedsLayout() } }
     private let fill: UIColor
     /// VoiceOver's escape gesture inside the popover: closes it (never the whole session).
     var onEscape: (() -> Void)?
@@ -350,6 +353,11 @@ final class PinThreadPopoverView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard showsArrow else {
+            content.frame = bounds
+            arrow.path = nil
+            return
+        }
         let arrowHeight = Self.arrowSize.height
         content.frame = CGRect(x: 0, y: pointsUp ? arrowHeight : 0, width: bounds.width,
                                height: max(0, bounds.height - arrowHeight))
@@ -399,7 +407,7 @@ final class PinsModeController: NSObject {
     struct Context {
         var client: PinsClient
         var setup: PinsSetup
-        /// The `setScreen` name: no name, no pins (and no fetch).
+        /// The screen's name (`Pintiv.screen`, else the top view controller's class name): none, no pins (and no fetch).
         var screen: String?
         var runningVersion: String?
         /// The app's window that was key before the overlay (never pintiv's).
@@ -407,11 +415,24 @@ final class PinsModeController: NSObject {
         /// The app's keyboard was up at open: its window no longer matches the screenshot, so
         /// every pin goes by its screenshot position.
         var placeByScreen = false
+        /// App Review: on for this tester build, its review pins and the tip
+        /// show too. Nil: off.
+        var review: ReviewPinsContext? = nil
+        /// App Review's routes (nil: none).
+        var reviewClient: ReviewPinsClient? = nil
+        /// Pins are on (`features.pins`): the numbered pins, the filters and the stepper. False:
+        /// App Review's layer alone (its review pins, their threads and the tip), pins being off.
+        var numberedPins = true
+        /// The project's My feedback is on for this install (and wasn't found off this session):
+        /// the ⋯ menu offers Archive only then, since only My feedback › Archived brings it back.
+        var archiveAllowed = false
     }
 
     enum ThreadAnchor: Equatable {
         case pin(String)
         case marker(above: Bool)
+        /// One of the team's review pins (App Review).
+        case reviewPin(String)
     }
 
     let context: Context
@@ -430,10 +451,14 @@ final class PinsModeController: NSObject {
     private(set) var queries: [PinsQuery] = []
     private(set) var threadAnchor: ThreadAnchor?
     private(set) var threadModel: PinThreadModel?
-    private var threadHost: UIHostingController<PinThreadView>?
+    /// The review pin's thread, when that is the one open (App Review).
+    private(set) var reviewThreadModel: ReviewPinThreadModel?
+    private var threadHost: UIViewController?
+    /// The open thread's natural height for a width (its hosting controller's).
+    private var threadSizer: ((CGFloat) -> CGFloat)?
     private var threadPopover: PinThreadPopoverView?
     private var threadHeight: CGFloat = 0
-    private weak var filtersHost: UIViewController?
+    private(set) weak var filtersHost: UIViewController?
     private(set) var filtersModel: PinFiltersModel?
     /// The pins' fetch in flight (cancelled by the next one and at teardown).
     private(set) var loadTask: Task<Void, Never>?
@@ -450,10 +475,33 @@ final class PinsModeController: NSObject {
     let markerBelow: PinsEdgeMarker
     private(set) var pinViews: [NumberedPinView] = []
 
+    // App Review: the team's review pins on this screen of this build, and the
+    // tip when the team asked testers to open a screen.
+    /// The review pins, in the server's order (oldest first).
+    private(set) var reviewPins: [ReviewPin] = []
+    private(set) var reviewPinViews: [TeamPinView] = []
+    /// The review pins' fetch (once per pin mode; cancelled at teardown).
+    private(set) var reviewLoadTask: Task<Void, Never>?
+    private var reviewRequested = false
+    /// The tip, while it shows; the screen it names.
+    private(set) var askCard: ReviewAskCardView?
+    private(set) var askScreen: String?
+    /// The tip's check ("Got it" for this build, read off the main thread) is in flight.
+    private(set) var isCheckingAsk = false
+    /// `reload()` is still starting its fetches: a change reported meanwhile (the tip's check
+    /// answering at once from its cache) doesn't read as "nothing loading".
+    private var isStartingLoad = false
+    /// The tip's store ("Got it" per build). A seam for tests.
+    var askStore: ReviewAskStore = .shared
+
     private var generation = 0
     private var isTornDown = false
-    /// The person's own pin or the composer is up: the other pins hide.
+    /// Not feedback mode (text-only): the pins and every control hide.
     private(set) var isSuppressed = false
+    /// A comment is being written (the dock is up): the pins and the filter button stay in sight,
+    /// but a pin takes no tap (no thread opens under the dock) and the filter button is dimmed for
+    /// VoiceOver and does nothing; the stepper and the markers hide.
+    private(set) var isComposing = false
     /// The drawing tools are open: the pins, the stepper and the markers step aside (the filter
     /// button stays).
     private(set) var isSteppedAside = false
@@ -465,6 +513,15 @@ final class PinsModeController: NSObject {
     private var lastStrip: (bounds: CGRect, safe: CGRect, strip: TopStripGeometry.Layout)?
     /// The pins routes, watched for `403 feature_off` (every call goes through it).
     let client: PinsClient
+    /// "Archived. It's in My feedback › Archived." with Undo, for `archiveToastSeconds`.
+    private(set) var archiveToast: UndoToastView?
+    /// The pin the toast's Undo brings back, and where it was in the list.
+    private var archivedPin: (pin: PinSummary, index: Int)?
+    private var archiveToastTimer: MainQueueTimeout?
+    /// Undo's restore in flight (one at a time).
+    private(set) var undoTask: Task<Void, Never>?
+    /// How long the "Archived" toast and its Undo stay.
+    static let archiveToastSeconds: TimeInterval = 5
     /// The safe area's bottom part the pins' controls stay above.
     static let edgeMargin: CGFloat = 8
 
@@ -503,11 +560,27 @@ final class PinsModeController: NSObject {
         relay.controller = self
     }
 
+    /// The session's filters (or where the sheet starts), without statuses the project no longer
+    /// offers or invalid versions: what the query, the badge and the sheet use.
     var currentFilters: PinFilters {
-        PinsSessionState.shared.filters ?? PinFilters.initial(runningVersion: context.runningVersion)
+        (PinsSessionState.shared.filters ?? PinFilters.initial(runningVersion: context.runningVersion))
+            .sanitized(knownStatusIds: context.setup.statuses.map(\.id))
     }
 
     var isThreadOpen: Bool { threadPopover != nil }
+
+    /// Pin mode draws something of its own on this screen: a numbered pin (the person's own
+    /// included, on screen or behind an edge marker, with the stepper), a review pin, or App
+    /// Review's open-a-screen tip. The sandbox samples show only without any of these.
+    var hasScreenContent: Bool { !pins.isEmpty || !reviewPins.isEmpty || askCard != nil }
+
+    /// What this screen has isn't known yet: the pins' fetch, the review pins' fetch or the tip's
+    /// check is still in flight.
+    var isLoadingScreenContent: Bool { isStartingLoad || loadTask != nil || reviewLoadTask != nil || isCheckingAsk }
+
+    /// Whether the numbered pins and their controls (the filter button, the stepper) are on, as
+    /// opposed to App Review's layer alone.
+    var showsNumberedPins: Bool { context.numberedPins }
 
     // MARK: Loading
 
@@ -516,11 +589,17 @@ final class PinsModeController: NSObject {
     /// match the new choice) instead of keeping them.
     func reload(choiceChanged: Bool = false) {
         guard !isTornDown else { return }
+        isStartingLoad = true
+        defer {
+            isStartingLoad = false
+            screenContentChanged()
+        }
+        startReview()
         generation += 1
         let session = generation
         loadTask?.cancel()
         loadTask = nil
-        guard let screen = context.screen, !screen.isEmpty else {
+        guard context.numberedPins, let screen = context.screen, !screen.isEmpty else {
             apply(PinsPage(pins: [], versions: []), emit: false)
             return
         }
@@ -542,16 +621,26 @@ final class PinsModeController: NSObject {
                 // stay for the sheet). Otherwise kept as they were. Nothing is shown about it.
                 if choiceChanged { self.apply(PinsPage(pins: [], versions: self.versions), emit: false) }
             }
+            self.screenContentChanged()
         }
     }
 
     private func apply(_ page: PinsPage, emit: Bool) {
-        closeThread()
+        // A review pin's thread isn't one of these pins: it stays open.
+        if case .reviewPin = threadAnchor {} else { closeThread() }
         pins = Array(page.pins.prefix(PinsPage.maxPins)).sorted { $0.number < $1.number }
         versions = Array(page.versions.prefix(PinsPage.maxVersions))
         selectedIndex = nil
         place()
         if emit { PinsEventLog.emit(PinsEvents.shown(pins.compactMap { placements[$0.id] })) }
+        screenContentChanged()
+    }
+
+    /// The screen's pins, review pins or tip changed, or a fetch ended: the overlay rechecks the
+    /// sandbox samples.
+    private func screenContentChanged() {
+        guard !isTornDown else { return }
+        overlay?.pinsModeScreenContentChanged()
     }
 
     /// Places the pins against the app's window as it is now (on load, and on a size change).
@@ -571,6 +660,7 @@ final class PinsModeController: NSObject {
         }
         // Under the controls, the markers and the popover.
         for view in pinViews { layer.insertSubview(view, at: 0) }
+        placeReviewPins()
         markerAbove.setCount(offscreenPins(above: true).count)
         markerBelow.setCount(offscreenPins(above: false).count)
         updateStepper()
@@ -591,7 +681,7 @@ final class PinsModeController: NSObject {
 
     // MARK: Visibility and fading
 
-    /// The person's pin (and the composer) is up: the other pins and their controls hide.
+    /// Text-only: the pins and their controls hide.
     func setSuppressed(_ suppressed: Bool) {
         guard suppressed != isSuppressed else { return }
         isSuppressed = suppressed
@@ -600,6 +690,20 @@ final class PinsModeController: NSObject {
             dismissFilters()
         }
         applyVisibility()
+    }
+
+    /// The dock came up for a comment (or went): the pins stay in sight but take no taps, the
+    /// filter button stays but waits, the stepper and the markers hide. An open thread or filters
+    /// sheet closes.
+    func setComposing(_ composing: Bool) {
+        guard composing != isComposing else { return }
+        isComposing = composing
+        if composing {
+            closeThread()
+            dismissFilters()
+        }
+        applyVisibility()
+        overlay?.view.setNeedsLayout()
     }
 
     /// The drawing tools opened (the pins step aside) or folded (they come back).
@@ -614,17 +718,34 @@ final class PinsModeController: NSObject {
     private func applyVisibility() {
         let hidden = isSuppressed
         let pinsHidden = hidden || isSteppedAside
-        pinViews.forEach { $0.isHidden = pinsHidden }
-        filterButton.isHidden = hidden
-        stepper.isHidden = pinsHidden || pins.isEmpty
-        markerAbove.isHidden = pinsHidden || offscreenPins(above: true).isEmpty
-        markerBelow.isHidden = pinsHidden || offscreenPins(above: false).isEmpty
+        let controlsHidden = pinsHidden || isComposing
+        let tappable = !isComposing
+        for view in pinViews {
+            view.isHidden = pinsHidden
+            view.isUserInteractionEnabled = tappable
+            view.isAccessibilityElement = tappable
+        }
+        for view in reviewPinViews {
+            view.isHidden = pinsHidden
+            view.isUserInteractionEnabled = tappable
+            view.isAccessibilityElement = tappable
+        }
+        // App Review's tip steps aside while a thread is open, the drawing tools are out or a comment
+        // is being written.
+        askCard?.isHidden = controlsHidden || isThreadOpen
+        filterButton.isHidden = hidden || !context.numberedPins
+        filterButton.isEnabled = tappable
+        filterButton.accessibilityTraits = tappable ? .button : [.button, .notEnabled]
+        stepper.isHidden = controlsHidden || pins.isEmpty
+        markerAbove.isHidden = controlsHidden || offscreenPins(above: true).isEmpty
+        markerBelow.isHidden = controlsHidden || offscreenPins(above: false).isEmpty
     }
 
     /// While a finger is down, every control fades (inside the overlay's animation).
     func setControlsAlpha(_ alpha: CGFloat) {
         controlsAlpha = alpha
         for view in [filterButton, stepper, markerAbove, markerBelow] as [UIView] { view.alpha = alpha }
+        askCard?.alpha = alpha
     }
 
     // MARK: Layout
@@ -647,6 +768,14 @@ final class PinsModeController: NSObject {
             view.center = point
             if !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
         }
+        for view in reviewPinViews {
+            guard let pin = reviewPins.first(where: { $0.id == view.pinId }) else { continue }
+            let point = geometry.overlayPoint(forNormalized: CGPoint(x: pin.x, y: pin.y))
+            guard point.x.isFinite, point.y.isFinite else { continue }
+            view.bounds = CGRect(x: 0, y: 0, width: TeamPinView.touchSide, height: TeamPinView.touchSide)
+            view.center = point
+            if !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
+        }
 
         // The top strip: the visual buttons slide; their touch targets (4 pt around) keep clear of
         // the keep-out (the cutout's widest state).
@@ -658,11 +787,22 @@ final class PinsModeController: NSObject {
         filterButton.frame = top.count == 2 ? top[1] : filter
         let stripBottom = max(placedClose.maxY, filterButton.frame.maxY)
 
-        // The stepper at the bottom center, inside the safe area.
+        // App Review's tip at the bottom, 16 pt from each side, on the safe area's bottom.
+        var askFrame: CGRect?
+        if let card = askCard, !card.isHidden {
+            let width = min(ReviewAskCardView.maxWidth, max(0, safe.width - 2 * ThreadCardFrame.sideMargin))
+            let size = card.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            let frame = CGRect(x: (safe.midX - width / 2).rounded(), y: (safe.maxY - size.height).rounded(),
+                               width: width, height: size.height)
+            card.frame = frame
+            askFrame = frame
+        }
+        // The stepper at the bottom center, inside the safe area (above the tip while it shows).
         let band = CGRect(x: safe.minX + 8, y: bounds.minY, width: max(0, safe.width - 16), height: bounds.height)
         let stepperWidth = min(stepper.preferredWidth, band.width)
+        let stepperBottom = askFrame.map { $0.minY } ?? safe.maxY
         var stepperFrame = CGRect(x: (bounds.midX - stepperWidth / 2).rounded(),
-                                  y: safe.maxY - Self.edgeMargin - PinsStepperView.height,
+                                  y: stepperBottom - Self.edgeMargin - PinsStepperView.height,
                                   width: stepperWidth, height: PinsStepperView.height)
         stepperFrame = PinsWin.place([stepperFrame], avoiding: pinRects, within: band, axis: .horizontal).first ?? stepperFrame
         stepper.frame = stepperFrame
@@ -676,11 +816,19 @@ final class PinsModeController: NSObject {
             let x = min(max(targetX - width / 2, band.minX), band.maxX - width)
             let y = marker.isAbove
                 ? max(stripBottom, safe.minY) + Self.edgeMargin
-                : (stepper.isHidden ? safe.maxY - Self.edgeMargin : stepperFrame.minY - Self.edgeMargin) - PinsEdgeMarker.height
+                : (stepper.isHidden ? stepperBottom - Self.edgeMargin : stepperFrame.minY - Self.edgeMargin) - PinsEdgeMarker.height
             let frame = CGRect(x: x.rounded(), y: y, width: width, height: PinsEdgeMarker.height)
             marker.frame = PinsWin.place([frame], avoiding: pinRects, within: band, axis: .horizontal).first ?? frame
         }
-        obstacleRects = pinRects + (stepper.isHidden ? [] : [stepperFrame])
+        obstacleRects = pinRects + (stepper.isHidden ? [] : [stepperFrame]) + (askFrame.map { [$0] } ?? [])
+        if let toast = archiveToast {
+            // At the bottom, above the stepper, on one line at a phone's width (8 pt from each edge).
+            let size = toast.sizeThatFits(CGSize(width: min(480, max(0, safe.width - 16)), height: .greatestFiniteMagnitude))
+            let bottom = (stepper.isHidden ? stepperBottom : stepperFrame.minY) - 12
+            toast.frame = CGRect(x: (bounds.midX - size.width / 2).rounded(), y: (bottom - size.height).rounded(),
+                                 width: size.width, height: size.height)
+            layer.bringSubviewToFront(toast)
+        }
         layoutThread()
         return placedClose
     }
@@ -695,7 +843,7 @@ final class PinsModeController: NSObject {
 
     private func updateStepper() {
         stepper.setValue(selected: selectedIndex.map { $0 + 1 }, total: pins.count)
-        stepper.isHidden = isSuppressed || isSteppedAside || pins.isEmpty
+        stepper.isHidden = isSuppressed || isComposing || isSteppedAside || pins.isEmpty
     }
 
     @objc private func previousTapped() { step(by: -1) }
@@ -706,7 +854,7 @@ final class PinsModeController: NSObject {
     /// `fromAdjustable`: VoiceOver's swipe on the stepper; focus stays on it (the new value is
     /// announced) so the next swipe steps again.
     func step(by delta: Int, fromAdjustable: Bool = false) {
-        guard !pins.isEmpty, !isSuppressed else { return }
+        guard !pins.isEmpty, !isSuppressed, !isComposing else { return }
         let count = pins.count
         let index: Int
         if let selectedIndex {
@@ -731,7 +879,7 @@ final class PinsModeController: NSObject {
     // MARK: Taps
 
     @objc private func pinTapped(_ sender: NumberedPinView) {
-        guard let index = pins.firstIndex(where: { $0.id == sender.pinId }) else { return }
+        guard !isComposing, let index = pins.firstIndex(where: { $0.id == sender.pinId }) else { return }
         if threadAnchor == .pin(sender.pinId) {
             closeThread()
             return
@@ -795,14 +943,18 @@ final class PinsModeController: NSObject {
             guard let self, !self.isTornDown else { return }
             PinsEventLog.emit(.replySent)
         }
-        model.onUpvoteToggled = { [weak self] on in
+        model.onUpvoteToggled = { [weak self] on, from in
             guard let self, !self.isTornDown else { return }
-            PinsEventLog.emit(on ? .upvoted : .unupvoted)
+            PinsEventLog.emit(on ? .upvoted(from: from) : .unupvoted(from: from))
         }
         model.onReactionToggled = { [weak self] key, on in
             guard let self, !self.isTornDown else { return }
             PinsEventLog.emit(.reacted(key, on: on))
         }
+        // The person's own feedback: ⋯ › Edit, Archive (with My feedback on) and Delete.
+        model.archiveAllowed = context.archiveAllowed
+        model.onArchived = { [weak self] pin in self?.ownFeedbackArchived(pin) }
+        model.onDeleted = { [weak self] pin in self?.ownFeedbackDeleted(pin) }
         let host = UIHostingController(rootView: PinThreadView(model: model, theme: theme, onHeightChange: { [weak self] height in
             guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
             self.threadHeight = height
@@ -811,6 +963,20 @@ final class PinsModeController: NSObject {
             // After the gesture (or VoiceOver's action) ends: stepping replaces this popover.
             DispatchQueue.main.async { self?.step(by: delta) }
         }))
+        threadModel = model
+        presentThread(host, sizer: { [weak host] width in
+            host?.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height ?? 0
+        }, anchor: anchor, overlay: overlay)
+        model.load()
+        layoutThread()
+        guard movesFocus, let popover = threadPopover else { return }
+        focusMovesForTests += 1
+        UIAccessibility.post(notification: .layoutChanged, argument: popover)
+    }
+
+    /// Puts a thread's hosting controller in a new popover (pin mode's, for every thread).
+    private func presentThread(_ host: UIViewController, sizer: @escaping (CGFloat) -> CGFloat, anchor: ThreadAnchor,
+                               overlay: OverlayViewController) {
         host.view.backgroundColor = .clear
         let popover = PinThreadPopoverView(theme: theme)
         popover.onEscape = { [weak self] in self?.closeThread() }
@@ -818,16 +984,14 @@ final class PinsModeController: NSObject {
         popover.content.addSubview(host.view)
         layer.addSubview(popover)
         host.didMove(toParent: overlay)
-        threadModel = model
         threadHost = host
+        threadSizer = sizer
         threadPopover = popover
         threadAnchor = anchor
         threadHeight = 0
-        model.load()
-        layoutThread()
-        guard movesFocus else { return }
-        focusMovesForTests += 1
-        UIAccessibility.post(notification: .layoutChanged, argument: popover)
+        applyVisibility()
+        // The hint pill makes way for the card.
+        overlay.pinsThreadDidChange()
     }
 
     /// Closes the popover. Its thread's load is dropped; an upvote or reply already sent
@@ -836,14 +1000,20 @@ final class PinsModeController: NSObject {
     func closeThread(dropWork: Bool = false) {
         guard let popover = threadPopover else { return }
         if dropWork { threadModel?.cancel() } else { threadModel?.close() }
+        if dropWork { reviewThreadModel?.cancel() } else { reviewThreadModel?.close() }
         threadHost?.willMove(toParent: nil)
         threadHost?.view.removeFromSuperview()
         threadHost?.removeFromParent()
         popover.removeFromSuperview()
         threadPopover = nil
         threadHost = nil
+        threadSizer = nil
         threadModel = nil
+        reviewThreadModel = nil
         threadAnchor = nil
+        // The tip comes back once no thread is open; the hint pill too.
+        if !isTornDown { applyVisibility() }
+        overlay?.pinsThreadDidChange()
     }
 
     /// An upvote or reply result: only what it changed is merged into the list's pin (a late
@@ -851,6 +1021,116 @@ final class PinsModeController: NSObject {
     private func pinChanged(_ change: PinThreadChange) {
         guard !isTornDown, let index = pins.firstIndex(where: { $0.id == change.id }) else { return }
         pins[index] = change.merged(into: pins[index])
+    }
+
+    // MARK: Archive and Delete (the person's own feedback)
+
+    /// Archived for the person only: the thread closes, the pin leaves their screen (others still
+    /// see it) and the toast offers Undo for 5 seconds.
+    func ownFeedbackArchived(_ pin: PinSummary) {
+        guard !isTornDown else { return }
+        let index = removePin(pin.id) ?? pins.count
+        showArchiveToast(for: pin, at: index)
+    }
+
+    /// Deleted for everyone: the thread closes and the pin goes.
+    func ownFeedbackDeleted(_ pin: PinSummary) {
+        guard !isTornDown else { return }
+        removePin(pin.id)
+        // A toast about this pin's archive no longer has anything to undo.
+        if archivedPin?.pin.id == pin.id { hideArchiveToast() }
+    }
+
+    /// Closes the pin's thread and takes the pin off; returns where it was in the list.
+    @discardableResult
+    private func removePin(_ id: String) -> Int? {
+        if threadModel?.pin.id == id { closeThread() }
+        guard let index = pins.firstIndex(where: { $0.id == id }) else { return nil }
+        pins.remove(at: index)
+        selectedIndex = nil
+        place()
+        screenContentChanged()
+        return index
+    }
+
+    private func showArchiveToast(for pin: PinSummary, at index: Int) {
+        // An Undo already sent for an earlier toast still lands (its pin comes back).
+        hideArchiveToast(cancelUndo: false)
+        let toast = UndoToastView(theme: theme, style: .archived)
+        toast.configure(text: OwnFeedbackStrings.archivedToast)
+        toast.undoButton.accessibilityHint = OwnFeedbackStrings.undoHint
+        toast.accessibilityIdentifier = "pintiv.archiveToast"
+        toast.onUndo = { [weak self] in PintivFailSafe.run(.pins) { self?.undoArchive() } }
+        layer.addSubview(toast)
+        archiveToast = toast
+        archivedPin = (pin, index)
+        scheduleArchiveToastEnd()
+        // The hint pill makes way for the toast.
+        overlay?.pinsThreadDidChange()
+        overlay?.view.setNeedsLayout()
+    }
+
+    private func scheduleArchiveToastEnd() {
+        archiveToastTimer?.cancel()
+        var seconds = Self.archiveToastSeconds
+        #if DEBUG
+        // UI tests and screenshots: `-pintivDebugUndoSeconds 15`, as the "Sent" toast. Debug only.
+        let debugSeconds = UserDefaults.standard.double(forKey: "pintivDebugUndoSeconds")
+        if debugSeconds > 0 { seconds = debugSeconds }
+        #endif
+        archiveToastTimer = MainQueueTimeout(delay: seconds, part: .pins) { [weak self] in
+            guard let self, self.undoTask == nil else { return }
+            self.hideArchiveToast()
+        }
+    }
+
+    /// The toast goes (its time ran out, a delete, or pin mode ended); its Undo with it, unless
+    /// `cancelUndo` is false (another toast replaces it: an Undo already sent still lands).
+    func hideArchiveToast(cancelUndo: Bool = true) {
+        archiveToastTimer?.cancel()
+        archiveToastTimer = nil
+        if cancelUndo { undoTask?.cancel() }
+        undoTask = nil
+        let hadToast = archiveToast != nil
+        archiveToast?.removeFromSuperview()
+        archiveToast = nil
+        archivedPin = nil
+        if hadToast { overlay?.pinsThreadDidChange() }
+    }
+
+    /// The toast's Undo: `DELETE .../archive` (`from` `toast`); the pin comes back where it was. On
+    /// failure the toast says so and keeps Undo for another 5 seconds.
+    func undoArchive() {
+        guard !isTornDown, undoTask == nil, let archived = archivedPin, let toast = archiveToast else { return }
+        archiveToastTimer?.cancel()
+        toast.undoButton.isEnabled = false
+        let client = self.client
+        undoTask = Task { @MainActor [weak self] in
+            let result = await client.setArchived(feedbackId: archived.pin.id, archived: false,
+                                                  from: FeedbackArchiveFrom.toast.route)
+            guard !Task.isCancelled, let self, !self.isTornDown else { return }
+            let current = self.archiveToast === toast
+            if current { self.undoTask = nil }
+            switch result {
+            case .success:
+                if current { self.hideArchiveToast() }
+                if !self.pins.contains(where: { $0.id == archived.pin.id }) {
+                    self.pins.insert(archived.pin, at: min(max(0, archived.index), self.pins.count))
+                    self.place()
+                    self.screenContentChanged()
+                }
+                CommentEvents.restored(from: .toast)
+                PintivAccessibility.announce(OwnFeedbackStrings.restoredAnnouncement)
+            case .failure:
+                // A toast that was replaced meanwhile has nothing left to show.
+                guard current else { return }
+                toast.configure(text: OwnFeedbackStrings.undoFailed)
+                toast.undoButton.isEnabled = true
+                self.scheduleArchiveToastEnd()
+                self.overlay?.view.setNeedsLayout()
+                PintivAccessibility.announce(OwnFeedbackStrings.undoFailed)
+            }
+        }
     }
 
     private func anchorRect(_ anchor: ThreadAnchor) -> CGRect? {
@@ -861,6 +1141,9 @@ final class PinsModeController: NSObject {
         case .marker(let above):
             let marker = above ? markerAbove : markerBelow
             return marker.isHidden ? nil : marker.frame
+        case .reviewPin(let id):
+            guard let view = reviewPinViews.first(where: { $0.pinId == id }), !view.isHidden else { return nil }
+            return view.circleFrame
         }
     }
 
@@ -868,6 +1151,7 @@ final class PinsModeController: NSObject {
     private func layoutThread() {
         guard let popover = threadPopover, let host = threadHost, let anchor = threadAnchor,
               let strip = lastStrip else { return }
+        let sizer = threadSizer
         guard let target = anchorRect(anchor) else {
             closeThread()
             return
@@ -878,7 +1162,7 @@ final class PinsModeController: NSObject {
         let width = across.width
         var natural = threadHeight
         if natural <= 0 {
-            natural = host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            natural = sizer?(width) ?? 0
         }
         let arrow = PinThreadPopoverView.arrowSize.height
         var bottomLimit = stepper.isHidden ? safe.maxY - Self.edgeMargin : stepper.frame.minY - Self.edgeMargin
@@ -915,9 +1199,17 @@ final class PinsModeController: NSObject {
     @objc private func filtersTapped() { presentFilters() }
 
     /// The filters sheet, presented over the overlay.
+    /// The filters sheet's height when it opens (iOS 16 and later): every section and the button,
+    /// at the default text size; larger text scrolls, or the sheet is pulled up to full height.
+    static let filtersSheetHeight: CGFloat = 600
+    @available(iOS 16.0, *)
+    static var filtersDetent: UISheetPresentationController.Detent.Identifier { .init("pintiv.filters") }
+
     func presentFilters() {
-        guard let overlay, !isTornDown, !isSuppressed, overlay.presentedViewController == nil else { return }
+        guard let overlay, !isTornDown, !isSuppressed, !isComposing, context.numberedPins,
+              overlay.presentedViewController == nil else { return }
         closeThread()
+        PinsEventLog.emit(.filtersOpened)
         let client = self.client
         let screen = context.screen
         let model = PinFiltersModel(filters: currentFilters, scope: PinsSessionState.shared.scope, versions: versions,
@@ -936,7 +1228,16 @@ final class PinsModeController: NSObject {
         host.view.accessibilityIdentifier = "pintiv.filtersSheet"
         host.modalPresentationStyle = .pageSheet
         if let sheet = host.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
+            // Tall enough for every section down to Type and "Show N pins"; a half
+            // sheet hid Type under the button. iOS 15 has no custom height: it opens large.
+            if #available(iOS 16.0, *) {
+                let fits = UISheetPresentationController.Detent.custom(identifier: Self.filtersDetent) { context in
+                    min(Self.filtersSheetHeight, context.maximumDetentValue)
+                }
+                sheet.detents = [fits, .large()]
+            } else {
+                sheet.detents = [.large()]
+            }
             sheet.prefersGrabberVisible = true
         }
         filtersModel = model
@@ -955,11 +1256,11 @@ final class PinsModeController: NSObject {
     func applyFilters(_ filters: PinFilters, scope: PinsScope? = nil) {
         PinsSessionState.shared.filters = filters
         if let scope { setScope(scope) }
-        let count = filters.badgeCount(scope: PinsSessionState.shared.scope, runningVersion: context.runningVersion)
-        filterButton.setCount(count)
+        let changed = filters.changedFilters(scope: PinsSessionState.shared.scope, runningVersion: context.runningVersion)
+        filterButton.setCount(changed.count)
         dismissFilters()
         reload(choiceChanged: true)
-        PinsEventLog.emit(.filtersApplied(count: count))
+        PinsEventLog.emit(.filtersApplied(count: changed.count, filters: changed))
     }
 
     func dismissFilters(animated: Bool = true) {
@@ -1038,11 +1339,159 @@ final class PinsModeController: NSObject {
         loadTask = nil
         // An upvote or reply in flight is dropped too: no events after the session ended.
         closeThread(dropWork: true)
+        reviewLoadTask?.cancel()
+        reviewLoadTask = nil
+        hideAsk()
+        hideArchiveToast()
         // The thread's images live no longer than pin mode.
         MyFeedbackThumbnails.pinImages.clear()
         // The overlay is going: the sheet goes with it at once.
         dismissFilters(animated: false)
         layer.removeFromSuperview()
+    }
+}
+
+// MARK: App Review
+
+extension PinsModeController {
+    /// Once per pin mode, when App Review is on for this build: fetches the team's review pins for
+    /// this screen and looks whether the tip shows.
+    func startReview() {
+        guard !isTornDown, !reviewRequested, let review = context.review else { return }
+        reviewRequested = true
+        showAskIfNeeded(review)
+        guard let client = context.reviewClient, let screen = review.screenKey else { return }
+        let app = review.setup.app
+        reviewLoadTask = Task { @MainActor [weak self] in
+            // The client's call runs off the main thread; the result comes back here.
+            let result = await client.reviewPins(screen: screen, app: app)
+            guard !Task.isCancelled, let self, !self.isTornDown else { return }
+            self.reviewLoadTask = nil
+            switch result {
+            case .success(let pins):
+                self.reviewPins = Array(pins.prefix(ReviewPin.maxPins))
+                self.place()
+            case .failure:
+                // Nothing is shown about it: pin mode goes on without them.
+                PintivUILog.debug("review pins load failed")
+            }
+            self.screenContentChanged()
+        }
+    }
+
+    /// Makes the review pins' views (under the numbered pins' controls, over the screenshot).
+    func placeReviewPins() {
+        reviewPinViews.forEach { $0.removeFromSuperview() }
+        reviewPinViews = reviewPins.map { pin in
+            let view = TeamPinView(pin: pin, theme: theme)
+            view.addTarget(self, action: #selector(reviewPinTapped(_:)), for: .touchUpInside)
+            return view
+        }
+        // Above the numbered pins (they were inserted at the bottom), under the controls.
+        for view in reviewPinViews { layer.insertSubview(view, at: pinViews.count) }
+    }
+
+    @objc func reviewPinTapped(_ sender: TeamPinView) {
+        PintivFailSafe.run(.pins) {
+            if threadAnchor == .reviewPin(sender.pinId) {
+                closeThread()
+                return
+            }
+            openReviewPin(id: sender.pinId)
+        }
+    }
+
+    /// Opens a review pin's thread (as a tap on it would). For tests and actions too.
+    func openReviewPin(id: String) {
+        guard let overlay, !isTornDown, let pin = reviewPins.first(where: { $0.id == id }) else { return }
+        closeThread()
+        selectedIndex = nil
+        updateStepper()
+        let send: (@Sendable (String) async -> Result<PinReply, APIFailure>)?
+        if let client = context.reviewClient, let app = context.review?.setup.app {
+            send = { text in await client.replyToReviewPin(pinId: id, text: text, app: app) }
+        } else {
+            send = nil
+        }
+        let model = ReviewPinThreadModel(pin: pin, send: send)
+        model.onReplied = { [weak self] reply in self?.reviewPinReplied(id: id, reply: reply) }
+        let host = ReviewPinThreadViewController(model: model, theme: theme)
+        host.onHeightChange = { [weak self] height in
+            guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
+            self.threadHeight = height
+            self.layoutThread()
+        }
+        host.onClose = { [weak self] in self?.closeThread() }
+        reviewThreadModel = model
+        presentThread(host, sizer: { [weak host] width in
+            host?.naturalHeight(width: width) ?? 0
+        }, anchor: .reviewPin(id), overlay: overlay)
+        layoutThread()
+        PinsEventLog.emit(.reviewPinOpened)
+        guard let popover = threadPopover else { return }
+        focusMovesForTests += 1
+        UIAccessibility.post(notification: .layoutChanged, argument: popover)
+    }
+
+    /// A reply went in: the pin's copy keeps it, so the thread shows it when opened again.
+    private func reviewPinReplied(id: String, reply: PinReply) {
+        guard !isTornDown, let index = reviewPins.firstIndex(where: { $0.id == id }) else { return }
+        var pin = reviewPins[index]
+        pin.replies.append(reply)
+        if pin.replies.count > ReviewPin.maxReplies { pin.replies.removeFirst(pin.replies.count - ReviewPin.maxReplies) }
+        pin.replyCount += 1
+        reviewPins[index] = pin
+    }
+
+    // MARK: The tip
+
+    /// The tip shows when the team asked for a screen other than this one and "Got it" wasn't
+    /// tapped for this build (read off the main thread).
+    private func showAskIfNeeded(_ review: ReviewPinsContext) {
+        guard let screen = ReviewAskLogic.screen(openRequests: review.setup.openRequests,
+                                                 current: review.screenKey ?? context.screen) else { return }
+        let buildKey = review.setup.buildKey
+        isCheckingAsk = true
+        askStore.isDismissed(buildKey) { [weak self] dismissed in
+            guard let self else { return }
+            self.isCheckingAsk = false
+            guard !self.isTornDown, !dismissed, self.askCard == nil else {
+                self.screenContentChanged()
+                return
+            }
+            self.showAsk(screen: screen, buildKey: buildKey)
+        }
+    }
+
+    private func showAsk(screen: String, buildKey: String) {
+        let card = ReviewAskCardView(screen: screen, theme: theme)
+        card.onGotIt = { [weak self] in self?.askDismissed(buildKey: buildKey) }
+        card.alpha = controlsAlpha
+        layer.addSubview(card)
+        askCard = card
+        askScreen = screen
+        applyVisibility()
+        PinsEventLog.emit(.reviewAskShown)
+        overlay?.pinsModeReviewLayerChanged()
+        overlay?.view.setNeedsLayout()
+        screenContentChanged()
+    }
+
+    /// "Got it": the tip goes, for this build, kept on the device.
+    func askDismissed(buildKey: String) {
+        guard !isTornDown, askCard != nil else { return }
+        askStore.dismiss(buildKey)
+        hideAsk()
+        PinsEventLog.emit(.reviewAskDismissed)
+        overlay?.pinsModeReviewLayerChanged()
+        overlay?.view.setNeedsLayout()
+        screenContentChanged()
+    }
+
+    private func hideAsk() {
+        askCard?.removeFromSuperview()
+        askCard = nil
+        askScreen = nil
     }
 }
 
@@ -1083,8 +1532,29 @@ final class PinsFeatureOffWatcher: PinsClient {
         await watched(await inner.setReaction(feedbackId: feedbackId, reaction: reaction, on: on))
     }
 
+    func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
+                          on: Bool) async -> Result<ReplyReactionState, APIFailure> {
+        await watched(await inner.setReplyReaction(feedbackId: feedbackId, replyId: replyId, reaction: reaction, on: on))
+    }
+
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
         await watched(await inner.reply(feedbackId: feedbackId, text: text, images: images))
+    }
+
+    func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure> {
+        await watched(await inner.setArchived(feedbackId: feedbackId, archived: archived, from: from))
+    }
+
+    func deleteFeedback(feedbackId: String) async -> Result<Void, APIFailure> {
+        await watched(await inner.deleteFeedback(feedbackId: feedbackId))
+    }
+
+    func deleteReply(feedbackId: String, replyId: String) async -> Result<Void, APIFailure> {
+        await watched(await inner.deleteReply(feedbackId: feedbackId, replyId: replyId))
+    }
+
+    func editFeedback(feedbackId: String, text: String) async -> Result<FeedbackEdited, APIFailure> {
+        await watched(await inner.editFeedback(feedbackId: feedbackId, text: text))
     }
 
     private func watched<Value>(_ result: Result<Value, APIFailure>) async -> Result<Value, APIFailure> {

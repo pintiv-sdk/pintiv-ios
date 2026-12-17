@@ -131,8 +131,10 @@ extension APIRequests {
     /// `POST /v1/sdk/diagnostics`: the project key alone (no install ID, identity token, session or
     /// app ID), a fixed `User-Agent` and `Accept-Language` (so the system's, with the app's name,
     /// build and the device's languages, isn't sent), and the report.
+    /// Never over a network in Low Data Mode (nobody waits on it; it is then dropped, as any
+    /// report that doesn't get through).
     package static func sdkDiagnostics(projectKey: String, base: APIBase?, body: Data) -> APIRequest {
-        APIRequest(operationId: "postSdkDiagnostics", method: .post, path: "/v1/sdk/diagnostics",
+        var request = APIRequest(operationId: "postSdkDiagnostics", method: .post, path: "/v1/sdk/diagnostics",
                    headers: [
                        "X-Project-Key": projectKey,
                        "Content-Type": jsonType,
@@ -141,6 +143,8 @@ extension APIRequests {
                        "Accept-Language": "en",
                    ],
                    body: body, base: base)
+        request.allowsConstrainedNetworkAccess = false
+        return request
     }
 }
 

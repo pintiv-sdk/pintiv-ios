@@ -31,10 +31,10 @@ struct PickScreenPosition: Equatable, Sendable {
 enum PickScreenHintKind: Equatable, Sendable {
     /// Nothing (after a send, as approved).
     case none
-    /// "1. Navigate to the screen you want to give feedback on" / "2. Then tap this icon".
+    /// "1. Navigate to the screen you want" / "2. Then tap this icon to drop feedback".
     case navigate
-    /// After a drag left pin mode to scroll: "1. Scroll or go to the part you want" /
-    /// "2. Then tap this icon".
+    /// After a drag left pin mode to scroll: "1. Scroll or go to the screen you want" /
+    /// "2. Then tap this icon to drop feedback".
     case scroll
     /// The tour's after-send tip, once, after the first send: "Sent! You're still giving
     /// feedback…" with "Got it".

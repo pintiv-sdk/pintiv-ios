@@ -10,6 +10,8 @@ enum PintivStrings {
     static let noScreenshot = "No screenshot"
     static let noScreenshotHint = "Continues without a screenshot."
     static let pill = "Tap anywhere to leave feedback"
+    /// The pill while the pin waits to drop again (the dock was swiped down).
+    static let redropPill = "Tap where it's wrong. Your text is kept."
     static let canvasLabel = "Screenshot of this screen"
     static let canvasHintNoPin = "Double-tap to place a pin in the center. Pinch to zoom."
     static let canvasHintPinned = "Swipe up or down for actions that move the pin."
@@ -34,7 +36,7 @@ enum PintivStrings {
     static let chooserCaptureTitle = "Point at the app"
     static let chooserCaptureSubtitle = "Tap a spot in the app and leave a comment."
     static let chooserCaptureHint = "Closes this sheet so you can drop a pin."
-    static let chooserIdeasTitle = "Open your ideas board"
+    static let chooserIdeasTitle = "Explore ideas"
     static let chooserIdeasSubtitle = "Suggest improvements and vote on ideas."
     static let chooserLinkHint = "Opens in a Safari view. pintiv sends nothing with it."
     static let chooserClose = "Close"
@@ -49,11 +51,11 @@ enum PintivStrings {
     static let chooserDefaultLinkNote = "The ideas board opens in a browser inside the app."
 
     // Go to the screen.
-    static let pickScreenHintStep1 = "1. Navigate to the screen you want to give feedback on"
-    static let pickScreenHintStep2 = "2. Then tap this icon"
+    static let pickScreenHintStep1 = "1. Navigate to the screen you want"
+    static let pickScreenHintStep2 = "2. Then tap this icon to drop feedback"
     static let pickScreenHint = pickScreenHintStep1 + "\n" + pickScreenHintStep2
     /// After a drag left pin mode to scroll.
-    static let pickScreenScrollHintStep1 = "1. Scroll or go to the part you want"
+    static let pickScreenScrollHintStep1 = "1. Scroll or go to the screen you want"
     static let pickScreenScrollHint = pickScreenScrollHintStep1 + "\n" + pickScreenHintStep2
     /// Pin mode's VoiceOver action: the same switch as a drag.
     static let scrollAppFirst = "Scroll the app first"
@@ -94,7 +96,9 @@ enum PintivStrings {
     static let hideBottomThird = "Hide the bottom third"
 
     // Offline.
-    static let savedOffline = "Saved. Sends when you're back online."
+    static let savedOffline = "Saved on your device. We'll send it when you're back online."
+    /// Online, but the server couldn't take it now (`429`, `5xx`): saved, and it tries again.
+    static let savedRetryLater = "Saved. Sends in a little while."
     /// "2 saved reports sent", "1 saved report sent".
     static func savedReportsSent(_ count: Int) -> String {
         "\(count) saved \(count == 1 ? "report" : "reports") sent"
@@ -169,10 +173,14 @@ enum PintivStrings {
     /// "Filters, 2 on", or "Filters" when none is on.
     static func filtersLabel(on count: Int) -> String { count > 0 ? "\(filters), \(count) on" : filters }
 
-    /// "Pin 2: Smooth pursuits starts…"
-    static func pinThreadLabel(number: Int, preview: String) -> String {
+    /// What the person's own pins show instead of their number.
+    static let yourPinMark = "Y"
+
+    /// "Pin 2: Smooth pursuits starts…", or "Your pin 2: …" for the person's own.
+    static func pinThreadLabel(number: Int, preview: String, mine: Bool = false) -> String {
+        let name = mine ? "Your pin \(number)" : "Pin \(number)"
         let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Pin \(number)" : "Pin \(number): \(trimmed)"
+        return trimmed.isEmpty ? name : "\(name): \(trimmed)"
     }
 
     /// "↑ 3 above" and "↓ 2 below" (the edge markers).

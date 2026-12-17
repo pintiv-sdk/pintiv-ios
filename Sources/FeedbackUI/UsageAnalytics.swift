@@ -184,10 +184,17 @@ final class UsageAnalytics {
         put("from", properties.from)
         put("source", properties.source)
         put("via", properties.via)
+        put("sample", properties.sample)
         if let haptics = properties.haptics { candidates["haptics"] = .bool(haptics) }
         if let drew = properties.drew { candidates["drew"] = .bool(drew) }
         if let updates = properties.updates { candidates["updates"] = .bool(updates) }
         if let on = properties.on { candidates["on"] = .bool(on) }
+        // The reaction's target goes as the spec's `on` (never set with `updatesToggled`'s Bool).
+        put("on", properties.target)
+        // `pinsFiltersApplied`: which filters differ, each as true or false (never a value).
+        if let filters = properties.filters {
+            for name in UsageEventSpec.filterNames { candidates[name] = .bool(filters.contains(name)) }
+        }
         // `entry` as the spec spells it: the open feedback's, else the event's own
         // (`pickScreenShown`, before feedback opens).
         if let flow {

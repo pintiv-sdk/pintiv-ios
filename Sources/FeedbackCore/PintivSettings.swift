@@ -3,14 +3,14 @@ import os
 
 /// SDK-wide settings. Reading and writing are thread-safe and cheap: nothing here does work at
 /// app launch beyond storing a value.
-public enum PintivSettings {
+package enum PintivSettings {
     private static let lock = OSAllocatedUnfairLockShim()
     private static var _isCaptureEnabled = true
 
     /// The remote-off flag. When false, capture returns `.unavailable(.disabled)` without
     /// touching any window, and the feedback flow continues text-only.
     /// A plain setting for now; later it will be fed from the project's remote config.
-    public static var isCaptureEnabled: Bool {
+    package static var isCaptureEnabled: Bool {
         get { lock.withLock { _isCaptureEnabled } }
         set { lock.withLock { _isCaptureEnabled = newValue } }
     }

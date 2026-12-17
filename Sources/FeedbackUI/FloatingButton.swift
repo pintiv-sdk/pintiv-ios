@@ -39,7 +39,7 @@ final class FloatingButtonController {
     }
 
     /// The app's theme with the cached config's branding (before the first open in a launch, the
-    /// one kept from the last config): called by `setTheme` and on each open, so the button takes
+    /// one kept from the last config): called when `Pintiv.theme` is set and on each open, so the button takes
     /// a new Branding on the next open.
     func applyTheme() {
         guard let window, let controller = window.rootViewController as? FloatingButtonViewController else { return }

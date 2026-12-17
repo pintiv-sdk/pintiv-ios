@@ -2,19 +2,19 @@ import FeedbackCore
 import UIKit
 
 /// The screen pins belong to, for pin mode: the name given to
-/// `Pintiv.setScreen`, or else the class name of the view controller on top of the app's window
+/// `Pintiv.screen`, or else the class name of the view controller on top of the app's window
 /// (as Android uses the activity's). Main thread; a few pointer reads, bounded.
 enum ScreenName {
     /// The most view controllers followed down from the window's root.
     static let maxDepth = 32
 
-    /// The `setScreen` name, or else the top view controller's class name (nil: neither).
+    /// The `Pintiv.screen` name, or else the top view controller's class name (nil: neither).
     @MainActor
     static func current(appWindow: UIWindow?) -> String? {
         resolve(named: PintivStore.shared.read(\.screen), appWindow: appWindow)
     }
 
-    /// `named` (the `setScreen` name) wins; nil or empty: the top view controller's class name.
+    /// `named` (the `Pintiv.screen` name) wins; nil or empty: the top view controller's class name.
     @MainActor
     static func resolve(named: String?, appWindow: UIWindow?) -> String? {
         if let named, !named.isEmpty { return named }
@@ -22,7 +22,7 @@ enum ScreenName {
     }
 
     /// The class name of the view controller on top of the app's window, without its module, cut
-    /// to 100 characters as `setScreen` cuts names. Nil: no window, one of pintiv's, or no root.
+    /// to 100 characters as `Pintiv.screen` cuts names. Nil: no window, one of pintiv's, or no root.
     @MainActor
     static func fallback(appWindow: UIWindow?) -> String? {
         guard let window = appWindow, !(window is PintivOverlayWindow), !(window is PintivPassThroughWindow),

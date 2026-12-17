@@ -18,7 +18,7 @@ import UIKit
 ///   per fingerprint per launch, in the background. Never the error's message or the exception's
 ///   reason (they can hold the app's or the person's text).
 ///
-/// Settings calls (`configure`, `setScreen`, `identify`, `reset`, …) keep storing what they are
+/// Settings calls (`configure`, `screen`, `identify`, `reset`, …) keep storing what they are
 /// given after that, so `reset()` still forgets the user.
 ///
 /// Swift can't catch a crash (a trap such as an out-of-range index): the SDK has no force unwrap,
@@ -115,6 +115,7 @@ enum PintivFailSafe {
             { FloatingButtonController.shared.refresh() },
             { TourCoordinator.shared.failSafeTripped() },
             { OutboxPillPresenter.shared.hide() },
+            { StuckSignalsCoordinator.shared.stop(dropping: false) },
         ]
         for step in steps {
             _ = PNTVPerformGuarded { MainActor.assumeIsolated { step() } }

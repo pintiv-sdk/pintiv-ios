@@ -21,4 +21,10 @@ BOOL PNTVPerformGuardedNamed(NS_NOESCAPE void (^block)(void), NSString * _Nullab
 /// is marked as the app's and raised again, so pintiv's guards let it through to the app.
 void PNTVPerformHostCode(NS_NOESCAPE void (^block)(void));
 
+/// A `WKUserScript` of `source`, injected at document start into every frame, in `world` (a
+/// `WKContentWorld`), made through the runtime (WebKit isn't linked): nil when WebKit's class or
+/// initialiser isn't there, or when making it raised an exception (caught and dropped).
+/// In Objective-C so the runtime's alloc and init keep their ownership rules.
+id _Nullable PNTVMakeUserScript(NSString *source, id world);
+
 NS_ASSUME_NONNULL_END

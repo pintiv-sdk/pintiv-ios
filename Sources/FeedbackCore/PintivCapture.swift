@@ -11,11 +11,11 @@ import UniformTypeIdentifiers
 /// runs on a background queue. The capture never writes to disk, never throws, and returns
 /// `.unavailable` on any failure so the feedback flow can continue text-only.
 @MainActor
-public enum PintivCapture {
+package enum PintivCapture {
 
     /// The mode used when a caller doesn't choose one, chosen from capture measurements on
     /// devices and simulators.
-    public nonisolated static let defaultMode: CaptureMode = .drawHierarchyAfterUpdates
+    package nonisolated static let defaultMode: PintivCaptureMode = .drawHierarchyAfterUpdates
 
     /// At most one capture runs at a time; a second call while one runs returns `.busy`.
     /// Internal (not private) so the tests can check the guard deterministically.
@@ -23,35 +23,31 @@ public enum PintivCapture {
 
     private static let encodeQueue = DispatchQueue(label: "pintiv.capture.encode", qos: .userInitiated)
 
-    // MARK: Public API
+    /// Runs `WebFieldProbe`'s script in web views. Tests replace it.
+    static var webScriptEvaluator: WebScriptEvaluator = RuntimeWebScriptEvaluator()
+
+    // MARK: Package API (pintiv's own feedback flow; not public: apps get capture through feedback)
 
     /// Captures a scene of the app: `scene` when given (pass the scene feedback was opened from),
     /// otherwise the foreground app scene that holds the key window. Call from the main thread (or
     /// any async context: the function hops to the main actor). Never throws; returns
     /// `.unavailable` with a reason when there is no screenshot.
-    public static func capture(_ options: CaptureOptions = CaptureOptions(),
-                               in scene: UIWindowScene? = nil) async -> CaptureOutcome {
+    package static func capture(_ options: PintivCaptureOptions = PintivCaptureOptions(),
+                                in scene: UIWindowScene? = nil) async -> PintivCaptureOutcome {
         await capture(options, in: scene, onMasked: nil)
     }
 
     /// `capture(_:in:)`, calling `onMasked` on the main thread with the masked bitmap as soon as
     /// it is drawn, before the JPEG is encoded, so pintiv's own UI can show it at once.
     /// Package-only: the bitmap never leaves the SDK.
-    package static func capture(_ options: CaptureOptions, in scene: UIWindowScene?,
-                                onMasked: (@MainActor (CGImage) -> Void)?) async -> CaptureOutcome {
+    package static func capture(_ options: PintivCaptureOptions, in scene: UIWindowScene?,
+                                onMasked: (@MainActor (CGImage) -> Void)?) async -> PintivCaptureOutcome {
         guard PintivSettings.isCaptureEnabled else { return .unavailable(.disabled) }
         guard let target = foregroundTarget(in: scene) else { return .unavailable(.noForegroundScene) }
-        return await capture(windows: target.windows, canvasBounds: target.canvas,
+        let windows = drawable(target.windows, options: options)
+        guard !windows.isEmpty else { return .unavailable(.noForegroundScene) }
+        return await capture(windows: windows, canvasBounds: target.canvas,
                              screenScale: target.screenScale, options: options, onMasked: onMasked)
-    }
-
-    /// Completion-handler form of `capture(_:)`. The completion runs on the main queue.
-    public static func capture(_ options: CaptureOptions = CaptureOptions(), in scene: UIWindowScene? = nil,
-                               completion: @escaping @MainActor (CaptureOutcome) -> Void) {
-        Task { @MainActor in
-            let outcome = await capture(options, in: scene)
-            completion(outcome)
-        }
     }
 
     // MARK: Internals (internal for tests)
@@ -77,8 +73,8 @@ public enum PintivCapture {
     /// The app's own window scenes only (not an external display), preferring the one with the key
     /// window, then any foreground-active one, then any foreground-inactive one. `connectedScenes`
     /// is a Set, so without this order an iPad with two scenes could capture the wrong one.
-    /// Public so the feedback UI opens its overlay in the scene it captures.
-    public static func preferredScene() -> UIWindowScene? {
+    /// Package access so the feedback UI opens its overlay in the scene it captures.
+    package static func preferredScene() -> UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .filter { $0.session.role == .windowApplication }
@@ -105,43 +101,76 @@ public enum PintivCapture {
             .map(\.element)
     }
 
+    /// The windows drawn for `options`: without UIKit's keyboard windows when it leaves them out.
+    package static func drawable(_ windows: [UIWindow], options: PintivCaptureOptions) -> [UIWindow] {
+        options.leavesOutKeyboard ? windows.filter { !isKeyboardWindow($0) } : windows
+    }
+
     /// The mode a window is drawn with. The keyboard's system windows can't be snapshotted
     /// in-process: drawHierarchy on them painted the whole canvas black on iOS 26.5. layer.render
     /// draws their local parts (input accessory views) and leaves the remote keyboard transparent.
-    static func drawMode(for window: UIWindow, requested: CaptureMode) -> CaptureMode {
+    static func drawMode(for window: UIWindow, requested: PintivCaptureMode) -> PintivCaptureMode {
         isKeyboardWindow(window) ? .layerRender : requested
     }
 
     /// Whether the window is one of UIKit's keyboard windows (text effects or remote keyboard).
     /// Matched by class name only: no private API is called.
-    static func isKeyboardWindow(_ window: UIWindow) -> Bool {
+    package static func isKeyboardWindow(_ window: UIWindow) -> Bool {
         let name = NSStringFromClass(type(of: window))
         return name.hasSuffix("TextEffectsWindow") || name.hasSuffix("RemoteKeyboardWindow")
     }
 
     /// Captures the given windows onto a canvas. Used by `capture(_:)` and by tests (which pass
     /// windows they made themselves).
-    /// `renderer` draws one mode; tests replace it to check the fallback order.
+    /// `renderer` draws one mode; tests replace it to check the fallback order. Nil: `render`, at
+    /// `options.hiding`.
     static func capture(windows: [UIWindow], canvasBounds: CGRect, screenScale: CGFloat,
-                        options: CaptureOptions,
+                        options: PintivCaptureOptions,
                         onMasked: (@MainActor (CGImage) -> Void)? = nil,
-                        renderer: @MainActor ([UIWindow], CGRect, CGFloat, CaptureMode) -> RenderResult = render)
-        async -> CaptureOutcome {
+                        renderer: (@MainActor ([UIWindow], CGRect, CGFloat, PintivCaptureMode) -> RenderResult)? = nil)
+        async -> PintivCaptureOutcome {
         guard PintivSettings.isCaptureEnabled else { return .unavailable(.disabled) }
         guard !isCapturing else { return .unavailable(.busy) }
-        isCapturing = true
-        defer { isCapturing = false }
+        let holdsSlot = options.holdsCaptureSlot
+        if holdsSlot { isCapturing = true }
+        defer { if holdsSlot { isCapturing = false } }
 
-        let start = CACurrentMediaTime()
         guard let scale = MaskGeometry.outputScale(canvasSize: canvasBounds.size, screenScale: screenScale,
                                                    maxLongEdge: options.clampedLongEdge) else {
             return .unavailable(.noForegroundScene)
         }
 
+        let hiding = options.hiding
+        // Web pages' password and one-time-code inputs: asked of each web view
+        // the level doesn't cover whole, before drawing. The main thread is free while the pages
+        // answer (150 ms at most); only the walk that finds the web views and the probe's own work
+        // count as main-thread time.
+        let discoveryStart = CACurrentMediaTime()
+        let toScan = webViewsToScan(windows: windows, hiding: hiding)
+        let discoveryMilliseconds = (CACurrentMediaTime() - discoveryStart) * 1000
+        let webFields = await WebFieldProbe.scan(toScan, evaluator: webScriptEvaluator)
+        guard PintivSettings.isCaptureEnabled else { return .unavailable(.disabled) }
+        var windows = windows
+        if !toScan.isEmpty {
+            // The app may have gone to the background, or windows away, while the pages answered.
+            guard UIApplication.shared.applicationState != .background else { return .unavailable(.noForegroundScene) }
+            windows = orderedCapturableWindows(windows).filter { window in
+                guard let scene = window.windowScene else { return true }
+                return scene.activationState != .background && scene.activationState != .unattached
+            }
+            guard !windows.isEmpty else { return .unavailable(.noForegroundScene) }
+        }
+
+        let start = CACurrentMediaTime()
+        let extraMasks = options.extraMasks
+        let renderer = renderer ?? { windows, canvas, scale, mode in
+            render(windows: windows, canvasBounds: canvas, scale: scale, mode: mode, hiding: hiding,
+                   webFields: webFields, extraMasks: extraMasks)
+        }
         let modes = options.allowsFallback ? options.mode.fallbackOrder : [options.mode]
-        var failed: [CaptureMode] = []
+        var failed: [PintivCaptureMode] = []
         var rendered: RenderedImage?
-        var lastFailure: CaptureUnavailableReason = .renderFailed
+        var lastFailure: PintivCaptureUnavailableReason = .renderFailed
         for mode in modes {
             switch renderer(windows, canvasBounds, scale, mode) {
             case .success(let image):
@@ -159,7 +188,8 @@ public enum PintivCapture {
         guard let image = rendered, let usedMode = modes.dropFirst(failed.count).first else {
             return .unavailable(lastFailure)
         }
-        let mainMilliseconds = (CACurrentMediaTime() - start) * 1000
+        let mainMilliseconds = (CACurrentMediaTime() - start) * 1000 + discoveryMilliseconds +
+            webFields.mainThreadMilliseconds
         onMasked?(image.cgImage)
 
         let quality = options.clampedQuality
@@ -169,11 +199,50 @@ public enum PintivCapture {
             }
         }
         guard let jpeg else { return .unavailable(.encodingFailed) }
-        let totalMilliseconds = (CACurrentMediaTime() - start) * 1000
-        return .captured(CaptureResult(jpegData: jpeg, width: image.cgImage.width, height: image.cgImage.height,
-                                       mode: usedMode, failedModes: failed, windowCount: windows.count,
-                                       maskRects: image.maskRects, mainThreadMilliseconds: mainMilliseconds,
-                                       totalMilliseconds: totalMilliseconds, maskedImage: options.keepsMaskedImage ? image.cgImage : nil))
+        let totalMilliseconds = (CACurrentMediaTime() - start) * 1000 + webFields.wallMilliseconds + discoveryMilliseconds
+        var result = PintivCaptureResult(jpegData: jpeg, width: image.cgImage.width, height: image.cgImage.height,
+                                         mode: usedMode, failedModes: failed, windowCount: windows.count,
+                                         maskRects: image.maskRects, mainThreadMilliseconds: mainMilliseconds,
+                                         totalMilliseconds: totalMilliseconds, maskedImage: options.keepsMaskedImage ? image.cgImage : nil,
+                                         hiding: hiding)
+        result.webViewsScanned = toScan.count
+        result.webFieldMainThreadMilliseconds = discoveryMilliseconds + webFields.mainThreadMilliseconds
+        result.webFieldWaitMilliseconds = webFields.wallMilliseconds
+        result.webViewCoverReasons = webViewCoverReasons(toScan, webFields)
+        return .captured(result)
+    }
+
+    /// The usage reason (`WebFieldScan.Reason.usageReason`) of each web view in `asked` that the
+    /// probe's answers cover whole: one per web view, a web view listed twice counted once.
+    @_optimize(size)
+    static func webViewCoverReasons(_ asked: [UIView], _ scans: WebFieldScans) -> [String] {
+        var reasons: [String] = []
+        // A handful of web views: a web view seen earlier in the list is found by a plain search,
+        // which needs no set of identifiers.
+        for index in asked.indices {
+            let webView = asked[index]
+            var seenEarlier = false
+            for earlier in 0..<index where asked[earlier] === webView {
+                seenEarlier = true
+                break
+            }
+            if seenEarlier { continue }
+            guard case .coverWhole(let reason) = scans.scan(for: webView), let usage = reason.usageReason else { continue }
+            reasons.append(usage)
+        }
+        return reasons
+    }
+
+    /// The web views whose pages the probe asks (`MaskCollector.webViewsToScan`): one walk of the
+    /// windows at `hiding`, skipped when WebKit isn't loaded (then there are no web views).
+    static func webViewsToScan(windows: [UIWindow], hiding: ScreenshotHiding) -> [UIView] {
+        guard NSClassFromString("WKWebView") != nil else { return [] }
+        var collector = MaskCollector(hiding: hiding)
+        for window in windows {
+            collector.collect(in: window, windowFrameOnCanvas: window.frame)
+        }
+        // A failed walk fails the render's own walks too: nothing to ask.
+        return collector.failed ? [] : collector.webViewsToScan
     }
 
     struct RenderedImage: @unchecked Sendable {
@@ -184,13 +253,18 @@ public enum PintivCapture {
 
     enum RenderResult {
         case success(RenderedImage)
-        case failure(CaptureUnavailableReason)
+        case failure(PintivCaptureUnavailableReason)
     }
 
     /// Draws the windows and paints the masks in one bitmap context, so the pixels are masked
     /// before any image object exists. On any failure the whole bitmap is painted over before the
-    /// context closes, so a failed render never yields unmasked pixels either.
-    static func render(windows: [UIWindow], canvasBounds: CGRect, scale: CGFloat, mode: CaptureMode) -> RenderResult {
+    /// context closes, so a failed render never yields unmasked pixels either. `hiding` sets what is
+    /// masked (`MaskCollector`); `webFields`, what the probe found in web views (none: each web view
+    /// the level doesn't cover whole is covered whole). `extraMasks` (canvas points, like the
+    /// collected masks) are painted too, whatever `hiding` says.
+    static func render(windows: [UIWindow], canvasBounds: CGRect, scale: CGFloat, mode: PintivCaptureMode,
+                       hiding: ScreenshotHiding = .standard, webFields: WebFieldScans = WebFieldScans(),
+                       extraMasks: [CGRect] = []) -> RenderResult {
         let pixelSize = MaskGeometry.pixelSize(canvasSize: canvasBounds.size, scale: scale)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1 // the context is in image pixels; drawing is scaled explicitly below
@@ -200,11 +274,11 @@ public enum PintivCapture {
         let fullImage = CGRect(origin: .zero, size: pixelSize)
 
         var drawn = true
-        var collector = MaskCollector()
+        var collector = MaskCollector(hiding: hiding, webFields: webFields)
         var pixelMasks: [CGRect] = []
 
         // First mask pass, before drawing: where private views are on screen right now.
-        var preDrawCollector = MaskCollector()
+        var preDrawCollector = MaskCollector(hiding: hiding, webFields: webFields)
         for window in windows {
             preDrawCollector.collect(in: window, windowFrameOnCanvas: window.frame)
         }
@@ -261,7 +335,8 @@ public enum PintivCapture {
                 return
             }
             cg.setFillColor(UIColor(white: 0.18, alpha: 1).cgColor)
-            for rect in preDrawCollector.rects + collector.rects {
+            let usableExtras = extraMasks.filter { MaskGeometry.isUsable($0) }
+            for rect in preDrawCollector.rects + collector.rects + usableExtras {
                 let canvasRect = rect.offsetBy(dx: -canvasBounds.minX, dy: -canvasBounds.minY)
                 if let pixelRect = MaskGeometry.imageRect(forCanvasRect: canvasRect, scale: scale,
                                                           imagePixelSize: pixelSize) {

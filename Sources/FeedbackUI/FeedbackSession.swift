@@ -57,7 +57,7 @@ final class FeedbackSession {
     private(set) var composer: ComposerModel?
     /// The captured screenshot as the composer takes it (the JPEG, its bitmap and the app's masks).
     private var capturedScreenshot: ComposerScreenshot?
-    private var captureMetadata: CaptureMetadata?
+    private(set) var captureMetadata: CaptureMetadata?
     /// What a kept draft needs, beyond the draft, to come back as it was: the captured JPEG and the
     /// masks (so the customer's stay undoable), and the email of a code step left open to read the
     /// email. Data only (images are decoded again on restore); memory only; one at most.
@@ -86,16 +86,58 @@ final class FeedbackSession {
     var sceneProvider: @MainActor () -> UIWindowScene? = { PintivCapture.preferredScene() }
     /// Captures the scene. The second argument is called with the masked bitmap as soon as it is
     /// drawn (before the JPEG is encoded), so the overlay shows it at once.
-    var captureProvider: @MainActor (UIWindowScene?, @escaping @MainActor (CGImage) -> Void) async -> CaptureOutcome = {
-        scene, onMasked in
-        await PintivCapture.capture(FeedbackSession.captureOptions, in: scene, onMasked: onMasked)
+    /// The default capture masks at `captureHiding` (`liveCapture`).
+    var captureProvider: @MainActor (UIWindowScene?, @escaping @MainActor (CGImage) -> Void) async -> PintivCaptureOutcome = {
+        scene, onMasked in await FeedbackSession.liveCapture(scene, onMasked)
+    }
+    /// The capture itself, given the options: FeedbackCore's. Tests replace it to see the options
+    /// the session's own capture asks for.
+    static var windowCapture: @MainActor (PintivCaptureOptions, UIWindowScene?, (@MainActor (CGImage) -> Void)?) async
+        -> PintivCaptureOutcome = { options, scene, onMasked in
+            await PintivCapture.capture(options, in: scene, onMasked: onMasked)
+        }
+
+    /// The session's own capture: `windowCapture` at this open's level.
+    static func liveCapture(_ scene: UIWindowScene?, _ onMasked: @escaping @MainActor (CGImage) -> Void) async
+        -> PintivCaptureOutcome {
+        let outcome = await windowCapture(captureOptions(hiding: shared.captureHiding), scene, onMasked)
+        emitWebViewsCoveredWhole(outcome)
+        return outcome
     }
 
-    /// The default options, keeping the masked bitmap for display.
-    static var captureOptions: CaptureOptions {
-        var options = CaptureOptions()
+    /// `webViewCoveredWhole`, once for each web view the screenshot covered whole because its page
+    /// couldn't be read (`PintivCaptureResult.webViewCoverReasons`): at most one per web view per
+    /// capture, and none without a screenshot. Only the reason: never a URL or anything from the
+    /// page. Capped, so a screen of many web views can't flood the usage queue.
+    static func emitWebViewsCoveredWhole(_ outcome: PintivCaptureOutcome) {
+        guard let reasons = outcome.result?.webViewCoverReasons else { return }
+        for reason in reasons.prefix(maxWebViewCoveredEvents) {
+            PintivStore.shared.emit(.webViewCoveredWhole, properties: PintivEventProperties(reason: reason))
+        }
+    }
+
+    /// At most this many `webViewCoveredWhole` per capture (the probe asks at most 20 web views).
+    static let maxWebViewCoveredEvents = 20
+    /// What this session's capture hides: the project's Hide in screenshots, read at each open
+    /// from the config that open uses (`standard` without one). Sent with the screenshot as
+    /// `meta.screenshotHiding`.
+    private(set) var captureHiding: ScreenshotHiding = .standard
+
+    /// The default options, keeping the masked bitmap for display, at the `standard` level.
+    static var captureOptions: PintivCaptureOptions { captureOptions(hiding: .standard) }
+
+    /// The default options, keeping the masked bitmap for display, masking at `hiding`.
+    static func captureOptions(hiding: ScreenshotHiding) -> PintivCaptureOptions {
+        var options = PintivCaptureOptions()
         options.keepsMaskedImage = true
+        options.hiding = hiding
         return options
+    }
+
+    /// The level in a config's features setup: `standard` without one, or for any value it
+    /// doesn't know.
+    static func hiding(_ setup: FeaturesSetup?) -> ScreenshotHiding {
+        ScreenshotHiding(serverValue: setup?.screenshotHiding)
     }
     var decoder: (Data) async -> UIImage? = { data in await ScreenshotDecoder.decode(data) }
     /// Tests run without scenes; the app never opens without one.
@@ -138,18 +180,45 @@ final class FeedbackSession {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     }
 
+    /// The kind of build, for App Review's gate (a seam for tests).
+    var reviewBuildKind: @MainActor () -> BuildKind = { NetworkBridge.currentBuildKind }
+
     /// Pins on: the overlay shows the pins already left on this screen.
     private func startPins(on controller: OverlayViewController, services: FeedbackServices) {
-        guard pinsActive, let client = services.pins else { return }
+        guard let client = services.pins else { return }
+        let screen = ScreenName.current(appWindow: appWindow())
+        // App Review: a tester build with it on also shows the team's review
+        // pins and the tip. Never an App Store install, and only once feedback was asked to open.
+        let review = services.reviewPins.flatMap { reviewClient in
+            ReviewPinsGate.context(setup: reviewClient.reviewPinsSetup(), buildKind: reviewBuildKind(),
+                                   hasOpened: hasAskedToOpen, screen: screen)
+        }
+        // App Review is its own feature: with pins off, pin mode still shows its layer (the
+        // numbered pins, their filters and stepper stay off).
+        guard pinsActive || review != nil else { return }
         let context = PinsModeController.Context(
-            client: client, setup: pinsSetup, screen: ScreenName.current(appWindow: appWindow()),
+            client: client, setup: pinsSetup, screen: screen,
             runningVersion: Self.runningVersion,
             appWindow: { [weak self] in self?.appWindow() },
-            placeByScreen: pinsKeyboardAtOpen)
+            placeByScreen: pinsKeyboardAtOpen, review: review, reviewClient: review == nil ? nil : services.reviewPins,
+            numberedPins: pinsActive,
+            archiveAllowed: MyFeedbackSessionState.shared.isOn(services.features?.featuresSetup()))
         controller.startPinsMode(context)
     }
 
-    /// Drawing on (`features.drawing`, read when pin mode opens): the overlay shows the pencil.
+    /// The sandbox samples: the config's `sandboxSamples`, read when pin mode
+    /// opens, with a sandbox key (`SandboxSamples.isOn`). On screen only.
+    private func startSandboxSamples(on controller: OverlayViewController, services: FeedbackServices) {
+        let setup = services.features?.featuresSetup()
+        guard SandboxSamples.isOn(setup, projectKey: PintivStore.shared.read(\.projectKey)) else { return }
+        let context = SandboxSamplesController.Context(
+            appName: SandboxSamples.appName(config: setup?.appName),
+            clock: services.clock,
+            appWindow: { [weak self] in self?.appWindow() })
+        controller.startSandboxSamples(context)
+    }
+
+    /// Drawing on (`features.drawing`, read when pin mode opens): the dock offers Draw.
     /// Off (or no features client): pin mode as before.
     private func startDrawing(on controller: OverlayViewController, services: FeedbackServices) {
         guard DrawingGate.isOn(services.features?.featuresSetup(), environment: PinsGate.currentEnvironment) else { return }
@@ -285,6 +354,9 @@ final class FeedbackSession {
         tour().feedbackWillOpen()
         // Reports saved offline get another try (a folder listing off the main thread first).
         OutboxCoordinator.shared.feedbackOpened()
+        // The first open in this launch: the shadow-root watch for each web view on show, so the
+        // pages they load from now on have it (ShadowRootWatch).
+        ShadowRootWatch.feedbackOpened()
         hasAskedToOpen = true
         // An open from a named button names it on the config request it makes (never a capture
         // that continues a flow: its open sent it already).
@@ -453,6 +525,8 @@ final class FeedbackSession {
         pinsActive = pinsAvailable(services)
         let keyboardVisible = keyboardVisibleProvider()
         pinsKeyboardAtOpen = keyboardVisible
+        // Hide in screenshots, from this open's config (the newest: a dashboard change shows now).
+        captureHiding = Self.hiding(services.features?.featuresSetup())
         phase = .capturing
         startObservingScene(scene)
 
@@ -557,15 +631,16 @@ final class FeedbackSession {
     }
 
     /// The masked JPEG is ready: kept for the composer (and given to it if the pin came first).
-    private func screenshotReady(_ result: CaptureResult, image: UIImage?, scene: UIWindowScene?, keyboardVisible: Bool) {
+    private func screenshotReady(_ result: PintivCaptureResult, image: UIImage?, scene: UIWindowScene?, keyboardVisible: Bool) {
         guard phase == .screenshot, let image else { return }
         let width = CGFloat(max(1, result.width)), height = CGFloat(max(1, result.height))
         let appMasks = result.maskRects.map {
             CGRect(x: $0.minX / width, y: $0.minY / height, width: $0.width / width, height: $0.height / height)
         }
         let screenshot = ComposerScreenshot(baseJPEG: result.jpegData, baseImage: image, appMasks: appMasks)
-        let metadata = Self.captureMetadata(width: result.width, height: result.height, scene: scene,
+        var metadata = Self.captureMetadata(width: result.width, height: result.height, scene: scene,
                                             keyboardVisible: keyboardVisible)
+        metadata.screenshotHiding = captureHiding.rawValue
         capturedScreenshot = screenshot
         captureMetadata = metadata
         composer?.attachScreenshot(screenshot, capture: metadata)
@@ -643,6 +718,7 @@ final class FeedbackSession {
         controller.showScreenshot(image, pixelSize: CGSize(width: cgImage.width, height: cgImage.height))
         startPins(on: controller, services: services)
         startDrawing(on: controller, services: services)
+        startSandboxSamples(on: controller, services: services)
         // pinHere: the tint and border spread from the app's button, then the prompt points at it.
         if let pinHereEntrance { controller.startPinHere(origin: pinHereEntrance.origin) }
         // The tap tip shows the first time pin mode opens.
@@ -894,9 +970,11 @@ final class FeedbackSession {
         pinHereEntrance = nil
         servicesProvider = { .live }
         sceneProvider = { PintivCapture.preferredScene() }
-        captureProvider = { scene, onMasked in
-            await PintivCapture.capture(FeedbackSession.captureOptions, in: scene, onMasked: onMasked)
+        captureProvider = { scene, onMasked in await FeedbackSession.liveCapture(scene, onMasked) }
+        FeedbackSession.windowCapture = { options, scene, onMasked in
+            await PintivCapture.capture(options, in: scene, onMasked: onMasked)
         }
+        captureHiding = .standard
         decoder = { data in await ScreenshotDecoder.decode(data) }
         allowsWindowWithoutScene = false
         immediateDecision = { NetworkBridge.network.immediateOpenDecision() }
@@ -907,6 +985,7 @@ final class FeedbackSession {
         isWaitingForConfig = false
         hasAskedToOpen = false
         pinsGate = { PinsGate.isOn($0, environment: PinsGate.currentEnvironment) }
+        reviewBuildKind = { NetworkBridge.currentBuildKind }
         anchorCapture = { point, window in PinAnchorCapture.capture(atNormalized: point, in: window) }
         appWindowProvider = nil
         keyboardVisibleProvider = { UIResponder.pintivCurrentFirstResponder() is UITextInput }
@@ -931,7 +1010,9 @@ final class FeedbackSession {
     private func startObservingScene(_ scene: UIWindowScene?) {
         stopObservingScene()
         let center = NotificationCenter.default
-        let observe = { (name: Notification.Name, action: @escaping @MainActor (FeedbackSession) -> Void) in
+        // `observe` runs here only (it holds `self` while this method runs); each observer holds the
+        // session weakly.
+        let observe = { [self] (name: Notification.Name, action: @escaping @MainActor (FeedbackSession) -> Void) in
             self.sceneObservers.append(center.addObserver(forName: name, object: scene, queue: .main) { [weak self] _ in
                 PintivFailSafe.onMain(.sheet) {
                     guard let self else { return }
@@ -963,7 +1044,7 @@ final class FeedbackSession {
 extension FeedbackSession: OverlayViewControllerDelegate {
     func overlayDidCancel() {
         // × after Send with no new comment open: the comments are on their way, so it closes as
-        // Done does (not counted as abandoned).
+        // sent (not counted as abandoned).
         if composer == nil, sentInSession {
             close(.sent)
             return
@@ -979,7 +1060,12 @@ extension FeedbackSession: OverlayViewControllerDelegate {
 
     func overlayDidPlacePin() {
         guard phase == .screenshot, let controller = overlayController else { return }
-        PintivStore.shared.emit(.pinPlaced)
+        // Dropped again after the dock was swiped down: a re-drop, not a second pin.
+        if let via = controller.pendingRedrop, composer != nil {
+            CommentEvents.pinRedropped(via: via)
+        } else {
+            PintivStore.shared.emit(.pinPlaced)
+        }
         if composer == nil {
             // A new comment: the one held for Undo sends now (the draft is read before the new
             // one replaces it).
@@ -1001,9 +1087,9 @@ extension FeedbackSession: OverlayViewControllerDelegate {
         }
     }
 
-    /// The drawing's Next: the composer opens as after a pin, with the marks and no pin (a
-    /// submission with marks and no pin is valid).
-    func overlayDidTapDrawingNext() {
+    /// The drawing's Done: the composer gets the marks; without one (it went meanwhile), one opens
+    /// as after a pin, with the marks and no pin (a submission with marks and no pin is valid).
+    func overlayDidTapDrawingDone() {
         guard phase == .screenshot, let controller = overlayController else { return }
         if let composer {
             composer.setDrawing(controller.drawingOutput)
@@ -1098,8 +1184,9 @@ extension UIResponder {
 
 extension FeedbackSession: OverlaySentDelegate {
     /// The dock's Send: the keyboard drops, the pin becomes the person's own, and the toast says
-    /// "Sent" (or, offline, "Saved. Sends when you're back online") with Undo for 5 seconds; the
-    /// upload waits until then. With a screenshot, pin mode stays on for the next comment.
+    /// "Sent" (or, offline, "Saved on your device. We'll send it when you're back online.") with
+    /// Undo for 5 seconds; the upload waits until then. With a screenshot, pin mode stays on for the
+    /// next comment.
     func dockSend(_ model: ComposerModel) {
         guard isOpen, let controller = overlayController else { return }
         heldSend?.commit()
@@ -1109,6 +1196,9 @@ extension FeedbackSession: OverlaySentDelegate {
         let session = generation
         held.onCommitted = { [weak self, weak held] in
             if let held { CommentEvents.sent(held.model, drawing: held.drawing) }
+            // A test report is on its way: the sandbox samples are done for this key (the
+            // server's `sandboxSamples` turns false; a cached config may still say true).
+            SandboxSamples.noteReportSent(projectKey: PintivStore.shared.read(\.projectKey))
             guard let self, let held, self.generation == session else { return }
             if self.heldSend === held {
                 self.overlayController?.hideUndoToast()
@@ -1130,7 +1220,9 @@ extension FeedbackSession: OverlaySentDelegate {
             sessionHiddenAreas = CustomerMaskPainter.capped(sessionHiddenAreas + hidden.filter { !sessionHiddenAreas.contains($0) })
         }
         composer = nil
-        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : DockStrings.sent)
+        // Pin mode stays on after Send: the toast says a tap comments again (there's no Done bar).
+        let sentText = controller.mode == .screenshot ? DockStrings.sentTapAgain : DockStrings.sent
+        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : sentText)
         held.addedPin = sent.addedPin
         held.drawing = sent.drawing
         Haptics.feedbackSent()
@@ -1149,6 +1241,14 @@ extension FeedbackSession: OverlaySentDelegate {
                 OutboxCoordinator.shared.savedInBackground()
             } else {
                 OutboxCoordinator.shared.reportSaved()
+            }
+        case .savedRetryLater:
+            // Online, but the server couldn't take it now: never "back online". (When the toast
+            // at Send already said it was saved, no second message.)
+            if held.showedOffline {
+                OutboxCoordinator.shared.savedInBackground()
+            } else {
+                OutboxCoordinator.shared.reportSaved(retryLater: true)
             }
         case .failed(.cancelled):
             break
@@ -1185,9 +1285,5 @@ extension FeedbackSession: OverlaySentDelegate {
     func overlayDidDismissToast() {
         heldSend?.commit()
         overlayController?.hideUndoToast()
-    }
-
-    func overlayDidTapDone() {
-        close(.sent)
     }
 }

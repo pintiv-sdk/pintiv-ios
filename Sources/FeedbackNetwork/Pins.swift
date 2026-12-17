@@ -91,7 +91,7 @@ package enum PinsSince: String, Sendable, Equatable, CaseIterable {
 
 /// `GET /v1/sdk/pins`'s query.
 package struct PinsQuery: Sendable, Equatable {
-    /// The `setScreen` name the pins were left on.
+    /// The `Pintiv.screen` name the pins were left on.
     package var screen: String
     package var scope: PinsScope
     /// Empty means all versions.
@@ -184,7 +184,7 @@ package struct PinsPage: Sendable, Equatable {
 package enum PinAuthor: String, Sendable, Equatable, CaseIterable {
     /// The person using this app.
     case you
-    /// Any other app user ("A tester" on the comment, "Another tester" on a reply).
+    /// Any other app user ("App user" on the comment, "Another app user" on a reply).
     case tester
     /// The app's team.
     case team
@@ -199,7 +199,7 @@ package struct PinByline: Sendable, Equatable {
         case you
         /// Someone else the app identified (a valid identity token with a name).
         case identified
-        /// Anyone else ("A tester", "Another tester").
+        /// Anyone else ("App user", "Another app user").
         case tester
         /// The project's team ("The team").
         case team
@@ -245,10 +245,15 @@ package struct PinReply: Sendable, Equatable, Identifiable {
     /// text still went through): the refusal's `code`, e.g. `plan_limit`.
     package var imagesRefused: String?
     package var editedAt: Date?
+    /// The reply's reactions, all five in the spec's order (empty when the answer had none). 👍
+    /// here is an ordinary reaction, not an upvote.
+    package var reactions: [PinReaction] = []
 
     package init(id: String, author: PinAuthor, text: String, createdAt: Date? = nil, images: [PinImage] = [],
-                 imagesRefused: String? = nil, editedAt: Date? = nil, byline: PinByline? = nil) {
+                 imagesRefused: String? = nil, editedAt: Date? = nil, byline: PinByline? = nil,
+                 reactions: [PinReaction] = []) {
         self.byline = byline
+        self.reactions = reactions
         self.images = images
         self.imagesRefused = imagesRefused
         self.editedAt = editedAt
@@ -350,6 +355,15 @@ package enum PinReactionKey: String, Sendable, Equatable, CaseIterable {
         case .joy: return "\u{1F602}"
         }
     }
+
+    /// The key of one of the five emoji (❤ with or without U+FE0F, as the server takes both);
+    /// nil for any other.
+    package init?(emoji: String) {
+        let plain = emoji.replacingOccurrences(of: "\u{FE0F}", with: "")
+        guard let key = Self.allCases.first(where: { $0.emoji.replacingOccurrences(of: "\u{FE0F}", with: "") == plain })
+        else { return nil }
+        self = key
+    }
 }
 
 /// One reaction's count on a comment, and whether the caller gave it.
@@ -377,6 +391,16 @@ package struct ReactionState: Sendable, Equatable {
         self.reactions = reactions
         self.upvotes = upvotes
         self.upvoted = upvoted
+    }
+}
+
+/// `PUT` and `DELETE /v1/sdk/feedback/{id}/replies/{replyId}/reactions/{reaction}`'s answer
+/// (`SdkReplyReactionState`): the reply's reactions now.
+package struct ReplyReactionState: Sendable, Equatable {
+    package var reactions: [PinReaction]
+
+    package init(reactions: [PinReaction]) {
+        self.reactions = reactions
     }
 }
 

@@ -143,8 +143,14 @@ struct MyFeedbackSheetView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             } else {
-                list
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if model.showsArchived {
+                    MyFeedbackArchivedList(model: model, theme: theme, thumbnails: thumbnails)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    list
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                // The list and My feedback › Archived both end with it.
                 if showsPoweredBy {
                     // At the bottom, just above the home indicator (not above the whole bottom
                     // safe area), so the list gets that space.
@@ -202,6 +208,25 @@ struct MyFeedbackSheetView: View {
                 .accessibilityLabel(Text(MyFeedbackStrings.backLabel))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityIdentifier("pintiv.myFeedback.back")
+            } else if model.showsArchived {
+                // "‹ Archived": back to My feedback.
+                Button(action: model.closeArchived) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                        Text(OwnFeedbackStrings.archivedTitle)
+                            .font(titleFont)
+                    }
+                    .foregroundColor(Color(theme.onSurface))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(OwnFeedbackStrings.archivedTitle))
+                .accessibilityHint(Text(OwnFeedbackStrings.backFromArchived))
+                .accessibilityAddTraits([.isButton, .isHeader])
+                .accessibilityIdentifier("pintiv.myFeedback.archived.back")
             } else {
                 Text(MyFeedbackStrings.title)
                     .font(titleFont)
@@ -224,7 +249,7 @@ struct MyFeedbackSheetView: View {
             .accessibilityIdentifier("pintiv.myFeedback.close")
             .padding(.trailing, -12)
         }
-        .padding(.leading, model.thread == nil ? 20 : 12)
+        .padding(.leading, model.thread == nil && !model.showsArchived ? 20 : 12)
         .padding(.trailing, 20)
         .padding(.top, 22)
         .padding(.bottom, 2)
@@ -266,7 +291,7 @@ struct MyFeedbackSheetView: View {
             message(title: nil, text: model.isFeatureOff ? MyFeedbackStrings.offMessage : MyFeedbackStrings.failedMessage,
                     retry: !model.isFeatureOff)
                 .accessibilityIdentifier("pintiv.myFeedback.failed")
-        case .loaded where model.items.isEmpty:
+        case .loaded where model.items.isEmpty && model.archivedItems.isEmpty:
             message(title: MyFeedbackStrings.emptyTitle, text: MyFeedbackStrings.emptyMessage, retry: false)
                 .accessibilityIdentifier("pintiv.myFeedback.empty")
         case .loaded:
@@ -282,6 +307,7 @@ struct MyFeedbackSheetView: View {
                         .accessibilityAddTraits(.isButton)
                         .accessibilityIdentifier("pintiv.myFeedback.item.\(index)")
                     }
+                    MyFeedbackArchivedRow(model: model, theme: theme)
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
@@ -520,7 +546,7 @@ private struct SavedAndSentList: View {
                     !model.isFeatureOff)
                 .accessibilityIdentifier("pintiv.myFeedback.failed")
         case .loaded where model.items.isEmpty:
-            EmptyView()
+            MyFeedbackArchivedRow(model: model, theme: theme)
         case .loaded:
             MyFeedbackSectionHeader(text: PintivStrings.sentHeader, accessibilityText: PintivStrings.sentHeader,
                                     theme: theme, identifier: "pintiv.myFeedback.sentHeader")
@@ -536,6 +562,7 @@ private struct SavedAndSentList: View {
                 .accessibilityAddTraits(.isButton)
                 .accessibilityIdentifier("pintiv.myFeedback.item.\(index)")
             }
+            MyFeedbackArchivedRow(model: model, theme: theme)
         }
     }
 }

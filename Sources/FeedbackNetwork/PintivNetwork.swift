@@ -24,9 +24,13 @@ package final class PintivNetwork: @unchecked Sendable {
     package let identity: IdentityStore
     package let sessions: SessionStore
     package let installIds: InstallIDStore
+    /// Whether anything about a person was set since the last `reset()` (kept across launches).
+    package let resetMarker: ResetMarker
     /// The last fetched config's Branding, kept between launches (the floating button's look
     /// before the first open).
     package let brandings: BrandingStore
+    /// The last fetched config's `stuckSignals`, kept between launches ("Where people get stuck").
+    package let stuckFlags: StuckSignalsFlagStore
     /// False for a network whose configs aren't the app's real ones (the debug stub's): it keeps
     /// no Branding and reads none.
     private let keepsBranding: Bool
@@ -55,13 +59,20 @@ package final class PintivNetwork: @unchecked Sendable {
     /// `claimLock`, which is never taken while `lock` is held (so no disk work happens under
     /// `lock`, which the main thread may wait on).
     private var flushingItemId: String?
+    /// Reports the composer's own send wrote to the outbox before sending (so a send cut short
+    /// by the app's end isn't lost) and is still sending: a flush never takes them, My feedback
+    /// doesn't list them and Discard can't delete them. Guarded by `claimLock`.
+    private var sendingIds: Set<String> = []
+    /// Drafts held for Undo's seconds (the person was told "Sent"; the upload waits). A reset in
+    /// those seconds keeps such a draft as a saved report of its sender. Guarded by `lock`.
+    private var heldDraftIds: Set<UUID> = []
     private let claimLock = NSLock()
     /// Bumped when the saved reports are deleted (`reset()`, sign-out): a send or flush that
     /// started before neither saves nor sends anything after it.
     private var outboxEpoch = 0
-    /// Saved reports that got a `5xx`, `408` or `401`: not tried again before `notBefore`
-    /// (memory only; doubling from 30 s to 1 hour).
-    private var outboxBackoff: [String: (failures: Int, notBefore: Date)] = [:]
+    /// Whether saved reports may be uploaded now (`Pintiv.isEnabled`: an app turns it off to
+    /// withdraw consent). Read at each flush and before each report it sends.
+    private var uploadsAllowedProvider: @Sendable () -> Bool = { true }
     /// The per-install key the outbox's hashes are made with (read from the secure store once).
     /// Guarded by `keyLock` (taken before, never under, `lock`), as is `keyForgetPending`: a
     /// reset's delete of the stored key not yet done (whoever takes the lock first does it).
@@ -80,6 +91,7 @@ package final class PintivNetwork: @unchecked Sendable {
     ///     `CFBundleURLTypes`.
     ///   - keepsBranding: whether fetched configs' Branding is kept for the next launch (false for
     ///     the debug stub's network, whose configs are made up).
+    @_optimize(size)
     package init(clock: PintivClock = SystemClock(),
                  transport makeTransport: ((@escaping @Sendable () -> APIBase) -> HTTPTransporting)? = nil,
                  secureStore: SecureStoring = KeychainStore(),
@@ -94,9 +106,17 @@ package final class PintivNetwork: @unchecked Sendable {
         let brandings = BrandingStore(defaults: defaults)
         self.brandings = brandings
         self.keepsBranding = keepsBranding
-        var onFetched: (@Sendable (RemoteConfig, String) -> Void)?
-        if keepsBranding {
-            onFetched = { config, scope in brandings.save(config.branding, scope: scope) }
+        let stuckFlags = StuckSignalsFlagStore(defaults: defaults)
+        self.stuckFlags = stuckFlags
+        let configObservers = ConfigObserverBox()
+        self.configObservers = configObservers
+        let onFetched: @Sendable (RemoteConfig, String) -> Void = { config, scope in
+            if keepsBranding {
+                brandings.save(config.branding, scope: scope)
+                stuckFlags.save(on: config.stuckSignals, day: StuckSignalRules.utcDay(clock.now()), scope: scope,
+                                excludedScreens: config.excludedScreenIds)
+            }
+            configObservers.notify(config, scope: scope)
         }
         configStore = ConfigStore(clock: clock, onFetched: onFetched)
         drafts = DraftStore(clock: clock)
@@ -104,6 +124,7 @@ package final class PintivNetwork: @unchecked Sendable {
         sessions = SessionStore(secureStore: secureStore)
         self.secureStore = secureStore
         installIds = InstallIDStore(defaults: defaults)
+        resetMarker = ResetMarker(defaults: defaults)
         self.webAuth = webAuth
         self.deviceInfo = deviceInfo
         self.appURLSchemes = appURLSchemes
@@ -114,8 +135,15 @@ package final class PintivNetwork: @unchecked Sendable {
     }
 
     private let baseBox: BaseBox
+    private let configObservers: ConfigObserverBox
 
     // MARK: Settings
+
+    /// Called with each config fetched in this launch (an open's, the tour's, the foreground's)
+    /// and its scope, off the main thread: App Review starts or stops on it. It must be cheap.
+    package func setConfigObserver(_ observer: (@Sendable (RemoteConfig, String) -> Void)?) {
+        configObservers.set(observer)
+    }
 
     package func setProjectKeyProvider(_ provider: @escaping @Sendable () -> String?) {
         lock.lock()
@@ -139,6 +167,20 @@ package final class PintivNetwork: @unchecked Sendable {
         lock.unlock()
         return provider()
     }
+
+    /// Whether saved reports may be uploaded (`Pintiv.isEnabled`). Called from any thread: it
+    /// must be cheap and never block.
+    package func setUploadsAllowedProvider(_ provider: @escaping @Sendable () -> Bool) {
+        lock.pintivLocked { uploadsAllowedProvider = provider }
+    }
+
+    private var uploadsAllowed: Bool {
+        let provider = lock.pintivLocked { uploadsAllowedProvider }
+        return provider()
+    }
+
+    /// For tests: what the uploads provider says now.
+    package var uploadsAllowedForTests: Bool { uploadsAllowed }
 
     package func setEventSink(_ sink: (@Sendable (NetworkEvent) -> Void)?) {
         lock.lock()
@@ -181,8 +223,9 @@ package final class PintivNetwork: @unchecked Sendable {
         // user's session back).
         configStore.clear()
         drafts.discard()
-        // The saved reports of the old host aren't listed or sent here, and the next flush (which
-        // `configure` starts on a host change) deletes them (`savedReportExpired`, `hostChange`).
+        // The saved reports of the old host aren't listed or sent here, and the next flush (once
+        // the app has been active 3 s or feedback opens, never at `configure` itself) deletes them
+        // (`savedReportExpired`, `hostChange`).
         // Not here: the first host given in a process (before `configure`, production) is no
         // switch, and an app launched on staging must keep its reports.
         return true
@@ -388,8 +431,27 @@ package final class PintivNetwork: @unchecked Sendable {
     @discardableResult
     package func identify(token: String?) -> Bool {
         let changed = identity.setIdentityToken(token)
+        if identity.identityToken != nil { resetMarker.markSet() }
         if changed { configStore.forgetAppUpdates() }
         return changed
+    }
+
+    /// `Pintiv.setContext(_:)`: replaces the context (memory only); any context kept means the
+    /// next `reset()` has something to forget.
+    package func setContext(_ context: [String: String]) {
+        identity.setContext(context)
+        if !identity.currentContext.isEmpty { resetMarker.markSet() }
+    }
+
+    /// The context kept from the last `setContext(_:)` (the pairs the server keeps), for
+    /// `Pintiv.context`'s getter. Memory only.
+    package var currentContext: [String: String] { identity.currentContext }
+
+    /// Whether `reset()` has anything to forget: an identity, context or sign-in session set
+    /// since the last reset (in this launch or an earlier one), or no reset yet on this install.
+    /// Memory and one user defaults read: cheap on the main thread.
+    package var hasSomethingToForget: Bool {
+        !resetMarker.isClean || identity.identityToken != nil || !identity.currentContext.isEmpty
     }
 
     /// The sign-in methods the last config offers (empty without one).
@@ -454,7 +516,11 @@ package final class PintivNetwork: @unchecked Sendable {
     /// Starts a new draft for the configured project (replacing any other), with a new
     /// idempotency key. The composer calls it when feedback opens without a live draft.
     @discardableResult
+    @_optimize(size)
     package func createDraft(screenshot: Data?, capture: CaptureMetadata?, screenId: String?) -> Draft {
+        // Something of this person's on the device (a draft, its screenshot): the next reset()
+        // separates the next person, even if it's never sent.
+        resetMarker.markSet()
         // Before configure() the draft belongs to no project (""), so it's never sent to one.
         let key = projectKey ?? ""
         return drafts.create(screenshot: screenshot, capture: capture, screenId: screenId, projectKey: key,
@@ -486,6 +552,7 @@ package final class PintivNetwork: @unchecked Sendable {
         case .sent(let id): return .success(id)
         case .failed(let failure): return .failure(failure)
         case .saved: return .failure(.network)
+        case .savedRetryLater: return .failure(.server(status: 503))
         }
     }
 
@@ -552,60 +619,239 @@ package final class PintivNetwork: @unchecked Sendable {
         lock.pintivLocked { submissions[draftId] != nil }
     }
 
-    /// Whether a failure means "no connection": no response at all, or `408`, `429` or `5xx`
-    /// (once the retries are spent). Any other failure is a refusal, never saved.
+    /// Whether a failed send is kept in the outbox: no connection (no response at all), or the
+    /// server couldn't take it now (`408`, `429` or `5xx`, once the retries are spent). Any other
+    /// failure is a refusal, never saved.
     package static func isOffline(_ failure: APIFailure) -> Bool {
+        failure == .network || isRetryLater(failure)
+    }
+
+    /// Whether a failure came from a server that answered but couldn't take it now (`429`, `5xx`,
+    /// `408`): the device is online, so it isn't told as "back online".
+    package static func isRetryLater(_ failure: APIFailure) -> Bool {
         switch failure {
-        case .network, .server, .rateLimited, .unexpected(status: 408): return true
+        case .server, .rateLimited, .unexpected(status: 408): return true
         default: return false
         }
     }
 
+    @_optimize(size) @inline(never)
     private func performSubmit(draftId: UUID, generation started: Int, epoch startEpoch: Int?, saveOffline: Bool,
                                snapshot: Draft? = nil) async -> SubmitOutcome {
+        // Held for Undo until now: the mark goes once this send ends, whatever its outcome.
+        defer { setHeld(draftId: draftId, held: false) }
         guard currentGeneration == started else { return .failed(.cancelled) }
         let epoch = startEpoch ?? lock.pintivLocked { outboxEpoch }
-        let (result, request) = await sendDraft(draftId: draftId, generation: started, saveOffline: saveOffline,
-                                                snapshot: snapshot)
-        guard currentGeneration == started else { return .failed(.cancelled) }
+        let (result, request, pending) = await sendDraft(draftId: draftId, generation: started, epoch: epoch,
+                                                         saveOffline: saveOffline, snapshot: snapshot)
+        guard currentGeneration == started else {
+            // A reset while it was on its way: the report written before it went stays, as a
+            // saved report of its sender (sent later with its own install ID and identity).
+            keepPendingAfterReset(pending)
+            return .failed(.cancelled)
+        }
         switch result {
         case .success(let id):
+            discardPending(pending)
             drafts.remove(id: draftId)
             emit(.submitted)
             return .sent(id)
         case .failure(.cancelled):
+            discardPending(pending)
             return .failed(.cancelled)
         case .failure(let failure):
-            if saveOffline, PintivNetwork.isOffline(failure), let request,
-               save(request, draftId: draftId, generation: started, epoch: epoch) {
-                return .saved
+            if saveOffline, PintivNetwork.isOffline(failure), let request {
+                // Written before it went (kept as it is), or saved now (not written, or gone since).
+                let kept = pending.flatMap { keepPending($0, failure: failure, draftId: draftId, generation: started, epoch: epoch) }
+                    ?? save(request, failure: failure, draftId: draftId, generation: started, epoch: epoch)
+                if kept { return PintivNetwork.isRetryLater(failure) ? .savedRetryLater : .saved }
+            } else {
+                discardPending(pending)
             }
             emit(.submitFailed)
             return .failed(failure)
         }
     }
 
-    /// Saves the request in the outbox and drops the draft. False (nothing saved) when the
-    /// outbox can't take it, or a reset or sign-out came since the send started.
-    private func save(_ request: SavedRequest, draftId: UUID, generation started: Int, epoch: Int) -> Bool {
-        guard let outbox, let key = outboxKey(create: true) else { return false }
-        let credentials = request.credentials
-        let item = OutboxItem(id: UUID().uuidString.lowercased(), idempotencyKey: request.idempotencyKey,
-                              createdAt: clock.now(), projectKey: credentials.projectKey, scope: credentials.scope,
-                              apiBase: (credentials.base ?? currentBase).urlString, installId: credentials.installId,
-                              who: OutboxIdentity.who(projectKey: credentials.projectKey,
-                                                      identityToken: credentials.identityToken, key: key),
-                              sessionHash: OutboxIdentity.sessionHash(scope: credentials.scope,
-                                                                      sessionToken: credentials.sessionToken, key: key),
-                              meta: request.meta, screenshotBytes: request.screenshot?.count ?? 0,
-                              comment: request.comment, process: PintivNetwork.processMark, epoch: epoch,
-                              customerHash: customerHash(for: credentials))
-        let current = { self.lock.pintivLocked { self.generation == started && self.outboxEpoch == epoch } }
-        guard current() else { return false }
-        // Under the claim lock, so the report a flush is sending is never deleted for room.
+    /// The composer holds `draftId` for Undo's seconds (`held`), or not any more (sent, undone,
+    /// dropped). Memory only: cheap on the main thread.
+    package func setHeld(draftId: UUID, held: Bool) {
+        lock.pintivLocked {
+            if held { heldDraftIds.insert(draftId) } else { heldDraftIds.remove(draftId) }
+        }
+    }
+
+    /// For tests: whether `draftId` is held for Undo.
+    package func isHeldForTests(draftId: UUID) -> Bool {
+        lock.pintivLocked { heldDraftIds.contains(draftId) }
+    }
+
+    /// What a held comment needs to be saved as its sender's: the draft and who sent it, from
+    /// memory only (the identity, the context, the install ID and the session in memory), read
+    /// before a reset clears them.
+    package struct SenderSnapshot: Sendable {
+        var draft: Draft
+        var credentials: RequestCredentials
+        var context: [String: String]
+    }
+
+    private func heldSenderSnapshot() -> SenderSnapshot? {
+        guard let key = projectKey else { return nil }
+        let base = currentBase
+        let scope = base.scope(projectKey: key)
+        let draft: Draft? = lock.pintivLocked {
+            guard let live = drafts.live(), heldDraftIds.contains(live.id) else { return nil }
+            return live
+        }
+        // The same project and host only (as a send), and only with consent (`isEnabled`) and
+        // feedback on: a comment withdrawn in its Undo seconds is never kept.
+        guard let draft, draft.projectKey == nil || draft.projectKey == key,
+              draft.scope == nil || draft.scope == scope,
+              uploadsAllowed, configStore.current(scope: scope)?.enabled != false else { return nil }
+        let credentials = RequestCredentials(projectKey: key, installId: installIds.installId(for: base),
+                                             identityToken: identity.identityToken,
+                                             sessionToken: sessions.cachedToken(projectKey: scope),
+                                             base: base, build: buildKind)
+        return SenderSnapshot(draft: draft, credentials: credentials, context: identity.currentContext)
+    }
+
+    /// Saves a held comment (`heldSenderSnapshot`) in the outbox under its sender, quietly: it
+    /// sends later with its sender's install ID and identity, and is listed to nobody else. Off
+    /// the main thread (it builds the request and writes the disk).
+    @_optimize(size)
+    private func saveForSender(_ snapshot: SenderSnapshot) {
+        guard let outbox else { return }
+        let draft = snapshot.draft
+        let scope = snapshot.credentials.scope
+        let maxBytes = configStore.current(scope: scope)?.maxUploadBytes ?? RemoteConfig.defaultMaxUploadBytes
+        guard case .success(let built) = SubmissionBuilder.build(draft, device: deviceInfo(), maxUploadBytes: maxBytes,
+                                                                 context: snapshot.context) else { return }
+        let meta = draft.sentMeta ?? built.0
+        guard let metaJSON = try? meta.jsonData() else { return }
+        let request = SavedRequest(credentials: snapshot.credentials, idempotencyKey: draft.idempotencyKey,
+                                   meta: metaJSON, screenshot: built.1, images: draft.images, comment: meta.comment)
+        let epoch = lock.pintivLocked { outboxEpoch }
+        guard let item = outboxItem(for: request, epoch: epoch) else { return }
         let (saved, dropped) = claimLock.pintivLocked {
             outbox.add(item, screenshot: request.screenshot, images: request.images,
-                       keeping: flushingItemId.map { Set([$0]) } ?? [])
+                       keeping: sendingIds.union(flushingItemId.map { [$0] } ?? []))
+        }
+        if !dropped.isEmpty { emitOutbox(.expired(.limit, count: dropped.count)) }
+        PintivNetLog.debug(saved ? "outbox: a comment held at a reset is kept for its sender"
+                                 : "outbox: a comment held at a reset couldn't be kept")
+    }
+
+    /// The outbox item the composer's send wrote before sending: `item` as built, written only
+    /// when it fits beside the reports already waiting (none is deleted for it). Nil: not written
+    /// (no outbox, no hashing key, no room, a reset since the send started); the send goes on
+    /// with the report in memory, as before, and is saved if it fails for want of a connection.
+    private func writePending(_ request: SavedRequest, draftId: UUID, generation started: Int, epoch: Int) -> String? {
+        guard var item = outboxItem(for: request, epoch: epoch), let outbox else { return nil }
+        item.pending = true
+        let current = { self.lock.pintivLocked { self.generation == started && self.outboxEpoch == epoch } }
+        guard current() else { return nil }
+        // Under the claim lock, with its mark: a flush can never take it while this send runs.
+        let saved = claimLock.pintivLocked { () -> Bool in
+            guard outbox.add(item, screenshot: request.screenshot, images: request.images, makeRoom: false).saved else {
+                return false
+            }
+            sendingIds.insert(item.id)
+            // On the device now: a reset keeps this copy (not the held draft) from here on.
+            lock.pintivLocked { _ = heldDraftIds.remove(draftId) }
+            return true
+        }
+        guard saved else { return nil }
+        guard current() else {
+            discardPending(item.id)
+            return nil
+        }
+        return item.id
+    }
+
+    /// A reset cancelled the send that wrote `id` first: it becomes a saved report (`.saved`),
+    /// never lost and never the next person's (its install ID and identity are the sender's).
+    private func keepPendingAfterReset(_ id: String?) {
+        guard let id, let outbox else { return }
+        let kept: Bool = claimLock.pintivLocked {
+            defer { sendingIds.remove(id) }
+            return outbox.update(id: id) { $0.pending = nil }
+        }
+        // Quietly: the next person's session gets no "saved" event or pill for it.
+        if kept { PintivNetLog.debug("outbox: a send a reset cut short is kept") }
+    }
+
+    /// The send that wrote `id` first ended without needing it (sent, refused, cancelled): it
+    /// goes, with no outbox event (it was never "saved").
+    private func discardPending(_ id: String?) {
+        guard let id, let outbox else { return }
+        claimLock.pintivLocked {
+            sendingIds.remove(id)
+            outbox.remove(id: id)
+        }
+    }
+
+    /// The send that wrote `id` first failed for want of a connection (or the server couldn't
+    /// take it now): it stays in the outbox, now a saved report (`.saved`), and the draft goes.
+    /// False (and gone) when a reset or sign-out came since the send started; nil when its files
+    /// are gone (it is then saved again from memory).
+    private func keepPending(_ id: String, failure: APIFailure, draftId: UUID, generation started: Int,
+                             epoch: Int) -> Bool? {
+        guard let outbox else { return false }
+        let current = lock.pintivLocked { generation == started && outboxEpoch == epoch }
+        let now = clock.now()
+        let there: Bool = claimLock.pintivLocked {
+            // Still marked as sending while it becomes a saved report (and gets its backoff), so
+            // a flush can't take it in between.
+            defer { sendingIds.remove(id) }
+            guard current else {
+                outbox.remove(id: id)
+                return false
+            }
+            // Its file, read or not (before the first unlock it can't be read, but it is there).
+            guard outbox.exists(id: id) else { return false }
+            outbox.update(id: id) { item in
+                item.pending = nil
+                if PintivNetwork.isRetryLater(failure) { PintivNetwork.applyBackoff(&item, failure: failure, now: now) }
+            }
+            return true
+        }
+        guard current else { return false }
+        guard there else { return nil }
+        drafts.remove(id: draftId)
+        emitOutbox(.saved)
+        return true
+    }
+
+    /// The outbox item for a send's request (nil without an outbox or its hashing key).
+    private func outboxItem(for request: SavedRequest, epoch: Int) -> OutboxItem? {
+        guard outbox != nil, let key = outboxKey(create: true) else { return nil }
+        let credentials = request.credentials
+        return OutboxItem(id: UUID().uuidString.lowercased(), idempotencyKey: request.idempotencyKey,
+                          createdAt: clock.now(), projectKey: credentials.projectKey, scope: credentials.scope,
+                          apiBase: (credentials.base ?? currentBase).urlString, installId: credentials.installId,
+                          who: OutboxIdentity.who(projectKey: credentials.projectKey,
+                                                  identityToken: credentials.identityToken, key: key),
+                          sessionHash: OutboxIdentity.sessionHash(scope: credentials.scope,
+                                                                  sessionToken: credentials.sessionToken, key: key),
+                          meta: request.meta, screenshotBytes: request.screenshot?.count ?? 0,
+                          comment: request.comment, process: PintivNetwork.processMark, epoch: epoch,
+                          customerHash: customerHash(for: credentials))
+    }
+
+    /// Saves the request in the outbox and drops the draft. False (nothing saved) when the
+    /// outbox can't take it, or a reset or sign-out came since the send started.
+    private func save(_ request: SavedRequest, failure: APIFailure, draftId: UUID, generation started: Int,
+                      epoch: Int) -> Bool {
+        guard let outbox, var item = outboxItem(for: request, epoch: epoch) else { return false }
+        // Its backoff from the start, so no flush takes it before the wait is over.
+        if PintivNetwork.isRetryLater(failure) { PintivNetwork.applyBackoff(&item, failure: failure, now: clock.now()) }
+        let current = { self.lock.pintivLocked { self.generation == started && self.outboxEpoch == epoch } }
+        guard current() else { return false }
+        // Under the claim lock, so neither the report a flush is sending nor one the composer is
+        // sending is deleted for room.
+        let (saved, dropped) = claimLock.pintivLocked {
+            outbox.add(item, screenshot: request.screenshot, images: request.images,
+                       keeping: sendingIds.union(flushingItemId.map { [$0] } ?? []))
         }
         guard saved else { return false }
         // A reset or sign-out while it was written: it must not stay.
@@ -639,30 +885,38 @@ package final class PintivNetwork: @unchecked Sendable {
         var comment: String
     }
 
-    private func sendDraft(draftId: UUID, generation started: Int, saveOffline: Bool,
-                           snapshot: Draft? = nil) async -> (Result<String?, APIFailure>, SavedRequest?) {
+    @_optimize(size)
+    private func sendDraft(draftId: UUID, generation started: Int, epoch: Int, saveOffline: Bool,
+                           snapshot: Draft? = nil) async -> (Result<String?, APIFailure>, SavedRequest?, String?) {
         // A snapshot (a send held for Undo) was the live draft when the send began; a newer draft may
         // have replaced it since.
-        guard let draft = snapshot ?? drafts.live(), draft.id == draftId else { return (.failure(.invalidRequest), nil) }
-        guard let credentials = credentials(identity: true, session: true) else { return (.failure(.notConfigured), nil) }
+        guard let draft = snapshot ?? drafts.live(), draft.id == draftId else { return (.failure(.invalidRequest), nil, nil) }
+        guard let credentials = credentials(identity: true, session: true) else { return (.failure(.notConfigured), nil, nil) }
+        // A reset rotates the install ID and bumps the generation in one locked step: unchanged
+        // now, the credentials just read are the sender's (from before any reset). Changed, they
+        // may be the next user's: nothing goes.
+        guard lock.pintivLocked({ generation == started }) else { return (.failure(.cancelled), nil, nil) }
         if let owner = draft.projectKey, owner != credentials.projectKey {
             // Written for another project (the key changed since): never sent to this one.
             drafts.remove(id: draftId)
-            return (.failure(.invalidRequest), nil)
+            return (.failure(.invalidRequest), nil, nil)
         }
         if let scope = draft.scope, scope != credentials.scope {
             // Written for another API (the host changed since): never sent to this one.
             drafts.remove(id: draftId)
-            return (.failure(.invalidRequest), nil)
+            return (.failure(.invalidRequest), nil, nil)
         }
         let config = configStore.current(scope: credentials.scope)
-        if config?.enabled == false { return (.failure(.feedbackDisabled), nil) }
+        if config?.enabled == false { return (.failure(.feedbackDisabled), nil, nil) }
+        // The app turned pintiv off since Send (`isEnabled = false`, for example consent
+        // withdrawn during Undo's seconds): nothing goes.
+        guard uploadsAllowed else { return (.failure(.feedbackDisabled), nil, nil) }
         let maxBytes = config?.maxUploadBytes ?? RemoteConfig.defaultMaxUploadBytes
         var meta: SubmissionMeta
         let screenshot: Data?
         switch SubmissionBuilder.build(draft, device: deviceInfo(), maxUploadBytes: maxBytes,
                                        context: identity.currentContext) {
-        case .failure(let failure): return (.failure(failure), nil)
+        case .failure(let failure): return (.failure(failure), nil, nil)
         case .success(let built): (meta, screenshot) = built
         }
         // The same key always carries the same meta: the first one sent is replayed.
@@ -677,10 +931,17 @@ package final class PintivNetwork: @unchecked Sendable {
         guard let metaJSON = try? meta.jsonData(),
               let request = APIRequests.submission(credentials, idempotencyKey: draft.idempotencyKey,
                                                    metaJSON: metaJSON, screenshot: screenshot, images: images) else {
-            return (.failure(.invalidRequest), nil)
+            return (.failure(.invalidRequest), nil, nil)
         }
         let saved = SavedRequest(credentials: credentials, idempotencyKey: draft.idempotencyKey, meta: metaJSON,
                                  screenshot: screenshot, images: images, comment: meta.comment)
+        // Feedback from this install (sent or saved): the next reset() separates the next person.
+        // Before anything is written or sent, so a reset can never find it clean afterwards.
+        resetMarker.markSet()
+        // On the device before it goes, exactly as it goes: a send cut short (the app ended, or
+        // iOS suspended it) is sent by a later flush under the same key, never lost. Removed once
+        // the send ends without needing it.
+        let pending = saveOffline ? writePending(saved, draftId: draft.id, generation: started, epoch: epoch) : nil
         var policy = retryPolicy
         // With the outbox, no answer at all is saved at once (the "saved" pill right after Send): no waits for
         // retries that can't get through. 408, 429 and 5xx keep their retries.
@@ -689,20 +950,43 @@ package final class PintivNetwork: @unchecked Sendable {
             guard let self, self.currentGeneration == started else { return }
             self.emit(.retried)
         }
+        // The last check before it goes (no reset since the credentials were read).
+        guard lock.pintivLocked({ generation == started }) else {
+            return (.failure(.cancelled), nil, pending)
+        }
         let outcome = await sender.send(request)
-        guard currentGeneration == started else { return (.failure(.cancelled), nil) }
+        guard currentGeneration == started else {
+            // A reset while it was on its way: the copy written before it went stays only when
+            // it didn't get through (no answer, or the server couldn't take it now); taken or
+            // refused, it goes.
+            let kept: Bool
+            switch outcome {
+            // No answer (or the reset cancelled it on its way): it may not have arrived; kept, and
+            // a resend under the same key can't make a second submission.
+            case .failure(.network), .failure(.cancelled): kept = true
+            case .failure: kept = false
+            case .success(let response):
+                kept = !response.isSuccess && response.status != 409
+                    && PintivNetwork.isRetryLater(APIFailure.from(response, now: clock.now()))
+            }
+            if !kept {
+                discardPending(pending)
+                return (.failure(.cancelled), nil, nil)
+            }
+            return (.failure(.cancelled), nil, pending)
+        }
         switch outcome {
         case .failure(let failure):
-            return (.failure(.from(failure)), saved)
+            return (.failure(.from(failure)), saved, pending)
         case .success(let response) where response.isSuccess:
-            return (.success(SubmissionBuilder.submissionId(from: response)), nil)
+            return (.success(SubmissionBuilder.submissionId(from: response)), nil, pending)
         case .success(let response):
             let failure = APIFailure.from(response, now: clock.now())
             if failure.isInvalidSession, let token = credentials.sessionToken {
                 sessions.clear(projectKey: credentials.scope, ifToken: token)
             }
             if failure == .feedbackDisabled { configStore.markDisabled(scope: credentials.scope) }
-            return (.failure(failure), saved)
+            return (.failure(failure), saved, pending)
         }
     }
 
@@ -754,42 +1038,6 @@ package final class PintivNetwork: @unchecked Sendable {
         }
     }
 
-    /// Deletes every saved report (off the calling thread), reporting them as expired for
-    /// `reason`, and stops a flush running: from now on nothing saved before is sent, and a send
-    /// that started before saves nothing. With `forgetKey`, the hashing key goes too (`reset()`).
-    private func dropOutbox(reason: OutboxExpiry, forgetKey: Bool = false) {
-        guard let outbox else { return }
-        if forgetKey {
-            // In memory at once; the stored key is deleted off this thread (or by the next read).
-            keyLock.pintivLocked {
-                outboxKeyCache = nil
-                keyForgetPending = true
-            }
-        }
-        let (epoch, flushing): (Int, Task<Int, Never>?) = lock.pintivLocked {
-            outboxEpoch += 1
-            outboxBackoff = [:]
-            let running = flushTask
-            flushTask = nil
-            return (outboxEpoch, running)
-        }
-        flushing?.cancel()
-        let mark = PintivNetwork.processMark
-        let secureStore = secureStore
-        Task.detached(priority: .utility) { [weak self] in
-            if forgetKey, let self {
-                self.keyLock.pintivLocked {
-                    guard self.keyForgetPending else { return }
-                    secureStore.delete(account: PintivNetwork.outboxKeyAccount)
-                    self.keyForgetPending = false
-                }
-            }
-            // Every report saved before the drop: by an earlier process, or by this one under an
-            // earlier epoch. (Not by the clock: a clock set back must not keep one.)
-            let count = outbox.removeAll { $0.process != mark || $0.epoch < epoch }
-            if count > 0 { self?.emitOutbox(.expired(reason, count: count)) }
-        }
-    }
 
     /// Who is signed in now, as the outbox's hashes, with what a resend would carry.
     private struct OutboxUser {
@@ -833,6 +1081,30 @@ package final class PintivNetwork: @unchecked Sendable {
             && !isDropped(item)
     }
 
+    /// Whether a flush may send `item` now for `user` (wider than `belongs`, which decides what
+    /// is listed): the same project, host and install, no drop since, and either made signed out
+    /// of the app (`anon`: sent signed out whoever is identified now; it was made on this install
+    /// with no reset since) or by the user identified now. A report made in a pintiv session goes
+    /// with the current session when it is that one or a newer one of the same customer, and
+    /// signed out of pintiv otherwise (its session ended, or another customer's is kept): never
+    /// with another person's identity or session, and never stuck.
+    private func sendable(_ item: OutboxItem, to user: OutboxUser) -> Bool {
+        // Any install ID: one saved before a reset goes with its own (the request carries the
+        // item's), never the current one.
+        item.projectKey == user.projectKey && item.scope == user.scope
+            && (item.who == OutboxIdentity.anonymous || (item.who != OutboxIdentity.unknown && item.who == user.who))
+            && !isDropped(item)
+    }
+
+    /// Whether `item` can never be sent on this install as things stand: made by an identified
+    /// user (or one whose token had no `sub`) who isn't the one identified now.
+    private static func waitsForAnotherUser(_ item: OutboxItem, _ user: OutboxUser?) -> Bool {
+        guard item.who != OutboxIdentity.anonymous else { return false }
+        guard item.who != OutboxIdentity.unknown else { return true }
+        guard let user, item.projectKey == user.projectKey else { return false }
+        return item.who != user.who
+    }
+
     private static func sameSessionUser(_ item: OutboxItem, _ user: OutboxUser) -> Bool {
         guard let itemSession = item.sessionHash else { return true }
         guard user.session != nil else { return false }
@@ -852,11 +1124,17 @@ package final class PintivNetwork: @unchecked Sendable {
     /// The current user's reports waiting to be sent (for this project, host and install, and
     /// the user identified now), oldest first; another user's are never listed. Those older than
     /// 7 days are deleted first. Reads the disk and the Keychain: off the main thread.
+    @_optimize(size)
     package func savedReports() -> [OutboxItem] {
         guard let outbox else { return [] }
         expireOld(outbox)
         guard let user = outboxUser() else { return [] }
-        return outbox.items().filter { self.belongs($0, to: user) }
+        let items = outbox.items()
+        // Read after the listing: a send that wrote its file meanwhile is in it by now.
+        let sending = claimLock.pintivLocked { sendingIds }
+        let listed = items.filter { !sending.contains($0.id) && self.belongs($0, to: user) }
+        emitUnread(outbox)
+        return listed
     }
 
     /// A saved report's masked JPEG. Reads the disk: off the main thread.
@@ -868,17 +1146,19 @@ package final class PintivNetwork: @unchecked Sendable {
     /// Whether any report waits (any project), by listing the folder only.
     package var hasSavedReports: Bool {
         guard let outbox else { return false }
-        return !outbox.isEmpty
+        let sending = claimLock.pintivLocked { sendingIds }
+        return outbox.hasItems(excluding: sending)
     }
 
     /// "Discard": deletes the current user's saved report `id`. Returns whether it was deleted:
     /// false when it isn't theirs, is gone, or is being sent at this moment (it then arrives, and
     /// counts as sent; it can't be taken back).
     @discardableResult
+    @_optimize(size)
     package func discardSavedReport(id: String) -> Bool {
         guard let outbox, let user = outboxUser() else { return false }
         let removed: OutboxItem? = claimLock.pintivLocked {
-            guard flushingItemId != id else { return nil }
+            guard flushingItemId != id, !sendingIds.contains(id) else { return nil }
             // Under the claim lock, so a flush can't start sending it meanwhile.
             guard let item = outbox.item(id: id), belongs(item, to: user) else { return nil }
             return outbox.remove(id: id)
@@ -888,9 +1168,24 @@ package final class PintivNetwork: @unchecked Sendable {
         return true
     }
 
+    /// Deletes the reports older than 7 days: `userChanged` for those that could never be sent
+    /// here (made by an identified user who isn't the one now), `age` for the rest. Then reports
+    /// those deleted unread. Reads the disk and the Keychain: off the main thread.
     private func expireOld(_ outbox: OutboxStore) {
         let expired = outbox.removeExpired()
-        if !expired.isEmpty { emitOutbox(.expired(.age, count: expired.count)) }
+        if !expired.isEmpty {
+            let user = outboxUser()
+            let stuck = expired.filter { PintivNetwork.waitsForAnotherUser($0, user) }.count
+            if stuck > 0 { emitOutbox(.expired(.userChanged, count: stuck)) }
+            if expired.count > stuck { emitOutbox(.expired(.age, count: expired.count - stuck)) }
+        }
+        emitUnread(outbox)
+    }
+
+    /// Reports the saved reports the store deleted unread since the last time (`unreadable`).
+    private func emitUnread(_ outbox: OutboxStore) {
+        let unread = outbox.takeDroppedUnread()
+        if unread > 0 { emitOutbox(.expired(.unreadable, count: unread)) }
     }
 
     /// Sends the saved reports for the configured project, oldest first and one at a time, each
@@ -933,6 +1228,7 @@ package final class PintivNetwork: @unchecked Sendable {
         claimLock.pintivLocked { flushingItemId == id }
     }
 
+    @_optimize(size)
     private func performFlush(_ outbox: OutboxStore, generation started: Int, epoch: Int) async -> Int {
         expireOld(outbox)
         guard let key = projectKey else { return 0 }
@@ -942,28 +1238,33 @@ package final class PintivNetwork: @unchecked Sendable {
             if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.hostChange, count: 1)) }
         }
         if configStore.current(scope: scope)?.enabled == false { return 0 }
+        // The app turned pintiv off (`isEnabled = false`, for example consent withdrawn): nothing
+        // saved is uploaded until it is on again.
+        guard uploadsAllowed else { return 0 }
         guard let firstUser = outboxUser() else { return 0 }
-        // Saved before a reset (the install ID changed since): never sent as the next user.
-        for item in outbox.items() where item.projectKey == key && item.scope == scope
-            && item.installId != firstUser.installId {
-            if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.signOut, count: 1)) }
-        }
+        // Saved before a reset (the install ID changed since): kept, and sent as their sender
+        // (`sendable`), with their own install ID.
+        _ = firstUser
         let ids = outbox.items().filter { $0.projectKey == key && $0.scope == scope }.map(\.id)
         var sent = 0
-        defer { if sent > 0 { emitOutbox(.flushed(count: sent)) } }
+        defer {
+            emitUnread(outbox)
+            if sent > 0 { emitOutbox(.flushed(count: sent)) }
+        }
         for id in ids {
             if Task.isCancelled { break }
             // Who is signed in now (a sign-out or another user's sign-in counts at once).
-            guard let user = outboxUser(), user.scope == scope else { break }
+            guard let user = outboxUser(), user.scope == scope, uploadsAllowed else { break }
             let now = clock.now()
             // Claimed under the claim lock: the report as it is on disk now (a Discard or a drop
             // meanwhile means it's gone), and no reset or sign-out since the flush started.
             let claimed: OutboxItem? = claimLock.pintivLocked {
-                let (current, waiting) = lock.pintivLocked {
-                    (generation == started && outboxEpoch == epoch, outboxBackoff[id].map { $0.notBefore > now } ?? false)
-                }
-                guard current, !waiting, !Task.isCancelled, !lock.pintivLocked({ flushStopRequested }) else { return nil }
-                guard let item = outbox.item(id: id), belongs(item, to: user) else { return nil }
+                let current = lock.pintivLocked { generation == started && outboxEpoch == epoch }
+                guard current, !Task.isCancelled, !lock.pintivLocked({ flushStopRequested }) else { return nil }
+                // The composer's own send is sending it (it was written before it went).
+                guard !sendingIds.contains(id) else { return nil }
+                guard let item = outbox.item(id: id), sendable(item, to: user),
+                      !PintivNetwork.isBackingOff(item, now: now) else { return nil }
                 flushingItemId = id
                 return item
             }
@@ -982,8 +1283,9 @@ package final class PintivNetwork: @unchecked Sendable {
                 claimLock.pintivLocked { flushingItemId = nil }
                 return sent
             case .missing:
+                // Its screenshot is gone or cut short: deleted unread.
                 claimLock.pintivLocked { flushingItemId = nil }
-                if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.refused, count: 1)) }
+                if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.unreadable, count: 1)) }
                 continue
             }
             let images: [Data]
@@ -997,21 +1299,27 @@ package final class PintivNetwork: @unchecked Sendable {
                 return sent
             case .missing:
                 claimLock.pintivLocked { flushingItemId = nil }
-                if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.refused, count: 1)) }
+                if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.unreadable, count: 1)) }
                 continue
             }
-            // A report made in a session goes with the current session (the same one, or a newer
-            // one of the same customer: `belongs`); one made signed out goes signed out.
+            // A report made in a session goes with the current session when it is that one or a
+            // newer one of the same customer (`sameSessionUser`), and signed out of pintiv
+            // otherwise; one made signed out goes signed out. The identity token only when it was
+            // made by the user identified now (`sendable`).
+            let withSession = item.sessionHash != nil && PintivNetwork.sameSessionUser(item, user)
             let credentials = RequestCredentials(projectKey: key, installId: item.installId,
                                                  identityToken: item.who == OutboxIdentity.anonymous ? nil : user.identityToken,
-                                                 sessionToken: item.sessionHash == nil ? nil : user.sessionToken,
+                                                 sessionToken: withSession ? user.sessionToken : nil,
                                                  base: user.base, build: buildKind)
-            guard let request = APIRequests.submission(credentials, idempotencyKey: item.idempotencyKey,
+            guard var request = APIRequests.submission(credentials, idempotencyKey: item.idempotencyKey,
                                                        metaJSON: item.meta, screenshot: screenshot, images: images) else {
                 claimLock.pintivLocked { flushingItemId = nil }
                 if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.refused, count: 1)) }
                 continue
             }
+            // A resend nobody is waiting on: never over a network in Low Data Mode (it goes when
+            // the path is no longer constrained, or at the next trigger).
+            request.allowsConstrainedNetworkAccess = false
             // The last check before it goes: no reset or sign-out came while it was read.
             guard lock.pintivLocked({ generation == started && outboxEpoch == epoch }) else {
                 claimLock.pintivLocked { flushingItemId = nil }
@@ -1023,12 +1331,19 @@ package final class PintivNetwork: @unchecked Sendable {
                 // 409: this key was used already; the same bytes went under it, so it arrived.
                 // Removed while still claimed (Discard can't take it meanwhile). Counted as sent
                 // unless a drop (reset, sign-out) already deleted and reported it.
-                lock.pintivLocked { outboxBackoff[item.id] = nil }
                 let removed = claimLock.pintivLocked { () -> OutboxItem? in
                     defer { flushingItemId = nil }
                     return outbox.remove(id: item.id)
                 }
-                if removed != nil {
+                if let removed, removed.pending == true {
+                    // Written by a send the app's end cut short: delivered now, but it was never
+                    // a saved report (no "saved" before it), so it isn't counted as one.
+                    PintivNetLog.debug("outbox: a send cut short was delivered")
+                } else if let removed, removed.installId != user.installId {
+                    // Saved before a reset, by the person before: delivered quietly (no pill and
+                    // no event in the next person's session).
+                    PintivNetLog.debug("outbox: a report from before a reset was delivered")
+                } else if removed != nil {
                     sent += 1
                     let waited = max(0, Int(clock.now().timeIntervalSince(item.createdAt).rounded()))
                     emitOutbox(.sent(waitSeconds: waited))
@@ -1048,6 +1363,20 @@ package final class PintivNetwork: @unchecked Sendable {
                 let failure = APIFailure.from(response, now: clock.now())
                 switch failure {
                 case .rateLimited:
+                    // Kept, and not tried before the server's Retry-After (or the backoff's next
+                    // step). The rate limit is the install's, not this report's: the others of
+                    // this project and host wait as long (none goes into it at the next trigger).
+                    let now = clock.now()
+                    var next = item
+                    PintivNetwork.applyBackoff(&next, failure: failure, now: now)
+                    backOff(item, failure: failure, now: now)
+                    if let until = next.notBefore {
+                        for other in ids where other != item.id {
+                            outbox.update(id: other) { waiting in
+                                if (waiting.notBefore ?? .distantPast) < until { waiting.notBefore = until }
+                            }
+                        }
+                    }
                     return sent
                 case .feedbackDisabled:
                     configStore.markDisabled(scope: scope)
@@ -1058,7 +1387,7 @@ package final class PintivNetwork: @unchecked Sendable {
                     if failure.isInvalidSession, let token = user.sessionToken {
                         sessions.clear(projectKey: scope, ifToken: token)
                     }
-                    backOff(item.id, now: clock.now())
+                    backOff(item, failure: failure, now: clock.now())
                 default:
                     // Refused (400, 413, 415, …): it will never be taken.
                     if outbox.remove(id: item.id) != nil {
@@ -1071,13 +1400,47 @@ package final class PintivNetwork: @unchecked Sendable {
         return sent
     }
 
-    /// The next try of a report that got a `5xx`, `408` or `401`: 30 s, doubling, at most 1 hour.
-    private func backOff(_ id: String, now: Date) {
-        lock.pintivLocked {
-            let failures = (outboxBackoff[id]?.failures ?? 0) + 1
-            let delay = min(3600, 30 * pow(2, Double(min(failures - 1, 7))))
-            outboxBackoff[id] = (failures, now.addingTimeInterval(delay))
+    /// The longest a saved report waits between tries.
+    package static let maxBackoff: TimeInterval = 3600
+
+    /// The next try of a report that got a `5xx`, `408`, `401` or `429`: 30 s, doubling, at most 1
+    /// hour; for a `429`, the server's `Retry-After` (at least 30 s, at most 1 hour) when it gave
+    /// one. Kept in the report's file, so a relaunch doesn't send it again early.
+    private func backOff(_ item: OutboxItem, failure: APIFailure, now: Date) {
+        guard let outbox else { return }
+        var next = item
+        PintivNetwork.applyBackoff(&next, failure: failure, now: now)
+        if let failures = next.failures, let notBefore = next.notBefore {
+            outbox.recordFailure(id: item.id, failures: failures, notBefore: notBefore)
         }
+    }
+
+    /// One more failure on `item`, and its next try.
+    static func applyBackoff(_ item: inout OutboxItem, failure: APIFailure, now: Date) {
+        let failures = min((item.failures ?? 0) + 1, 1000)
+        var delay = min(maxBackoff, 30 * pow(2, Double(min(failures - 1, 7))))
+        if case .rateLimited(let retryAfter?) = failure, retryAfter.isFinite {
+            delay = min(maxBackoff, max(30, retryAfter))
+        }
+        item.failures = failures
+        item.notBefore = now.addingTimeInterval(delay)
+    }
+
+    /// When the soonest saved report backing off may be tried again (nil: none waits for that).
+    /// Reads the disk: off the main thread.
+    package func nextRetryDate() -> Date? {
+        guard let outbox else { return nil }
+        let now = clock.now()
+        // Any with a wait (over or not), except one further off than the longest backoff.
+        return outbox.items().compactMap(\.notBefore).filter { $0.timeIntervalSince(now) <= PintivNetwork.maxBackoff }.min()
+    }
+
+    /// Whether `item` waits for its backoff at `now`. A `notBefore` further off than the longest
+    /// backoff (the clock was set back) doesn't hold it.
+    static func isBackingOff(_ item: OutboxItem, now: Date) -> Bool {
+        guard let notBefore = item.notBefore else { return false }
+        let wait = notBefore.timeIntervalSince(now)
+        return wait > 0 && wait <= maxBackoff
     }
 
     // MARK: Sign-in
@@ -1131,6 +1494,7 @@ package final class PintivNetwork: @unchecked Sendable {
     /// an exchange code), then trades the code and the verifier for a session.
     /// The return URL's scheme is the config's (`signInCallbackScheme`): without one the app
     /// registers, this fails with `.unavailable` and opens nothing.
+    @_optimize(size)
     package func signIn(with provider: WebSignInProvider) async -> Result<SignedInCustomer, SignInFailure> {
         emit(.signInStarted)
         guard let credentials = credentials() else {
@@ -1239,6 +1603,9 @@ package final class PintivNetwork: @unchecked Sendable {
             let customer = (outbox == nil ? nil : outboxKey(create: true)).flatMap {
                 OutboxIdentity.customerHash(scope: credentials.scope, email: session.customer.email, key: $0)
             }
+            // A session is something the next reset() must forget (marked first: a reset landing
+            // after the save then still finds it set).
+            resetMarker.markSet()
             guard sessions.save(session.token, projectKey: credentials.scope, epoch: epoch, customer: customer) else {
                 emit(.signInFailed)
                 return .failure(.api(.cancelled))
@@ -1258,6 +1625,7 @@ package final class PintivNetwork: @unchecked Sendable {
     }
 
     /// `GET /v1/auth/session`: who is signed in. A `401` clears the kept session.
+    @_optimize(size)
     package func currentSession() async -> Result<SignedInCustomer?, APIFailure> {
         guard let credentials = credentials(session: true) else { return .failure(.notConfigured) }
         guard let request = APIRequests.getSession(credentials) else { return .success(nil) }
@@ -1287,8 +1655,8 @@ package final class PintivNetwork: @unchecked Sendable {
         if let token = credentials.sessionToken {
             sessions.clear(projectKey: credentials.scope, ifToken: token)
         }
-        // The saved reports were the signed-in person's: they go with the session.
-        dropOutbox(reason: .signOut)
+        // The saved reports stay, as on reset(): each still sends as its sender (one made in this
+        // session goes signed out of pintiv), and is listed only to them.
         if let request = APIRequests.deleteSession(credentials) {
             _ = await transport.send(request)
         }
@@ -1301,7 +1669,11 @@ package final class PintivNetwork: @unchecked Sendable {
     /// drops any submission or sign-in still running, and replaces the install ID with a new one
     /// (so the next user's feedback can't be linked to this user's). Returns at once; the
     /// Keychain and the server are dealt with off the calling thread.
+    @_optimize(size)
     package func reset() {
+        // A comment held for Undo (its person was told "Sent"): built now, before anything of
+        // its sender is cleared, and saved under them once the reset is done.
+        let held = heldSenderSnapshot()
         // Read before the lock: the key provider and the base have locks of their own. The base
         // is read once, for the scope and the revoke both: the revoke goes to the API the session
         // came from, even if the app switches hosts before it is sent.
@@ -1318,6 +1690,10 @@ package final class PintivNetwork: @unchecked Sendable {
         submissions = [:]
         let hadWebSignIn = webSignIn != nil
         webSignIn = nil
+        // Nothing about a person is set once this reset is done (its Keychain work included): a
+        // reset() before anything else is set again does nothing (`hasSomethingToForget`). The
+        // ticket, taken before anything is cleared, keeps an identify or context set meanwhile.
+        let markerTicket = resetMarker.ticket()
         identity.clear()
         // The config in memory stays (as before), without anything about the person.
         configStore.forgetAppUpdates()
@@ -1327,6 +1703,10 @@ package final class PintivNetwork: @unchecked Sendable {
         // below, and is then forgotten. With no old one, the revoke gets a throwaway ID, never
         // the new one (that would link the old session to the next user).
         let revokeInstallId = installIds.rotate(for: base) ?? InstallIDStore.makeID()
+        // Every other host's install ID goes too: one used again gets a new ID, so a report
+        // saved there before can't be listed to the next person.
+        installIds.forgetOtherHosts(than: base)
+        heldDraftIds = []
         // The Branding kept for the next launch goes too (the config in memory stays, as before).
         if keepsBranding { brandings.clear() }
         // The memory copy of the session goes now; the Keychain and the server are dealt with off
@@ -1336,22 +1716,35 @@ package final class PintivNetwork: @unchecked Sendable {
         let cleared = scope.map { self.sessions.markCleared(projectKey: $0) }
         let epoch = key == nil ? nil : sessions.markAllCleared()
         lock.unlock()
+        // The stored IDs of the other hosts, outside the lock (forgotten in memory already).
+        installIds.removeForgottenHosts()
         running.forEach { $0.cancel() }
         if hadWebSignIn { webAuth.cancel() }
-        // The saved reports and their hashing key go (off this thread), and a flush still running
-        // stops.
-        dropOutbox(reason: .signOut, forgetKey: true)
+        // The saved reports stay, with their hashing key: each still sends as its sender (with
+        // the install ID and identity it was saved under), and none is listed to the next person
+        // (listing needs the current install ID, which just changed). A flush running stops at
+        // its next report (the generation changed); the next trigger sends them.
+        if let held {
+            Task.detached(priority: .utility) { [weak self] in self?.saveForSender(held) }
+        }
         let sessions = sessions
+        let marker = resetMarker
         guard let key, let scope, let cleared, let epoch else {
             // No key: every stored session goes. Marked and deleted together off this thread, so
             // a session read back into memory in between can't make the delete skip.
-            Task.detached(priority: .utility) { sessions.removeAll() }
+            Task.detached(priority: .utility) {
+                sessions.removeAll()
+                marker.markClean(ticket: markerTicket)
+            }
             return
         }
         let transport = transport
         Task.detached(priority: .utility) {
             let token = sessions.removeStored(projectKey: scope, cleared: cleared.mark) ?? cleared.token
             sessions.removeAll(ifEpoch: epoch)
+            // Clean only once the stored sessions are gone: an app ended before this keeps the
+            // next reset a full one.
+            marker.markClean(ticket: markerTicket)
             guard let token else { return }
             let credentials = RequestCredentials(projectKey: key, installId: revokeInstallId, sessionToken: token,
                                                  base: base, build: build)
@@ -1407,4 +1800,19 @@ private final class BaseBox: @unchecked Sendable {
 /// The outbox's hashing key, as held in memory.
 private struct SymmetricKeyBox: Sendable {
     let data: Data
+}
+
+/// The config observer, behind a lock (set from any thread, called off the main thread).
+private final class ConfigObserverBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var observer: (@Sendable (RemoteConfig, String) -> Void)?
+
+    func set(_ observer: (@Sendable (RemoteConfig, String) -> Void)?) {
+        lock.pintivLocked { self.observer = observer }
+    }
+
+    func notify(_ config: RemoteConfig, scope: String) {
+        let observer = lock.pintivLocked { self.observer }
+        observer?(config, scope)
+    }
 }

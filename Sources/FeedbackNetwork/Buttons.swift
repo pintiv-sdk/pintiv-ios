@@ -64,7 +64,7 @@ package struct ButtonsConfig: Sendable, Equatable {
     package var `default`: Settings
     /// Each named button's own settings, by name. At most `maxPlacements`.
     package var placements: [String: Override]
-    /// The ideas board link Ask first offers ("Open your ideas board"); nil when none.
+    /// The ideas board link Ask first offers ("Explore ideas"); nil when none.
     package var boardURL: URL?
 
     /// The contract's `maxProperties` for `placements`.
@@ -143,7 +143,7 @@ package enum ButtonPlacement {
         return name
     }
 
-    /// `X-Pintiv-Screen`'s value for `screen` (the app's `setScreen` name): percent-encoded as
+    /// `X-Pintiv-Screen`'s value for `screen` (the app's `Pintiv.screen` name): percent-encoded as
     /// UTF-8, as `encodeURIComponent` does. Nil when there is no screen, or one the server would
     /// ignore (empty, over 200 code points or 2,400 characters encoded, or with a control, bidi or
     /// zero-width character).

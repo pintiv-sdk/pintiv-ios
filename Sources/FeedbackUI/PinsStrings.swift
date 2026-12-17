@@ -6,12 +6,13 @@ import Foundation
 enum PinsStrings {
     // The thread.
     static let authorYou = "You"
-    static let authorTester = "A tester"
-    static let authorAnotherTester = "Another tester"
+    static let authorAppUser = "App user"
+    static let authorAnotherAppUser = "Another app user"
     static let authorTeam = "The team"
     static let teamBadge = "Team"
     static let upvote = "Upvote"
     static let upvoted = "Upvoted"
+    static let removeUpvote = "Remove your upvote"
     static let sendReply = "Send reply"
     static let sendReplyDisabledHint = "Write a reply first."
     static let sendingReply = "Sending"
@@ -73,20 +74,20 @@ enum PinsStrings {
         "Remove image \(index) of \(total)"
     }
 
-    /// The comment's author: "A tester", "You" (or "The team").
+    /// The comment's author: "App user", "You" (or "The team").
     static func commentAuthor(_ author: PinAuthor) -> String {
         switch author {
         case .you: return authorYou
-        case .tester: return authorTester
+        case .tester: return authorAppUser
         case .team: return authorTeam
         }
     }
 
-    /// A reply's author: "Another tester", "You" or "The team".
+    /// A reply's author: "Another app user", "You" or "The team".
     static func replyAuthor(_ author: PinAuthor) -> String {
         switch author {
         case .you: return authorYou
-        case .tester: return authorAnotherTester
+        case .tester: return authorAnotherAppUser
         case .team: return authorTeam
         }
     }
@@ -103,6 +104,12 @@ enum PinsStrings {
         byline?.name ?? replyAuthor(author)
     }
 
+    /// The upvote box as VoiceOver reads it: "Upvote, 12", or "Remove your upvote, 12" when the
+    /// caller upvoted.
+    static func upvoteBoxLabel(count: Int, upvoted: Bool) -> String {
+        "\(upvoted ? removeUpvote : upvote), \(max(0, count))"
+    }
+
     /// "▲ 12 · Upvoted" (the button's text, without the triangle).
     static func upvoteButton(count: Int, upvoted: Bool) -> String {
         "\(max(0, count)) · \(upvoted ? Self.upvoted : upvote)"
@@ -114,7 +121,7 @@ enum PinsStrings {
         return count == 1 ? "1 reply" : "\(count) replies"
     }
 
-    /// "A tester · 2 days ago · 6.0.3", leaving out the parts it doesn't have.
+    /// "App user · 2 days ago · 6.0.3", leaving out the parts it doesn't have.
     static func threadHeader(author: String, relativeDate: String?, version: String?) -> String {
         [author, threadHeaderDetails(relativeDate: relativeDate, version: version)]
             .compactMap { $0 }

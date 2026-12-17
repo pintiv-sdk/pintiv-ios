@@ -61,11 +61,16 @@ protocol FeaturesClient: AnyObject, Sendable {
     /// The Branding kept from an earlier launch, while no config is in memory yet; nil once one
     /// is, or with none kept.
     func keptBranding() -> BrandingConfig?
+    /// `GET /v1/sdk/me/feedback?archived=true`: what the person archived.
+    func myArchivedFeedback() async -> Result<[MyFeedbackItem], APIFailure>
 }
 
 extension FeaturesClient {
     /// Fakes: nothing kept.
     func keptBranding() -> BrandingConfig? { nil }
+
+    /// Fakes without an archived list: none archived.
+    func myArchivedFeedback() async -> Result<[MyFeedbackItem], APIFailure> { .success([]) }
 }
 
 extension PintivNetwork: FeaturesClient {}

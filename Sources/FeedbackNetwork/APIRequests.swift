@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.4.0"
+    package static let version = "0.5.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -59,7 +59,9 @@ package struct InstallReport: Sendable, Equatable {
 
 /// The kind of build the SDK runs in, sent as `X-Pintiv-Build` on the in-app features' routes (pins,
 /// threads, replies, upvotes, similar, My feedback and seen: the ones the spec gives the header; the
-/// server uses it for features set to `testers`). Nothing about the device, the user or the app beyond it.
+/// server uses it for features set to `testers`), and on the config and the two capture routes for
+/// App Review (on the config with the app's version and build: `AppBuild`). Nothing about the
+/// device, the user or the app beyond it.
 package enum BuildKind: String, Sendable, Equatable, CaseIterable {
     /// The SDK compiled with `DEBUG`.
     case debug
@@ -192,6 +194,7 @@ package struct APIRequest: Sendable, Equatable {
         case get = "GET"
         case post = "POST"
         case put = "PUT"
+        case patch = "PATCH"
         case delete = "DELETE"
     }
 
@@ -219,6 +222,10 @@ package struct APIRequest: Sendable, Equatable {
     /// The largest body the transport reads for it (the API's answers are small; a page of pins
     /// or a thread can be bigger). At most `HTTPTransport.largestResponseBytes`.
     package var maxResponseBytes: Int = HTTPTransport.maxResponseBytes
+    /// Whether it may go over a network in Low Data Mode (`URLRequest.allowsConstrainedNetworkAccess`).
+    /// True for what the person is waiting on; false for uploads nobody waits on (resends of saved
+    /// reports, usage counts, error reports), which then wait for another network.
+    package var allowsConstrainedNetworkAccess = true
 
     package func urlRequest(base: APIBase) -> URLRequest? {
         guard let url = base.url(path: path, query: query.map { URLQueryItem(name: $0.name, value: $0.value) }) else {
@@ -228,6 +235,7 @@ package struct APIRequest: Sendable, Equatable {
                                  timeoutInterval: HTTPTransport.requestTimeout)
         request.httpMethod = method.rawValue
         request.httpShouldHandleCookies = false
+        request.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.httpBody = body
         return request
@@ -245,6 +253,7 @@ package enum APIRequests {
     static let jsonType = "application/json"
 
     /// The headers every request carries.
+    @inline(never)
     private static func baseHeaders(_ credentials: RequestCredentials) -> [String: String] {
         [
             "X-Project-Key": credentials.projectKey,
@@ -257,9 +266,15 @@ package enum APIRequests {
     /// from a named Send feedback button `X-Pintiv-Placement` (and `X-Pintiv-Screen`), and the
     /// identity token when the app gave one (the answer then says whether the app's identity
     /// covers the person's update emails, `updates`).
+    ///
+    /// For App Review it also names the build: `X-Pintiv-Build` (the kind of build) and, when
+    /// the app's are valid, `X-Pintiv-App-Version` and `X-Pintiv-App-Build`; the server answers
+    /// `reviewBuild.capture` true only for a tester build named in full.
     package static func config(_ credentials: RequestCredentials, report: InstallReport = .current,
-                               placement: ConfigPlacement? = nil) -> APIRequest {
+                               placement: ConfigPlacement? = nil, app: AppBuild? = .current) -> APIRequest {
         var headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
+        headers[BuildKind.headerName] = credentials.build.rawValue
+        headers.merge(appBuildHeaders(app)) { base, _ in base }
         if let placement { headers.merge(placement.headers) { base, _ in base } }
         if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
         return APIRequest(operationId: "getSdkConfig", method: .get, path: "/v1/sdk/config",
@@ -272,8 +287,11 @@ package enum APIRequests {
                                   report: InstallReport = .current) -> APIRequest {
         var headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
         headers["Content-Type"] = jsonType
-        return APIRequest(operationId: "postSdkAnalyticsEvents", method: .post, path: "/v1/sdk/events",
-                          headers: headers, body: body, base: credentials.base)
+        var request = APIRequest(operationId: "postSdkAnalyticsEvents", method: .post, path: "/v1/sdk/events",
+                                 headers: headers, body: body, base: credentials.base)
+        // Counts nobody waits on: never over a network in Low Data Mode.
+        request.allowsConstrainedNetworkAccess = false
+        return request
     }
 
     /// `POST /v1/submissions`: `meta` as JSON and, when there is one, the masked screenshot, as
@@ -317,6 +335,7 @@ package enum APIRequests {
 
     /// The `image` parts (`image1.jpg`, `image2.jpg`, …, in order); nil when there are more
     /// than 3, or one is empty, over 2 MB or not a JPEG, PNG or WebP by its signature.
+    @inline(never)
     static func imageParts(_ images: [Data]) -> [Multipart.Part]? {
         guard images.count <= maxImages else { return nil }
         var parts: [Multipart.Part] = []
@@ -387,8 +406,10 @@ package enum APIRequests {
     package static let maxThreadResponseBytes = 1024 * 1024
 
     /// The headers of the in-app features' routes (pins, threads, replies, upvotes, similar, My
-    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes only, and the identity
+    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes (and, for App Review,
+    /// the config and the capture routes), and the identity
     /// token and the session when the SDK has them, so the server can tell `mine` and the author.
+    @inline(never)
     static func pinsHeaders(_ credentials: RequestCredentials) -> [String: String] {
         var headers = baseHeaders(credentials)
         headers[BuildKind.headerName] = credentials.build.rawValue
@@ -410,6 +431,7 @@ package enum APIRequests {
     /// A filter's values, comma-joined: empty, over-long and comma-holding values dropped, the
     /// first 50 kept, duplicates once. Nil when none is left (the parameter is left out).
     /// `pins(_:query:)` refuses a filter whose values were all dropped rather than widen it.
+    @inline(never)
     static func joinedFilter(_ values: [String]) -> String? {
         var seen = Set<String>()
         var kept: [String] = []
@@ -494,6 +516,17 @@ package enum APIRequests {
                           body: nil, base: credentials.base)
     }
 
+    /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/replies/{replyId}/reactions/{reaction}`
+    /// (nil for a bad ID). The route takes emoji only: the reaction goes as its emoji,
+    /// percent-encoded in the URL.
+    package static func replyReaction(_ credentials: RequestCredentials, feedbackId: String, replyId: String,
+                                      reaction: PinReactionKey, on: Bool) -> APIRequest? {
+        guard let id = validFeedbackId(feedbackId), let reply = validFeedbackId(replyId) else { return nil }
+        return APIRequest(operationId: on ? "putSdkReplyReaction" : "deleteSdkReplyReaction", method: on ? .put : .delete,
+                          path: "/v1/sdk/feedback/\(id)/replies/\(reply)/reactions/\(reaction.emoji)",
+                          headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+    }
+
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote` (nil for a bad ID).
     package static func upvote(_ credentials: RequestCredentials, feedbackId: String, on: Bool) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId) else { return nil }
@@ -502,6 +535,7 @@ package enum APIRequests {
                           base: credentials.base)
     }
 
+    @inline(never)
     private static func jsonRequest(_ operationId: String, path: String, _ credentials: RequestCredentials,
                                     body: [String: String]) -> APIRequest {
         var headers = baseHeaders(credentials)

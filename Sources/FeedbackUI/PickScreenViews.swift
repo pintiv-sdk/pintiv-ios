@@ -244,13 +244,11 @@ final class PickScreenViewController: FloatingButtonViewController {
             return
         }
         guard showsHint else { return }
-        // The bubble widens to fit, up to the screen's width less 32 pt, inside the safe area.
+        // The bubble is as wide as its widest line unwrapped (so neither line wraps), up to the
+        // screen's width less 32 pt, inside the safe area.
         let area = safeArea.insetBy(dx: PickScreenHintView.sideMargin, dy: 0)
         let width = PickScreenHintView.maxWidth(screenWidth: view.bounds.width, safeArea: safeArea)
-        let fitting = hint.systemLayoutSizeFitting(CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
-                                                   withHorizontalFittingPriority: .fittingSizeLevel,
-                                                   verticalFittingPriority: .fittingSizeLevel)
-        let hintWidth = min(width, ceil(fitting.width))
+        let hintWidth = min(width, hint.unwrappedWidth)
         let hintHeight = ceil(hint.systemLayoutSizeFitting(CGSize(width: hintWidth, height: 0),
                                                            withHorizontalFittingPriority: .required,
                                                            verticalFittingPriority: .fittingSizeLevel).height)
@@ -416,9 +414,9 @@ final class PickScreenCloseButton: UIButton {
     }
 }
 
-/// The hint bubble, two lines ("1. Navigate to the screen you want to give feedback on", "2. Then
-/// tap this icon", wrapped as needed), with a pointer to the pin. It takes no touches: they reach
-/// the app.
+/// The hint bubble, two lines ("1. Navigate to the screen you want", "2. Then tap this icon to
+/// drop feedback"), each on one line (the bubble is sized to the wider; it wraps only past the
+/// screen's width), with a pointer to the pin. It takes no touches: they reach the app.
 final class PickScreenHintView: UIView {
     static let pointerHeight: CGFloat = 8
     /// The hint's text: 17 pt on a 24 pt line (up from 14 on 20), medium, scaled with Dynamic Type.
@@ -426,6 +424,9 @@ final class PickScreenHintView: UIView {
     static let lineHeight: CGFloat = 24
     /// The space kept between the bubble and each side of the safe area.
     static let sideMargin: CGFloat = 16
+    /// The text's inset from the bubble's sides (the design's 16 pt) and from its top and bottom.
+    static let horizontalPadding: CGFloat = 16
+    static let verticalPadding: CGFloat = 12
 
     /// The widest the bubble gets: the screen's width less 32 pt, inside the safe area (less the
     /// same 16 pt margins); never under 120 pt.
@@ -483,10 +484,10 @@ final class PickScreenHintView: UIView {
             top, bottom,
             bubble.leadingAnchor.constraint(equalTo: leadingAnchor),
             bubble.trailingAnchor.constraint(equalTo: trailingAnchor),
-            label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 12),
-            label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -12),
-            label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 14),
-            label.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -14),
+            label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: Self.verticalPadding),
+            label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -Self.verticalPadding),
+            label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: Self.horizontalPadding),
+            label.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -Self.horizontalPadding),
             bubble.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
         ])
         accessibilityElements = [label]
@@ -541,6 +542,21 @@ final class PickScreenHintView: UIView {
     static func font(compatibleWith traits: UITraitCollection?) -> UIFont {
         UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: fontSize, weight: .medium),
                                                       compatibleWith: traits)
+    }
+
+    /// The bubble's width with no line wrapped: its widest line, measured unwrapped in the hint's
+    /// font, plus the side padding (rounded up, and a point spare so the label never wraps it).
+    var unwrappedWidth: CGFloat {
+        guard let attributed = label.attributedText, attributed.length > 0 else { return 2 * Self.horizontalPadding }
+        let attributes = attributed.attributes(at: 0, effectiveRange: nil)
+        let unbounded = CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        var widest: CGFloat = 0
+        for line in attributed.string.components(separatedBy: "\n") {
+            let size = NSAttributedString(string: line, attributes: attributes)
+                .boundingRect(with: unbounded, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            if size.width.isFinite { widest = max(widest, size.width) }
+        }
+        return ceil(widest) + 1 + 2 * Self.horizontalPadding
     }
 
     /// The text on a 24 pt line (scaled as the font is).

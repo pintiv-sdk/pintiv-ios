@@ -2,7 +2,9 @@ import UIKit
 
 /// Finds the areas to mask in a window's view tree, in canvas points. Main thread only.
 ///
-/// A view is masked when it is a secure text input (`isSecureTextEntry`), is marked
+/// What is masked follows `hiding` (`ScreenshotHiding`, the project's Hide in screenshots).
+/// At `standard` (the default), a view is masked when it is a sensitive input (`SensitiveInput`:
+/// secure text entry, or a password, one-time code or card `textContentType`), is marked
 /// `pintivMasked` (UIKit) / `.pintivMask()` (SwiftUI), or is a `WKWebView` that wasn't opted out
 /// (`pintivMasked = false` on it, or `.pintivMask(false)` on a SwiftUI view of the same view
 /// controller whose visible frame holds it entirely). Web views are masked by default because HTML password fields are invisible to the
@@ -13,6 +15,17 @@ import UIKit
 /// either. Each rect is the union of the view's model and presentation (on-screen, mid-animation)
 /// geometry, clipped by ancestors that clip to bounds, so a mask covers the view wherever it is
 /// drawn. Over-masking is preferred to under-masking.
+/// At `secureFieldsOnly` the app's own marks are ignored: sensitive inputs and web views (unless
+/// opted out) are masked. At `none` only passwords and one-time codes are masked
+/// (`SensitiveInput.isAlwaysHidden`: secure text entry, or a password or one-time-code
+/// `textContentType`, which every level masks): the tree is walked as at the other levels, and
+/// nothing else is masked (no card fields, no marks, no whole web views).
+///
+/// Web views that aren't covered whole (every one at `none`; the ones the app opted out at the other
+/// levels) have their password and one-time-code inputs covered instead, from
+/// what `WebFieldProbe` found in them before the capture (`webFields`): each such web view is listed
+/// in `webViewsToScan`, and one with no usable answer (none asked, the script failed or timed out,
+/// or the web view moved since) is covered whole.
 @MainActor
 struct MaskCollector {
     /// Hard cap on views walked per capture. Past it, masking is reported as failed and the capture
@@ -20,19 +33,30 @@ struct MaskCollector {
     let viewLimit: Int
     /// Hard cap on mask rects per capture, for the same reason.
     let maskLimit: Int
+    /// What is masked (the project's Hide in screenshots).
+    let hiding: ScreenshotHiding
+    /// What the probe found in the web views before this capture. Empty: every web view that
+    /// isn't covered whole by the level is covered whole anyway (fail closed).
+    let webFields: WebFieldScans
 
     private(set) var visitedViews = 0
+    /// The web views not covered whole by the level, whose fields the probe looks for, in walk order.
+    private(set) var webViewsToScan: [UIView] = []
     private(set) var rects: [CGRect] = []
     private(set) var failed = false
 
-    init(viewLimit: Int = 20_000, maskLimit: Int = 1_000) {
+    init(viewLimit: Int = 20_000, maskLimit: Int = 1_000, hiding: ScreenshotHiding = .standard,
+         webFields: WebFieldScans = WebFieldScans()) {
         self.viewLimit = viewLimit
         self.maskLimit = maskLimit
+        self.hiding = hiding
+        self.webFields = webFields
     }
 
     /// Walks `window` and appends its masks, converted to canvas points.
     mutating func collect(in window: UIWindow, windowFrameOnCanvas: CGRect) {
         guard !failed else { return }
+        // Walked at every level, `none` included: passwords and one-time codes are always masked.
         let windowBounds = window.bounds
         // Each entry carries the clip in effect for that view, in window coordinates.
         var stack: [(view: UIView, clip: CGRect)] = [(window, windowBounds)]
@@ -50,7 +74,7 @@ struct MaskCollector {
             }
             if Self.drawsNothing(view) { continue }
 
-            switch Self.maskKind(view) {
+            switch Self.maskKind(view, hiding: hiding) {
             case .masked:
                 let rect = Self.windowRect(of: view, in: window).intersection(clip)
                 if MaskGeometry.isUsable(rect) {
@@ -63,10 +87,18 @@ struct MaskCollector {
                 if MaskGeometry.isUsable(rect) {
                     // Searched from the superview: a web view that is a view controller's own view
                     // belongs with the controller that shows it.
-                    defaultWebViews.append(OptOutCandidate(rect: rect, owner: Self.owner(startingAt: view.superview)))
+                    defaultWebViews.append(OptOutCandidate(rect: rect, owner: Self.owner(startingAt: view.superview),
+                                                           view: view))
                 }
                 // Its subviews are still walked: if an opt-out area unmasks the web view, a
                 // private native view inside it must keep its own mask.
+            case .webViewScanned:
+                let rect = Self.windowRect(of: view, in: window).intersection(clip)
+                if MaskGeometry.isUsable(rect) {
+                    guard coverFields(of: view, visibleRect: rect, in: window,
+                                      windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+                }
+                // Its subviews are still walked: a native private view inside keeps its own mask.
             case .webViewOptOutArea:
                 // The narrowest rect: only where the area is both in the model and on screen,
                 // inside every clipping ancestor. A larger area would unmask more.
@@ -88,9 +120,53 @@ struct MaskCollector {
             }
         }
 
-        for webView in defaultWebViews where !Self.isOptedOut(webView, by: webViewOptOuts) {
-            guard append(webView.rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+        for webView in defaultWebViews {
+            if Self.isOptedOut(webView, by: webViewOptOuts), let view = webView.view {
+                // Opted out by a SwiftUI area: its page's password and code fields are still covered.
+                guard coverFields(of: view, visibleRect: webView.rect, in: window,
+                                  windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+            } else {
+                guard append(webView.rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+            }
         }
+    }
+
+    /// Covers the password and one-time-code inputs the probe found in `webView` (`visibleRect`:
+    /// its visible rect in window coordinates), each clipped to the web view; or the whole visible
+    /// web view when there's no usable answer: none, a failure, or the web view moved, scrolled,
+    /// zoomed or is animating since the page answered. Returns false when the mask cap is reached.
+    private mutating func coverFields(of webView: UIView, visibleRect: CGRect, in window: UIWindow,
+                                      windowFrameOnCanvas: CGRect) -> Bool {
+        if !webViewsToScan.contains(where: { $0 === webView }) { webViewsToScan.append(webView) }
+        guard case .fields(let documentRects, let geometry) = webFields.scan(for: webView),
+              PintivWebViews.boolProperty(webView, "isLoading") == false,
+              let now = WebViewGeometry(of: webView), now.matches(geometry),
+              Self.isStill(webView, in: window) else {
+            return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+        }
+        var fieldRects: [CGRect] = []
+        fieldRects.reserveCapacity(documentRects.count)
+        for documentRect in documentRects {
+            guard let local = WebFieldProbe.webViewRect(forDocumentRect: documentRect, in: webView) else {
+                return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+            }
+            let rect = webView.convert(local, to: window).intersection(visibleRect)
+            if MaskGeometry.isUsable(rect) { fieldRects.append(rect) }
+        }
+        for rect in fieldRects {
+            guard append(rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
+        }
+        return true
+    }
+
+    /// Whether the view is drawn where its model says (no animation moving it or an ancestor), to
+    /// within half a point: the probe's rects are placed by the model.
+    static func isStill(_ view: UIView, in window: UIWindow) -> Bool {
+        let model = view.convert(view.bounds, to: window)
+        let drawn = windowRect(of: view, in: window)
+        guard MaskGeometry.isUsable(model), MaskGeometry.isUsable(drawn) else { return false }
+        return abs(model.minX - drawn.minX) <= 0.5 && abs(model.minY - drawn.minY) <= 0.5 &&
+            abs(model.maxX - drawn.maxX) <= 0.5 && abs(model.maxY - drawn.maxY) <= 0.5
     }
 
     /// A default-masked web view or an opt-out area: its rect in window coordinates, and the view
@@ -98,6 +174,8 @@ struct MaskCollector {
     struct OptOutCandidate {
         let rect: CGRect
         let owner: ObjectIdentifier?
+        /// The web view, for a default-masked one (nil for an opt-out area).
+        var view: UIView?
     }
 
     /// The root view of the nearest view controller above `view` (found through the responder
@@ -159,23 +237,41 @@ struct MaskCollector {
         /// A web view the developer didn't set `pintivMasked` on: masked unless a SwiftUI
         /// `.pintivMask(false)` area of the same view controller holds it entirely.
         case webViewByDefault
+        /// A web view the level doesn't cover whole (any at `none`; one opted out with
+        /// `pintivMasked = false` at the others): its password and one-time-code inputs are covered,
+        /// from the probe's answer, or the whole web view without one.
+        case webViewScanned
         /// The marker of a SwiftUI `.pintivMask(false)`.
         case webViewOptOutArea
         case notMasked
     }
 
-    /// Secure text input of any kind (UITextField, UITextView, or a custom UITextInput view that
-    /// reports `isSecureTextEntry`) and views the developer marked private are masked; web views
-    /// are masked by default (see `MaskKind.webViewByDefault`).
-    static func maskKind(_ view: UIView) -> MaskKind {
-        if let traits = view as? UITextInputTraits, traits.isSecureTextEntry == true { return .masked }
+    /// At `standard`: sensitive inputs of any kind (UITextField, UITextView, or a custom UITextInput
+    /// view: secure text entry, or a password, one-time code or card `textContentType`) and views
+    /// the developer marked private are masked; web views are masked by default (see
+    /// `MaskKind.webViewByDefault`). At `secureFieldsOnly` the same without the developer's marks:
+    /// a web view marked `pintivMasked = true` is masked as any web view (by default, so a SwiftUI
+    /// opt-out area can still unmask it), and other marked views aren't masked. At `none`: only
+    /// passwords and one-time codes (`SensitiveInput.isAlwaysHidden`), masked whatever the app's
+    /// marks say, and the password and one-time-code inputs of web pages (`webViewScanned`);
+    /// nothing else (card fields, marked views and the rest of web views show). A web view opted
+    /// out at the other levels is `webViewScanned` too.
+    static func maskKind(_ view: UIView, hiding: ScreenshotHiding = .standard) -> MaskKind {
+        if hiding == .none {
+            if SensitiveInput.isAlwaysHidden(view) { return .masked }
+            return PintivWebViews.isWebView(view) ? .webViewScanned : .notMasked
+        }
+        if SensitiveInput.isSensitive(view) { return .masked }
         switch view.pintivMaskSetting {
         case true?:
+            if hiding == .secureFieldsOnly {
+                return PintivWebViews.isWebView(view) ? .webViewByDefault : .notMasked
+            }
             return .masked
         case false?:
             // An explicit opt-out. A SwiftUI opt-out marker sets false too.
             if let marker = view as? PintivMaskMarkerView, marker.unmasksWebViews { return .webViewOptOutArea }
-            return .notMasked
+            return PintivWebViews.isWebView(view) ? .webViewScanned : .notMasked
         case nil:
             return PintivWebViews.isWebView(view) ? .webViewByDefault : .notMasked
         }

@@ -35,16 +35,21 @@ final class PinFiltersModel: ObservableObject {
     private var countTask: Task<Void, Never>?
     private var isCancelled = false
 
+    /// The version list's most rows after "All versions".
+    static let maxVersionRows = 50
+
     /// `count` asks how many pins the filters would show (off the main thread; nil on failure).
-    /// It runs at once, then `debounce` seconds after the last change.
+    /// It runs at once, then `debounce` seconds after the last change. The sheet offers the first
+    /// 12 statuses; a picked status no longer among them is dropped, as is an invalid version.
     init(filters: PinFilters, scope: PinsScope = .all, versions: [String], runningVersion: String?,
          statuses: [PinStatus], count: @escaping @Sendable (PinFilters, PinsScope) async -> Int?,
          debounce: TimeInterval = 0.25) {
-        self.filters = filters
+        let offered = Array(statuses.prefix(PinFilters.maxStatuses))
+        self.filters = filters.sanitized(knownStatusIds: offered.map(\.id))
         self.scope = scope
         self.versions = versions
         self.runningVersion = runningVersion
-        self.statuses = statuses
+        self.statuses = offered
         self.count = count
         self.debounce = max(0, debounce)
         scheduleCount(after: 0)
@@ -59,18 +64,20 @@ final class PinFiltersModel: ObservableObject {
     // MARK: What the sheet shows
 
     /// The pulldown's rows after "All versions": every version seen, newest first, with the
-    /// running one at the top when the page didn't list it. At most `PinsPage.maxVersions`.
+    /// running one at the top when the page didn't list it, then any picked one it didn't list.
+    /// Valid versions only; at most `maxVersionRows`.
     var versionRows: [String] {
         var rows: [String] = []
         var seen = Set<String>()
-        if let runningVersion, !runningVersion.isEmpty, !versions.contains(runningVersion) {
-            rows.append(runningVersion)
-            seen.insert(runningVersion)
-        }
-        for version in versions where !version.isEmpty && seen.insert(version).inserted {
+        var candidates: [String] = []
+        if let runningVersion, !versions.contains(runningVersion) { candidates.append(runningVersion) }
+        candidates += versions
+        candidates += filters.versions.subtracting(versions).sorted()
+        for version in candidates where PinFilters.isValidVersion(version) && seen.insert(version).inserted {
             rows.append(version)
+            if rows.count == Self.maxVersionRows { break }
         }
-        return Array(rows.prefix(PinsPage.maxVersions))
+        return rows
     }
 
     /// The picked versions in the pulldown's order (any not listed go last, sorted).
@@ -233,7 +240,7 @@ struct PinFiltersSheetView: View {
             Button(action: model.reset) {
                 Text(PinsStrings.reset)
                     .pinsFont(14, .medium, .subheadline)
-                    .foregroundColor(Color(theme.onPrimaryContainer))
+                    .foregroundColor(Color(theme.brandText))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -353,7 +360,7 @@ private struct PinsFilterChip: View {
                     .pinsFont(14, .medium, .subheadline)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundColor(Color(selected ? theme.onPrimaryContainer : theme.onSurface))
+            .foregroundColor(Color(selected ? theme.brandText : theme.onSurface))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minHeight: 34)

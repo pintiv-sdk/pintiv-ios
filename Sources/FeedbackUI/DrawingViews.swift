@@ -1,7 +1,7 @@
 import UIKit
 
 // The drawing tools' views: the marks over the screenshot, the dark tool bar
-// with its pencil, the colors above it, and Next. All live in pintiv's overlay window, which is
+// with its color button first, the color menu above it, and Done. All live in pintiv's overlay window, which is
 // excluded from capture: none of them is ever in the image that is sent ("hide" reaches the image
 // only by being painted into the JPEG, `CustomerMaskPainter`).
 
@@ -226,26 +226,6 @@ enum DrawingIcons {
         return path
     }
 
-    /// 68-2622-pencil.svg.
-    static var pencil: [Part] {
-        let path = lines([[CGPoint(x: 26.4706, y: 7.94079), CGPoint(x: 37.0588, y: 18.529)],
-                          [CGPoint(x: 2.64704, y: 42.3526), CGPoint(x: 2.64704, y: 31.7643), CGPoint(x: 31.7647, y: 2.64666),
-                           CGPoint(x: 42.353, y: 13.2349), CGPoint(x: 13.2353, y: 42.3526), CGPoint(x: 2.64704, y: 42.3526)]])
-        return [Part(path: fit(path, from: CGRect(x: 2.647, y: 2.647, width: 39.706, height: 39.706),
-                               to: CGRect(x: 2.25, y: 2.25, width: 19.5, height: 19.5)),
-                     stroke: .white, lineWidth: 2.6)]
-    }
-
-    /// The close icon: a filled ×.
-    static var close: [Part] {
-        let path = lines([[CGPoint(x: 2.8, y: 28), CGPoint(x: 0, y: 25.2), CGPoint(x: 11.2, y: 14), CGPoint(x: 0, y: 2.8),
-                           CGPoint(x: 2.8, y: 0), CGPoint(x: 14, y: 11.2), CGPoint(x: 25.2, y: 0), CGPoint(x: 28, y: 2.8),
-                           CGPoint(x: 16.8, y: 14), CGPoint(x: 28, y: 25.2), CGPoint(x: 25.2, y: 28), CGPoint(x: 14, y: 16.8)]])
-        path.close()
-        return [Part(path: fit(path, from: CGRect(x: 0, y: 0, width: 28, height: 28), to: CGRect(x: 5, y: 5, width: 14, height: 14)),
-                     fill: .white)]
-    }
-
     /// 59-2504-Arrow.svg.
     static var arrow: [Part] {
         let path = lines([[CGPoint(x: 2, y: 34), CGPoint(x: 34, y: 2)],
@@ -314,10 +294,10 @@ enum DrawingIcons {
 
 // MARK: The tool bar
 
-/// A 40 pt round button on the dark bar with a 24 pt icon; filled with the theme's primary when it
+/// A 38 pt round button on the dark bar with a 24 pt icon; filled with the theme's primary when it
 /// is the chosen tool. Its touch target reaches the bar's edges (44 pt and more).
 final class DrawingToolButton: UIControl {
-    static let side: CGFloat = 40
+    static let side: CGFloat = 38
     private let background = CAShapeLayer()
     private let iconLayer = CALayer()
     private let selectedColor: UIColor
@@ -413,28 +393,22 @@ final class DrawingToolButton: UIControl {
     }
 }
 
-/// The dark bar bottom-left: closed, the pencil alone (52 pt); open, ×, arrow,
-/// box, pen, highlight, hide, a divider and undo (307 pt).
+/// The dark bar bottom-left, shown while the tools are open: the color button, arrow, box,
+/// pen, highlight, hide, a divider and undo (293 × 50 pt, as the design draws it).
 final class DrawingToolbarView: UIView {
-    static let height: CGFloat = 52
-    static let closedWidth: CGFloat = 52
-    static let openWidth: CGFloat = 307
+    static let height: CGFloat = 50
+    static let width: CGFloat = 293
     static let padding: CGFloat = 6
     static let gap: CGFloat = 2
 
-    let pencilButton: DrawingToolButton
-    let closeButton: DrawingToolButton
+    let colorButton: DrawingColorButton
     let toolButtons: [DrawTool: DrawingToolButton]
     let undoButton: DrawingToolButton
     private let divider = UIView()
     private let background = UIView()
-    private(set) var isOpen = false
 
     init(theme: PintivTheme) {
-        pencilButton = DrawingToolButton(icon: DrawingIcons.pencil, selectedColor: theme.primary, selectedIconColor: theme.brandedOnPrimary, label: DrawingStrings.openTools,
-                                         hint: DrawingStrings.openToolsHint, identifier: "pintiv.drawing.open")
-        closeButton = DrawingToolButton(icon: DrawingIcons.close, selectedColor: theme.primary, selectedIconColor: theme.brandedOnPrimary, label: DrawingStrings.closeTools,
-                                        hint: DrawingStrings.closeToolsHint, identifier: "pintiv.drawing.close")
+        colorButton = DrawingColorButton()
         var buttons: [DrawTool: DrawingToolButton] = [:]
         for tool in DrawTool.allCases {
             buttons[tool] = DrawingToolButton(icon: DrawingIcons.icon(for: tool), selectedColor: theme.primary,
@@ -445,7 +419,7 @@ final class DrawingToolbarView: UIView {
         toolButtons = buttons
         undoButton = DrawingToolButton(icon: DrawingIcons.undo, selectedColor: theme.primary, selectedIconColor: theme.brandedOnPrimary, label: DrawingStrings.undo,
                                        hint: DrawingStrings.undoHint, identifier: "pintiv.drawing.undo")
-        super.init(frame: CGRect(x: 0, y: 0, width: Self.closedWidth, height: Self.height))
+        super.init(frame: CGRect(x: 0, y: 0, width: Self.width, height: Self.height))
         accessibilityIdentifier = "pintiv.drawing.toolbar"
         accessibilityLabel = DrawingStrings.toolbarLabel
         accessibilityContainerType = .semanticGroup
@@ -461,30 +435,14 @@ final class DrawingToolbarView: UIView {
         divider.isUserInteractionEnabled = false
         divider.isAccessibilityElement = false
         addSubview(divider)
-        addSubview(pencilButton)
-        addSubview(closeButton)
+        addSubview(colorButton)
         for tool in DrawTool.allCases { if let button = toolButtons[tool] { addSubview(button) } }
         addSubview(undoButton)
-        setOpen(false)
+        accessibilityElements = [colorButton] + DrawTool.allCases.compactMap { toolButtons[$0] } + [undoButton]
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
-
-    var preferredWidth: CGFloat { isOpen ? Self.openWidth : Self.closedWidth }
-
-    func setOpen(_ open: Bool) {
-        isOpen = open
-        pencilButton.isHidden = open
-        closeButton.isHidden = !open
-        toolButtons.values.forEach { $0.isHidden = !open }
-        undoButton.isHidden = !open
-        divider.isHidden = !open
-        accessibilityElements = open
-            ? [closeButton] + DrawTool.allCases.compactMap { toolButtons[$0] } + [undoButton]
-            : [pencilButton]
-        setNeedsLayout()
-    }
 
     func select(_ tool: DrawTool) {
         for (key, button) in toolButtons { button.isSelected = key == tool }
@@ -496,9 +454,8 @@ final class DrawingToolbarView: UIView {
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: Self.height / 2).cgPath
         let side = DrawingToolButton.side
         let y = (bounds.height - side) / 2
-        pencilButton.frame = CGRect(x: Self.padding, y: y, width: side, height: side)
         var x = Self.padding
-        closeButton.frame = CGRect(x: x, y: y, width: side, height: side)
+        colorButton.frame = CGRect(x: x, y: y, width: side, height: side)
         for tool in DrawTool.allCases {
             x += side + Self.gap
             toolButtons[tool]?.frame = CGRect(x: x, y: y, width: side, height: side)
@@ -510,33 +467,115 @@ final class DrawingToolbarView: UIView {
     }
 }
 
-// MARK: The colors
+/// The bar's first button: the color in use as a 22 pt dot with a white edge. A light halo
+/// while the color menu is open; dimmed and off with the hide tool (hide is always black).
+final class DrawingColorButton: UIControl {
+    private let halo = CAShapeLayer()
+    private let dot = CAShapeLayer()
+    /// The color shown.
+    private(set) var color: DrawColor = .red
+    /// The color menu is open.
+    var isMenuOpen = false {
+        didSet {
+            applyState()
+            accessibilityValue = isMenuOpen ? DrawingStrings.color(color) + ", " + DockStrings.selected
+                : DrawingStrings.color(color)
+        }
+    }
+    /// The touch target reaches the bar's edges, as the tools'.
+    var touchOutsets = UIEdgeInsets(top: -6, left: -1, bottom: -6, right: -1)
 
-/// The chosen tool's colors above the bar: red, yellow, pintiv blue and white, 22 pt
-/// each on a dark capsule; the chosen one ringed.
-final class DrawingColorsView: UIView {
-    static let size = CGSize(width: 142, height: 38)
-    static let swatch: CGFloat = 22
+    override init(frame: CGRect) {
+        super.init(frame: CGRect(x: 0, y: 0, width: DrawingToolButton.side, height: DrawingToolButton.side))
+        halo.fillColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        dot.lineWidth = 2.5
+        dot.strokeColor = UIColor.white.cgColor
+        layer.addSublayer(halo)
+        layer.addSublayer(dot)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityLabel = DrawingStrings.colorButton
+        accessibilityHint = DrawingStrings.colorButtonHint
+        accessibilityIdentifier = "pintiv.drawing.color"
+        showsLargeContentViewer = true
+        largeContentTitle = DrawingStrings.colorButton
+        addInteraction(UILargeContentViewerInteraction())
+        setColor(.red)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func setColor(_ color: DrawColor) {
+        self.color = color
+        accessibilityValue = DrawingStrings.color(color)
+        applyState()
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            applyState()
+            accessibilityTraits = isEnabled ? .button : [.button, .notEnabled]
+        }
+    }
+
+    override var isHighlighted: Bool { didSet { applyState() } }
+
+    private func applyState() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.fillColor = color.uiColor.cgColor
+        halo.isHidden = !isMenuOpen
+        let alpha: Float = !isEnabled ? 0.35 : (isHighlighted ? 0.6 : 1)
+        dot.opacity = alpha
+        CATransaction.commit()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        halo.path = UIBezierPath(ovalIn: bounds).cgPath
+        let side: CGFloat = 22
+        dot.path = UIBezierPath(ovalIn: CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2,
+                                               width: side, height: side)).cgPath
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.inset(by: touchOutsets).contains(point)
+    }
+}
+
+// MARK: The color menu
+
+/// The color button's menu, a white card above the bar: "Color", the seven defaults (the one in
+/// use ringed in the theme's primary), a divider and "Custom color…" (iOS's color picker).
+final class DrawingColorMenuView: UIView {
+    static let size = CGSize(width: 283, height: 131)
+    static let swatch: CGFloat = 26
+    static let swatchStep: CGFloat = 38
+    static let inset: CGFloat = 14.5
 
     final class Swatch: UIControl {
         let color: DrawColor
         private let dot = CAShapeLayer()
         private let ring = CAShapeLayer()
+        private let selectedRing: UIColor
 
-        init(color: DrawColor) {
+        init(color: DrawColor, selectedRing: UIColor) {
             self.color = color
+            self.selectedRing = selectedRing
             super.init(frame: .zero)
             dot.fillColor = color.uiColor.cgColor
+            dot.strokeColor = PintivTheme.rgb(0xD1D4DE).cgColor
+            dot.lineWidth = 1
             ring.fillColor = UIColor.clear.cgColor
-            ring.lineWidth = 3
-            ring.strokeColor = (color == .white ? PintivTheme.rgb(0x8A8FA8) : UIColor.white).cgColor
+            ring.lineWidth = 2.5
             ring.isHidden = true
             layer.addSublayer(dot)
             layer.addSublayer(ring)
             isAccessibilityElement = true
             accessibilityTraits = .button
             accessibilityLabel = DrawingStrings.color(color)
-            accessibilityIdentifier = "pintiv.drawing.color.\(color.rawValue)"
+            accessibilityIdentifier = "pintiv.drawing.color.\(color.defaultName ?? "custom")"
         }
 
         @available(*, unavailable)
@@ -551,45 +590,129 @@ final class DrawingColorsView: UIView {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            let circle = CGRect(x: (bounds.width - DrawingColorsView.swatch) / 2, y: (bounds.height - DrawingColorsView.swatch) / 2,
-                                width: DrawingColorsView.swatch, height: DrawingColorsView.swatch)
-            dot.path = UIBezierPath(ovalIn: circle).cgPath
-            // The ring inside the circle's edge, as the design draws it.
-            ring.path = UIBezierPath(ovalIn: circle.insetBy(dx: 1.5, dy: 1.5)).cgPath
-        }
-
-        /// 44 pt tall at least: the touch reaches past the capsule's edge.
-        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-            bounds.insetBy(dx: 0, dy: -4).contains(point)
+            let side = DrawingColorMenuView.swatch
+            let circle = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+            dot.path = UIBezierPath(ovalIn: circle.insetBy(dx: 0.5, dy: 0.5)).cgPath
+            ring.path = UIBezierPath(ovalIn: circle.insetBy(dx: 1.25, dy: 1.25)).cgPath
+            ring.strokeColor = selectedRing.resolvedColor(with: traitCollection).cgColor
         }
     }
 
-    let swatches: [Swatch]
+    /// "Custom color…": a color wheel and the words, one row.
+    final class CustomRow: UIControl {
+        private let wheel = CAGradientLayer()
+        private let wheelMask = CAShapeLayer()
+        private let ring = CAShapeLayer()
+        let label = UILabel()
+        private let selectedRing: UIColor
 
-    override init(frame: CGRect) {
-        swatches = DrawColor.allCases.map(Swatch.init(color:))
-        super.init(frame: frame)
-        backgroundColor = drawingBarColor
-        layer.cornerRadius = Self.size.height / 2
+        init(selectedRing: UIColor) {
+            self.selectedRing = selectedRing
+            super.init(frame: .zero)
+            wheel.type = .conic
+            wheel.colors = [0xFF3B30, 0xFF9500, 0xFFCC00, 0x34C759, 0x00C7BE, 0x007AFF, 0xAF52DE, 0xFF2D55, 0xFF3B30]
+                .map { PintivTheme.rgb($0).cgColor }
+            wheel.startPoint = CGPoint(x: 0.5, y: 0.5)
+            wheel.endPoint = CGPoint(x: 0.5, y: 0)
+            wheel.mask = wheelMask
+            layer.addSublayer(wheel)
+            ring.fillColor = UIColor.clear.cgColor
+            ring.lineWidth = 2.5
+            ring.isHidden = true
+            layer.addSublayer(ring)
+            label.text = DrawingStrings.customColor
+            label.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 15))
+            label.adjustsFontForContentSizeCategory = true
+            label.maximumContentSizeCategory = .extraExtraLarge
+            label.textColor = PintivTheme.rgb(0x1B1C33)
+            label.isAccessibilityElement = false
+            addSubview(label)
+            isAccessibilityElement = true
+            accessibilityTraits = .button
+            accessibilityLabel = DrawingStrings.customColor
+            accessibilityHint = DrawingStrings.customColorHint
+            accessibilityIdentifier = "pintiv.drawing.color.custom"
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { nil }
+
+        override var isSelected: Bool {
+            didSet {
+                ring.isHidden = !isSelected
+                accessibilityTraits = isSelected ? [.button, .selected] : .button
+            }
+        }
+
+        override var isHighlighted: Bool { didSet { alpha = isHighlighted ? 0.6 : 1 } }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let side = DrawingColorMenuView.swatch
+            let circle = CGRect(x: 0, y: (bounds.height - side) / 2, width: side, height: side)
+            wheel.frame = circle
+            wheelMask.path = UIBezierPath(ovalIn: CGRect(origin: .zero, size: circle.size)).cgPath
+            ring.path = UIBezierPath(ovalIn: circle.insetBy(dx: -2, dy: -2)).cgPath
+            ring.strokeColor = selectedRing.resolvedColor(with: traitCollection).cgColor
+            label.frame = CGRect(x: side + 10, y: 0, width: max(0, bounds.width - side - 10), height: bounds.height)
+        }
+    }
+
+    let titleLabel = UILabel()
+    let swatches: [Swatch]
+    let customRow: CustomRow
+    private let divider = UIView()
+
+    init(theme: PintivTheme) {
+        swatches = DrawColor.defaults.map { Swatch(color: $0, selectedRing: theme.primary) }
+        customRow = CustomRow(selectedRing: theme.primary)
+        super.init(frame: CGRect(origin: .zero, size: Self.size))
+        // The card is white in light and dark alike, as the design draws it over the screenshot.
+        backgroundColor = .white
+        layer.cornerRadius = 16
+        layer.borderWidth = 0.5
+        layer.borderColor = PintivTheme.rgb(0xE3E5EE).cgColor
+        layer.shadowColor = PintivTheme.rgb(0x080A2B).cgColor
+        layer.shadowOpacity = 0.18
+        layer.shadowRadius = 12
+        layer.shadowOffset = CGSize(width: 0, height: 4)
+        titleLabel.text = DrawingStrings.colorMenuTitle
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.textColor = PintivTheme.rgb(0x6B7087)
+        titleLabel.accessibilityTraits = .header
+        divider.backgroundColor = PintivTheme.rgb(0xE3E5EE)
+        divider.isAccessibilityElement = false
+        addSubview(titleLabel)
+        swatches.forEach(addSubview)
+        addSubview(divider)
+        addSubview(customRow)
         accessibilityIdentifier = "pintiv.drawing.colors"
         accessibilityLabel = DrawingStrings.colorsLabel
         accessibilityContainerType = .semanticGroup
-        swatches.forEach(addSubview)
+        accessibilityElements = [titleLabel] + swatches + [customRow]
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    /// Rings the color in use: its default's swatch, or "Custom color…" for any other.
     func select(_ color: DrawColor) {
         for swatch in swatches { swatch.isSelected = swatch.color == color }
+        customRow.isSelected = color.defaultName == nil
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // 12 pt in, 22 pt swatches 10 pt apart; each touch target takes half of each gap.
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 16).cgPath
+        let inset = Self.inset
+        titleLabel.frame = CGRect(x: inset, y: 12.5, width: bounds.width - inset * 2, height: 17)
+        // 26 pt swatches 38 pt apart; each touch target takes the whole step, 44 pt tall.
+        let gap = Self.swatchStep - Self.swatch
         for (index, swatch) in swatches.enumerated() {
-            let x = 12 + CGFloat(index) * (Self.swatch + 10) - 5
-            swatch.frame = CGRect(x: x, y: 0, width: Self.swatch + 10, height: bounds.height)
+            let x = inset + CGFloat(index) * Self.swatchStep - gap / 2
+            swatch.frame = CGRect(x: x, y: 41.5 + Self.swatch / 2 - 22, width: Self.swatchStep, height: 44)
         }
+        divider.frame = CGRect(x: inset, y: 79.5, width: bounds.width - inset * 2, height: 1)
+        customRow.frame = CGRect(x: inset, y: 92.5 + Self.swatch / 2 - 22, width: bounds.width - inset * 2, height: 44)
     }
 }

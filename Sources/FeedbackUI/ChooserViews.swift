@@ -462,7 +462,7 @@ struct ChooserView: View {
                     .foregroundColor(Color(theme.onSurfaceVariant))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
-                // The chooser's order: Point at the app, My feedback, Open your ideas board.
+                // The chooser's order: Point at the app, My feedback, Explore ideas.
                 VStack(spacing: 12) {
                     ForEach(ChooserContent.slots(rows: content.rows, showsMyFeedback: content.myFeedback != nil),
                             id: \.self) { slot in
