@@ -129,7 +129,7 @@ struct ThreadEditTextView: UIViewRepresentable {
         view.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 15))
         view.adjustsFontForContentSizeCategory = true
         view.textColor = theme.onSurface
-        view.tintColor = theme.primary
+        view.tintColor = theme.onSurface
         view.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
         view.textContainer.lineFragmentPadding = 5
         view.isScrollEnabled = false

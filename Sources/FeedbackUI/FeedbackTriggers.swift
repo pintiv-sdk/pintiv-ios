@@ -210,9 +210,13 @@ final class FeedbackTriggers {
 
     // MARK: Shake
 
+    /// A wrapper's development build owns the shake (React Native's dev menu): pintiv's shake to
+    /// report stays off while it's true, whatever the project's setting (`Pintiv.identifyWrapper`).
+    var shakeOwnedByHost = false
+
     /// The device was shaken (from `ShakeHook`).
     func shaken() {
-        guard canTrigger() else { return }
+        guard canTrigger(), !shakeOwnedByHost else { return }
         let time = now()
         if let lastShake, time - lastShake >= 0, time - lastShake < Self.shakeCooldown { return }
         guard !isShakeToUndo() else { return }

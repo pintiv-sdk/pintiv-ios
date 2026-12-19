@@ -15,13 +15,14 @@ final class ScreenBorderView: UIView {
     private let line = CAShapeLayer()
     private let glow = CAShapeLayer()
     private var color: UIColor
-    /// The screen's corner radius, so the border follows the display's rounded corners.
-    var cornerRadius: CGFloat = 0 {
-        didSet { if cornerRadius != oldValue { setNeedsLayout() } }
+    /// The screen's corner radii, so the border follows the display's rounded corners (each its
+    /// own, on a screen whose corners differ).
+    var cornerRadii = CornerRadii(0) {
+        didSet { if cornerRadii != oldValue { setNeedsLayout() } }
     }
     /// What the layers were last built for: they are rebuilt only when it changes, so the
     /// rasterized glow stays cached across the overlay's other layouts.
-    private var builtFor: (size: CGSize, radius: CGFloat, scale: CGFloat)?
+    private var builtFor: (size: CGSize, radii: CornerRadii, scale: CGFloat)?
 
     init(color: UIColor) {
         self.color = color
@@ -50,14 +51,12 @@ final class ScreenBorderView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? traitCollection.displayScale
-        if let built = builtFor, built.size == bounds.size, built.radius == cornerRadius, built.scale == scale { return }
-        builtFor = (bounds.size, cornerRadius, scale)
+        if let built = builtFor, built.size == bounds.size, built.radii == cornerRadii, built.scale == scale { return }
+        builtFor = (bounds.size, cornerRadii, scale)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let inset = Self.lineWidth / 2
-        let radius = max(0, cornerRadius - inset)
         line.frame = bounds
-        line.path = UIBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), cornerRadius: radius).cgPath
+        line.path = Self.linePath(in: bounds, radii: cornerRadii)
         // The band lies wholly outside the bounds (clipped away): only its shadow falls inward.
         // No shadowPath: it would be filled with the nonzero rule (the whole screen). The shadow
         // follows the band's pixels and is rasterized; it is rebuilt only when the size, the
@@ -67,6 +66,30 @@ final class ScreenBorderView: UIView {
         glow.shouldRasterize = true
         glow.rasterizationScale = scale
         CATransaction.commit()
+    }
+
+    /// The line's path, half its width inside `bounds`: one radius all round as before (UIKit's
+    /// rounded rectangle), else each corner its own arc.
+    static func linePath(in bounds: CGRect, radii: CornerRadii) -> CGPath {
+        let inset = lineWidth / 2
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        guard !radii.isUniform else {
+            return UIBezierPath(roundedRect: rect, cornerRadius: max(0, radii.topLeft - inset)).cgPath
+        }
+        let limit = max(0, min(rect.width, rect.height) / 2)
+        func radius(_ corner: CGFloat) -> CGFloat { min(max(0, corner - inset), limit) }
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.minX + radius(radii.topLeft), y: rect.minY))
+        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.maxY),
+                    radius: radius(radii.topRight))
+        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY),
+                    radius: radius(radii.bottomRight))
+        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.minY),
+                    radius: radius(radii.bottomLeft))
+        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY),
+                    radius: radius(radii.topLeft))
+        path.closeSubpath()
+        return path
     }
 
     /// The band whose shadow is the glow: a frame around `bounds`, entirely outside it (even-odd),
@@ -89,11 +112,12 @@ final class ScreenBorderView: UIView {
         glow.shadowColor = resolved
     }
 
-    /// The display's corner radius: the model's from `DisplayCornerGeometry`'s table, else its
+    /// The display's corner radii: the model's from `DisplayCornerGeometry`'s table, else its
     /// safe default.
-    static func screenCornerRadius(model: String?, bounds: CGRect, safeAreaInsets: UIEdgeInsets,
-                                   isPad: Bool) -> CGFloat {
-        DisplayCornerGeometry.radius(model: model, bounds: bounds, safeAreaInsets: safeAreaInsets, isPad: isPad)
+    static func screenCornerRadii(model: String?, bounds: CGRect, safeAreaInsets: UIEdgeInsets, isPad: Bool,
+                                  orientation: UIInterfaceOrientation = .unknown) -> CornerRadii {
+        DisplayCornerGeometry.radii(model: model, bounds: bounds, safeAreaInsets: safeAreaInsets, isPad: isPad,
+                                    orientation: orientation)
     }
 }
 

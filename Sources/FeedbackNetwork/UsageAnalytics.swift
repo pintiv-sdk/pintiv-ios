@@ -81,7 +81,8 @@ package final class UsageUploader: @unchecked Sendable {
     private let credentials: @Sendable () -> RequestCredentials?
     private let clock: PintivClock
     private let schedule: Scheduler
-    private let report: InstallReport
+    /// Read for each request: the wrapper (`PintivWrapper`) may be set after the uploader is made.
+    private let report: @Sendable () -> InstallReport
 
     private let lock = NSLock()
     /// Guarded by `lock`, as is everything below.
@@ -106,7 +107,7 @@ package final class UsageUploader: @unchecked Sendable {
 
     package init(transport: HTTPTransporting, credentials: @escaping @Sendable () -> RequestCredentials?,
                  clock: PintivClock = SystemClock(), schedule: @escaping Scheduler = UsageUploader.liveScheduler,
-                 report: InstallReport = .current) {
+                 report: @escaping @Sendable () -> InstallReport = { .current }) {
         self.transport = transport
         self.credentials = credentials
         self.clock = clock
@@ -250,7 +251,7 @@ package final class UsageUploader: @unchecked Sendable {
         // bumps it before the install ID changes, so a batch that passes the check goes with the
         // ID it was recorded under, never the next user's.
         guard let credentials = credentials(), lock.pintivLocked({ generation == started && enabled }),
-              let request = Self.request(batch, credentials: credentials, report: report) else {
+              let request = Self.request(batch, credentials: credentials, report: report()) else {
             PintivNetLog.debug("usage: \(batch.count) events dropped (off, reset, no key or no body)")
             return
         }

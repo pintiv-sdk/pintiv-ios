@@ -14,9 +14,10 @@ enum CutoutGeometry {
         let measured: Bool
     }
 
-    private static func island(width: CGFloat, height: CGFloat, minX: CGFloat, minY: CGFloat, measured: Bool) -> Entry {
+    private static func island(width: CGFloat, height: CGFloat, minX: CGFloat, minY: CGFloat, measured: Bool,
+                               islandWidth: CGFloat = 125.34) -> Entry {
         Entry(screen: CGSize(width: width, height: height),
-              cutout: CGRect(x: minX, y: minY, width: 125.34, height: 36.67), measured: measured)
+              cutout: CGRect(x: minX, y: minY, width: islandWidth, height: 36.67), measured: measured)
     }
 
     /// The same 125.33 x 36.67 island, centered, at y 11 to 47.67: derived for the 393 and 430 pt
@@ -41,6 +42,9 @@ enum CutoutGeometry {
             island(width: 402, height: 874, minX: 138.33, minY: 14, measured: true))
         add(["iPhone18,2", "iPhone17,2"], island(width: 440, height: 956, minX: 157.33, minY: 14, measured: true))
         add(["iPhone18,4"], island(width: 420, height: 912, minX: 147.33, minY: 20, measured: true))
+        // iPhone 18 Pro and 18 Pro Max: a narrower island (94.66 pt), measured on the iOS 27.2 simulator.
+        add(["iPhone19,2"], island(width: 402, height: 874, minX: 153.67, minY: 14, measured: true, islandWidth: 94.66))
+        add(["iPhone19,3"], island(width: 440, height: 956, minX: 172.67, minY: 14, measured: true, islandWidth: 94.66))
         add(["iPhone15,2", "iPhone15,4", "iPhone16,1", "iPhone17,3"], derivedIsland(width: 393, height: 852))
         add(["iPhone15,3", "iPhone15,5", "iPhone16,2", "iPhone17,4"], derivedIsland(width: 430, height: 932))
         // Notch.
@@ -94,17 +98,76 @@ enum CutoutGeometry {
     }
 }
 
-/// The display's corner radius on each iPhone model, in points, so the pintiv border follows the
+/// A screen's four corner radii, in points, as the display has them in portrait (its own top left
+/// is `topLeft`), or as the interface sees them once `oriented(_:)`.
+struct CornerRadii: Equatable {
+    var topLeft: CGFloat
+    var topRight: CGFloat
+    var bottomLeft: CGFloat
+    var bottomRight: CGFloat
+
+    init(topLeft: CGFloat, topRight: CGFloat, bottomLeft: CGFloat, bottomRight: CGFloat) {
+        self.topLeft = topLeft
+        self.topRight = topRight
+        self.bottomLeft = bottomLeft
+        self.bottomRight = bottomRight
+    }
+
+    /// The same radius at every corner.
+    init(_ all: CGFloat) { self.init(topLeft: all, topRight: all, bottomLeft: all, bottomRight: all) }
+
+    var largest: CGFloat { max(topLeft, topRight, bottomLeft, bottomRight) }
+    var smallest: CGFloat { min(topLeft, topRight, bottomLeft, bottomRight) }
+    var isUniform: Bool { largest == smallest }
+
+    /// Each radius times `scale`, to the hundredth.
+    func scaled(by scale: CGFloat) -> CornerRadii {
+        func scaled(_ radius: CGFloat) -> CGFloat { (radius * scale * 100).rounded() / 100 }
+        return CornerRadii(topLeft: scaled(topLeft), topRight: scaled(topRight), bottomLeft: scaled(bottomLeft),
+                           bottomRight: scaled(bottomRight))
+    }
+
+    /// The display's portrait corners where the interface has them in `orientation` (landscape
+    /// right: the display's top right is the interface's top left). Unknown: as portrait when
+    /// `isPortrait`, else the smallest radius all round (it errs small, as the defaults do).
+    func oriented(_ orientation: UIInterfaceOrientation, isPortrait: Bool) -> CornerRadii {
+        switch orientation {
+        case .portrait:
+            return self
+        case .portraitUpsideDown:
+            return CornerRadii(topLeft: bottomRight, topRight: bottomLeft, bottomLeft: topRight, bottomRight: topLeft)
+        case .landscapeRight:
+            return CornerRadii(topLeft: topRight, topRight: bottomRight, bottomLeft: topLeft, bottomRight: bottomLeft)
+        case .landscapeLeft:
+            return CornerRadii(topLeft: bottomLeft, topRight: topLeft, bottomLeft: bottomRight, bottomRight: topRight)
+        default:
+            return isPortrait || isUniform ? self : CornerRadii(smallest)
+        }
+    }
+}
+
+/// The display's corner radii on each iPhone model, in points, so the pintiv border follows the
 /// screen's real corners instead of a guess (a guess too round cuts into the screen). There is no
-/// public API for it: the radii are the displays' published corner radii, kept here by the model
-/// identifier, as `CutoutGeometry` keeps the cutouts. Unknown models fall back to
-/// `defaultRadius`, which errs a little small (the line's corner then hides under the glass rather
-/// than cutting into the screen).
+/// public API for them: the radii are the displays' own (each simulator's device profile lists
+/// them per display and per corner), kept here by the model identifier, as `CutoutGeometry`
+/// keeps the cutouts. A model with two screens (iPhone19,4) has one entry per screen, by its
+/// size. Unknown models fall back to `defaultRadius`, which errs a little small (the line's
+/// corner then hides under the glass rather than cutting into the screen).
 enum DisplayCornerGeometry {
-    /// The radius at the model's own screen size (`CutoutGeometry.table`'s, when it has one).
-    static let table: [String: CGFloat] = {
-        var table: [String: CGFloat] = [:]
-        func add(_ models: [String], _ radius: CGFloat) { for model in models { table[model] = radius } }
+    /// One of a model's screens: its portrait size (nil: the model's one screen, at
+    /// `CutoutGeometry.table`'s size when it has one) and its corners in portrait.
+    struct Display: Equatable {
+        let size: CGSize?
+        let radii: CornerRadii
+    }
+
+    static let table: [String: [Display]] = {
+        var table: [String: [Display]] = [:]
+        func add(_ models: [String], _ radius: CGFloat) {
+            for model in models { table[model] = [Display(size: nil, radii: CornerRadii(radius))] }
+        }
+        // iPhone SE (2nd and 3rd generation): square corners (a home button).
+        add(["iPhone12,8", "iPhone14,6"], 0)
         // iPhone X, XS, XS Max, 11 Pro, 11 Pro Max.
         add(["iPhone10,3", "iPhone10,6", "iPhone11,2", "iPhone11,4", "iPhone11,6", "iPhone12,3", "iPhone12,5"], 39)
         // iPhone XR, 11.
@@ -118,8 +181,16 @@ enum DisplayCornerGeometry {
         // iPhone 14 Pro, 14 Pro Max, 15, 15 Plus, 15 Pro, 15 Pro Max, 16, 16 Plus.
         add(["iPhone15,2", "iPhone15,3", "iPhone15,4", "iPhone15,5", "iPhone16,1", "iPhone16,2", "iPhone17,3",
              "iPhone17,4"], 55)
-        // iPhone 16 Pro, 16 Pro Max, 17, 17 Pro, 17 Pro Max, Air.
-        add(["iPhone17,1", "iPhone17,2", "iPhone18,3", "iPhone18,1", "iPhone18,2", "iPhone18,4"], 62)
+        // iPhone 16 Pro, 16 Pro Max, 17, 17 Pro, 17 Pro Max, Air, 18 Pro, 18 Pro Max.
+        add(["iPhone17,1", "iPhone17,2", "iPhone18,3", "iPhone18,1", "iPhone18,2", "iPhone18,4", "iPhone19,2",
+             "iPhone19,3"], 62)
+        // iPhone19,4: two screens. The outer one (466 x 678 pt) has 8 pt corners on its left (the
+        // fold's side) and 59 pt on its right; the inner one (669 x 951 pt) 55 pt all round.
+        table["iPhone19,4"] = [
+            Display(size: CGSize(width: 466, height: 678),
+                    radii: CornerRadii(topLeft: 8, topRight: 59, bottomLeft: 8, bottomRight: 59)),
+            Display(size: CGSize(width: 669, height: 951), radii: CornerRadii(55)),
+        ]
         return table
     }()
 
@@ -132,20 +203,34 @@ enum DisplayCornerGeometry {
         return max(safeAreaInsets.top, safeAreaInsets.left, safeAreaInsets.right) >= 51 ? 55 : 39
     }
 
-    /// The display's corner radius in `bounds`: the table's for `model` (scaled when the screen
-    /// is zoomed: Display Zoom shows fewer, larger points), else the default.
-    static func radius(model: String?, bounds: CGRect, safeAreaInsets: UIEdgeInsets, isPad: Bool) -> CGFloat {
-        guard !isPad, let model, let radius = table[model], bounds.width > 0, bounds.height > 0 else {
-            return defaultRadius(safeAreaInsets: safeAreaInsets, isPad: isPad)
+    /// The display's corner radii in `bounds`, as the interface in `orientation` has them: the
+    /// table's for `model` (the screen of that size; with one screen, scaled when it is zoomed:
+    /// Display Zoom shows fewer, larger points), else the default all round.
+    static func radii(model: String?, bounds: CGRect, safeAreaInsets: UIEdgeInsets, isPad: Bool,
+                      orientation: UIInterfaceOrientation = .unknown) -> CornerRadii {
+        let fallback = CornerRadii(defaultRadius(safeAreaInsets: safeAreaInsets, isPad: isPad))
+        guard !isPad, let model, let displays = table[model], let first = displays.first,
+              bounds.width > 0, bounds.height > 0 else { return fallback }
+        let short = min(bounds.width, bounds.height), long = max(bounds.width, bounds.height)
+        let isPortrait = bounds.height >= bounds.width
+        guard displays.count == 1 else {
+            // Several screens: the one this is, by its size; else (a window that isn't a whole
+            // screen) the smallest corner of all, all round.
+            if let display = displays.first(where: { display in
+                display.size.map { abs(short - $0.width) < 0.5 && abs(long - $0.height) < 0.5 } ?? false
+            }) {
+                return display.radii.oriented(orientation, isPortrait: isPortrait)
+            }
+            return CornerRadii(displays.map(\.radii.smallest).min() ?? fallback.smallest)
         }
-        guard let screen = CutoutGeometry.table[model]?.screen else { return radius }
+        let radii = first.radii.oriented(orientation, isPortrait: isPortrait)
+        guard let screen = first.size ?? CutoutGeometry.table[model]?.screen else { return radii }
         // Portrait or landscape: the shorter side against the model's.
-        let short = min(bounds.width, bounds.height)
-        guard abs(short - screen.width) >= 0.5 else { return radius }
+        guard abs(short - screen.width) >= 0.5 else { return radii }
         // Zoomed (or a window that isn't the whole screen): scaled, never past the default's
         // bounds of sense (a window much smaller than the screen gets the default).
         let scale = short / screen.width
-        guard scale > 0.75, scale < 1.25 else { return defaultRadius(safeAreaInsets: safeAreaInsets, isPad: isPad) }
-        return (radius * scale * 100).rounded() / 100
+        guard scale > 0.75, scale < 1.25 else { return fallback }
+        return radii.scaled(by: scale)
     }
 }

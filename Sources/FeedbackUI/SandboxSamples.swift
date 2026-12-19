@@ -946,13 +946,14 @@ final class SandboxSamplesController: NSObject {
         super.init()
         callout.isHidden = true
         layer.accessibilityIdentifier = "pintiv.samplesLayer"
+        // The label first: the pins draw above it, so none hides under it (after a zoom, say).
+        layer.addSubview(label)
         for sample in SandboxSamples.all {
             let view = SamplePinView(sample: sample, theme: theme)
             view.addTarget(self, action: #selector(pinTapped(_:)), for: .touchUpInside)
             layer.addSubview(view)
             pinViews.append(view)
         }
-        layer.addSubview(label)
         layer.addSubview(callout)
         if let window = context.appWindow() {
             // Once, when pin mode opens: the app's tab bar (at most 1,500 views looked at).
@@ -1014,10 +1015,37 @@ final class SandboxSamplesController: NSObject {
         layoutCard()
     }
 
+    /// The screenshot moved under the samples (a refit, a zoom or a pan; every frame of one): the
+    /// pins go to their points again, and an open card follows its pin. The label and the limits
+    /// stay as the last full layout had them.
+    func follow(point: @escaping (CGPoint) -> CGPoint) {
+        guard !isTornDown else { return }
+        self.point = point
+        for (view, position) in zip(pinViews, SandboxSamples.positions) {
+            view.place(at: point(position))
+        }
+        if cardPopover != nil { layoutCard(remeasure: false) }
+    }
+
     /// The card again, as the last layout had it (its content grew).
     func relayoutCard() { layoutCard() }
 
-    private func layoutCard() {
+    /// The open card's last measured natural height, and for which card and width: `follow` (each
+    /// frame of a zoom or pan) reuses it; every other layout measures again.
+    private weak var measuredCard: UIView?
+    private var measuredWidth: CGFloat = -1
+    private var measuredHeight: CGFloat = 0
+
+    private func naturalHeight(of card: SampleThreadCardView, width: CGFloat, remeasure: Bool) -> CGFloat {
+        if !remeasure, measuredCard === card, measuredWidth == width { return measuredHeight }
+        let height = card.height(forWidth: width)
+        measuredCard = card
+        measuredWidth = width
+        measuredHeight = height
+        return height
+    }
+
+    private func layoutCard(remeasure: Bool = true) {
         guard let popover = cardPopover, let card = cardView, let scroll = cardScroll, let target = cardTarget() else {
             callout.isHidden = true
             return
@@ -1026,7 +1054,7 @@ final class SandboxSamplesController: NSObject {
         let across = ThreadCardFrame.horizontal(containerMinX: bounds.minX, containerWidth: bounds.width,
                                                 pinMidX: target.midX)
         let width = across.width
-        let natural = card.height(forWidth: width)
+        let natural = naturalHeight(of: card, width: width, remeasure: remeasure)
         // No arrow: the card sits `cardGap` from the pin.
         let arrow: CGFloat = 0
         let gap = Self.cardGap

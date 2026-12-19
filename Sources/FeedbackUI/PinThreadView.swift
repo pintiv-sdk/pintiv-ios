@@ -2107,6 +2107,7 @@ private struct PinReplyField: View {
                     .onSubmit(model.sendReply)
                     .pinsFont(14, .regular, .subheadline)
                     .foregroundColor(Color(theme.onSurface))
+                    .pintivCaret(theme)
                     .disabled(sending)
                     .submitLabel(.send)
                     .padding(.vertical, 10)

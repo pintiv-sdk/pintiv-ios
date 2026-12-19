@@ -543,8 +543,12 @@ final class TourCoordinator {
     /// The project's config turned feedback off (the remote off switch): no tips at all.
     var isRemotelyOff: Bool { keptConfig?.enabled == false }
 
+    /// The project's shake to report, as the tips mention it: never while a wrapper's development
+    /// build owns the shake (React Native's dev menu; `Pintiv.identifyWrapper`), where a shake
+    /// doesn't open pintiv.
     private var shakeOn: Bool {
-        keptConfig == nil ? false : state?.shakeOn ?? false
+        guard keptConfig != nil, !FeedbackTriggers.shared.shakeOwnedByHost else { return false }
+        return state?.shakeOn ?? false
     }
 
     /// Feedback is opening with a config: its `tour` (or its off switch) and shake are kept, for

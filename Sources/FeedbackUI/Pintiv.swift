@@ -1,4 +1,4 @@
-@_exported import FeedbackCore
+@_exported @_spi(PintivWrapper) import FeedbackCore
 import FeedbackCoreObjC
 import FeedbackNetwork
 import UIKit
@@ -486,6 +486,55 @@ public enum Pintiv {
         }
     }
 
+    /// For pintiv's own wrappers (the React Native SDK's native module and the Capacitor plugin;
+    /// Flutter and Kotlin Multiplatform later), never for apps: names the SDK wrapping this one, so every
+    /// request's `User-Agent` names it first (`pintiv-react-native/0.1.0 pintiv-ios/0.4.0`) and the
+    /// config and events requests send its platform and version (the API's "Wrappers").
+    /// `platform` is the spec's key (`react_native`, `flutter`, `capacitor` or `kmp`) and `version`
+    /// the wrapper's (1 to 32 of `A-Z a-z 0-9 . + -`); anything else is ignored. A native app never
+    /// calls it, and its requests are unchanged.
+    ///
+    /// `ownsShake`: the wrapper's development build owns the shake gesture (React Native's dev menu),
+    /// so pintiv's shake to report stays off while it's true. Only stores values (the shake flag on
+    /// the main queue's next turn when called off it): safe from any thread, and it never throws.
+    @_spi(PintivWrapper)
+    public static func identifyWrapper(platform: String, version: String, ownsShake: Bool = false) {
+        PintivFailSafe.run(.start) {
+            if let wrapper = PintivWrapper(platform: platform, version: version) {
+                PintivWrapper.setCurrent(wrapper)
+            } else {
+                PintivUILog.debug("identifyWrapper: not a wrapper pintiv knows; ignored")
+            }
+            PintivFailSafe.onMain(.start) { FeedbackTriggers.shared.shakeOwnedByHost = ownsShake }
+        }
+    }
+
+    /// Wrapper SDKs only (SPI, not public API): `provider` answers for `view` at capture time
+    /// (`PintivContentHook`): what to mask inside it, and what a pin can point at. Nil removes it.
+    /// Held weakly, both. Callable from any thread (the registry is changed on the main thread);
+    /// never throws.
+    @_spi(PintivWrapper)
+    public static func setContentProvider(_ provider: PintivContentProvider?, for view: UIView) {
+        PintivFailSafe.run(.capture) {
+            let weakView = WeakView(view)
+            let weakProvider = WeakProvider(provider)
+            PintivFailSafe.onMain(.capture) {
+                guard let view = weakView.view else { return }
+                if let provider = weakProvider.provider {
+                    PintivContentHook.register(provider, for: view)
+                } else {
+                    PintivContentHook.unregister(view)
+                }
+            }
+        }
+    }
+
+    /// Holds a content provider weakly until the main thread registers it.
+    private final class WeakProvider: @unchecked Sendable {
+        weak var provider: PintivContentProvider?
+        init(_ provider: PintivContentProvider?) { self.provider = provider }
+    }
+
     /// Holds the app's button weakly until the main thread reads its frame.
     private final class WeakView: @unchecked Sendable {
         weak var view: UIView?
@@ -594,6 +643,27 @@ public enum Pintiv {
     /// `Pintiv.tour.resetPinModeTips()` shows the pin mode tips again the next time pin mode opens. The project's `tour` setting turns
     /// them off. `reset()` starts the tour over.
     public static var tour: PintivTour { PintivTour() }
+
+    /// For pintiv's own wrappers, never for apps: a stable ID for a view that has no
+    /// `accessibilityIdentifier`, used as a pin's anchor the way an identifier is (React Native's
+    /// `nativeID`; its `testID` already is the view's `accessibilityIdentifier`). Called on the main
+    /// thread while a pin is dropped or placed, for views under the point and in the window: it must
+    /// be cheap, return nil for a view it doesn't know, and never give text, labels or values. Nil
+    /// removes it. Safe from any thread (it's set on the main queue's next turn when called off it).
+    @_spi(PintivWrapper)
+    public static func setAnchorIdentifierProvider(_ provider: (@MainActor (UIView) -> String?)?) {
+        PintivFailSafe.onMain(.start) { PinViewTree.wrapperIdentifier = provider }
+    }
+
+    /// For pintiv's own wrappers, never for apps: views the wrapper draws over the app that are
+    /// never what a person points at (React Native's full-screen debugging overlay in development
+    /// builds). A pin dropped over one anchors to what's under it. Called on the main thread while a
+    /// pin is dropped, for the views under the point: it must be cheap. Nil removes it. Safe from
+    /// any thread (set on the main queue's next turn when called off it).
+    @_spi(PintivWrapper)
+    public static func setAnchorIgnoredViews(_ isIgnored: (@MainActor (UIView) -> Bool)?) {
+        PintivFailSafe.onMain(.start) { PinViewTree.wrapperDecoration = isIgnored }
+    }
 
     #if DEBUG
     /// Debug builds only: points the SDK at another pintiv API, for example a local server at

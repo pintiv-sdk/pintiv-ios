@@ -69,7 +69,9 @@ package struct SubmissionMeta: Sendable, Equatable {
     package var type: FeedbackType?
     package var screenId: String?
     package var device: DeviceInfo
-    package var sdkVersion = PintivSDKInfo.version
+    /// This SDK's version; under a wrapper (`PintivWrapper`), the wrapper's, as the spec's
+    /// `SubmissionMeta.sdkVersion` says (the request's `User-Agent` names both). `platform` stays `ios`.
+    package var sdkVersion = PintivWrapper.current?.version ?? PintivSDKInfo.version
     package var contactEmail: String?
     /// With a screenshot only.
     package var pin: DraftPin?

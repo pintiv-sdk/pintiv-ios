@@ -328,9 +328,17 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         canvasContainer.addSubview(canvas)
         view.addSubview(canvasContainer)
         canvas.onViewportChange = { [weak self] in
-            self?.layoutPin()
-            self?.pinsMode?.relayout()
-            self?.drawing?.viewportChanged()
+            guard let self else { return }
+            self.layoutPin()
+            self.pinsMode?.relayout()
+            self.drawing?.viewportChanged()
+            // The sandbox samples' pins follow the screenshot too (a resize or rotation refits it
+            // after this view's own layout; a zoom or pan moves it): with the old fit they'd mark
+            // the wrong spot. Only the pins (and an open card) move: this runs on every frame.
+            if let samples = self.samples, self.mode == .screenshot {
+                let geometry = self.geometry
+                samples.follow { geometry.overlayPoint(forNormalized: $0) }
+            }
         }
         canvas.onViewportSettled = { [weak self] in
             self?.updateShift(animated: !UIAccessibility.isReduceMotionEnabled)
@@ -476,6 +484,16 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
+    /// A turn lays the overlay out again, also one that keeps its size (a half turn, landscape
+    /// left to right): the border's corners follow the interface's orientation, and a screen's
+    /// corners can differ (iPhone19,4's outer screen).
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            self?.view.setNeedsLayout()
+        }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let bounds = view.bounds
@@ -491,8 +509,9 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
 
         borderView.frame = bounds
         let isPad = traitCollection.userInterfaceIdiom == .pad
-        borderView.cornerRadius = ScreenBorderView.screenCornerRadius(model: cutoutModel, bounds: bounds,
-                                                                      safeAreaInsets: view.safeAreaInsets, isPad: isPad)
+        borderView.cornerRadii = ScreenBorderView.screenCornerRadii(
+            model: cutoutModel, bounds: bounds, safeAreaInsets: view.safeAreaInsets, isPad: isPad,
+            orientation: view.window?.windowScene?.interfaceOrientation ?? .unknown)
 
         // The top strip: × and, with pins on, the filter button. In the status bar's strip while
         // it is hidden (feedback mode), beside the camera cutout's widest state; text-only keeps

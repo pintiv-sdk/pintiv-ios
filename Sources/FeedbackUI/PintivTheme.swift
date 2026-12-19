@@ -147,3 +147,16 @@ public struct PintivTheme: @unchecked Sendable {
         return min(0.8, max(0, screenshotDim))
     }
 }
+
+extension View {
+    /// A SwiftUI text field's cursor (and selection) in the field's own text color, `onSurface`,
+    /// in light and dark with any accent, as the web SDK's `caret-color: currentColor`; never the
+    /// window's tint (the accent), which can all but vanish on the surface. `accentColor` too: iOS 15
+    /// colors a `TextField`'s cursor from it, later versions from `tint`. Every text field pintiv
+    /// draws takes its field's text color as its cursor (the UIKit ones as `tintColor`), and
+    /// `CaretColorTests` fails for one that doesn't.
+    func pintivCaret(_ theme: PintivTheme) -> some View {
+        let color = Color(theme.onSurface)
+        return accentColor(color).tint(color)
+    }
+}

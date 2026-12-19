@@ -41,7 +41,7 @@ struct DockTextView: UIViewRepresentable {
         view.font = UIFont.preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
         view.textColor = theme.onSurface
-        view.tintColor = theme.primary
+        view.tintColor = theme.onSurface
         view.textContainerInset = UIEdgeInsets(top: 9, left: 0, bottom: 9, right: 0)
         view.textContainer.lineFragmentPadding = 5
         view.isScrollEnabled = false

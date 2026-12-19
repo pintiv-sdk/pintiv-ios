@@ -146,12 +146,18 @@ package enum PintivCapture {
         // answer (150 ms at most); only the walk that finds the web views and the probe's own work
         // count as main-thread time.
         let discoveryStart = CACurrentMediaTime()
-        let toScan = webViewsToScan(windows: windows, hiding: hiding)
+        // Views a wrapper SDK answers for (`PintivContentHook`): asked once the pages have answered, so
+        // their answers are the newest thing the draw uses (the age rule is applied after every wait).
+        let provided = PintivContentHook.registeredViews(in: windows)
+        let toScan = webViewsToScan(windows: windows, hiding: hiding, provided: provided)
         let discoveryMilliseconds = (CACurrentMediaTime() - discoveryStart) * 1000
         let webFields = await WebFieldProbe.scan(toScan, evaluator: webScriptEvaluator)
+        let content = await PintivContentHook.ask(provided, reason: options.contentReason)
+            .droppingStale(before: CACurrentMediaTime() - PintivContentHook.maxAnswerAge)
+        PintivContentHook.remember(content)
         guard PintivSettings.isCaptureEnabled else { return .unavailable(.disabled) }
         var windows = windows
-        if !toScan.isEmpty {
+        if !toScan.isEmpty || !provided.isEmpty {
             // The app may have gone to the background, or windows away, while the pages answered.
             guard UIApplication.shared.applicationState != .background else { return .unavailable(.noForegroundScene) }
             windows = orderedCapturableWindows(windows).filter { window in
@@ -165,7 +171,7 @@ package enum PintivCapture {
         let extraMasks = options.extraMasks
         let renderer = renderer ?? { windows, canvas, scale, mode in
             render(windows: windows, canvasBounds: canvas, scale: scale, mode: mode, hiding: hiding,
-                   webFields: webFields, extraMasks: extraMasks)
+                   webFields: webFields, content: content, extraMasks: extraMasks)
         }
         let modes = options.allowsFallback ? options.mode.fallbackOrder : [options.mode]
         var failed: [PintivCaptureMode] = []
@@ -209,6 +215,8 @@ package enum PintivCapture {
         result.webFieldMainThreadMilliseconds = discoveryMilliseconds + webFields.mainThreadMilliseconds
         result.webFieldWaitMilliseconds = webFields.wallMilliseconds
         result.webViewCoverReasons = webViewCoverReasons(toScan, webFields)
+        result.contentViewsAsked = provided.count
+        result.contentWaitMilliseconds = content.wallMilliseconds
         return .captured(result)
     }
 
@@ -235,9 +243,9 @@ package enum PintivCapture {
 
     /// The web views whose pages the probe asks (`MaskCollector.webViewsToScan`): one walk of the
     /// windows at `hiding`, skipped when WebKit isn't loaded (then there are no web views).
-    static func webViewsToScan(windows: [UIWindow], hiding: ScreenshotHiding) -> [UIView] {
+    static func webViewsToScan(windows: [UIWindow], hiding: ScreenshotHiding, provided: [UIView] = []) -> [UIView] {
         guard NSClassFromString("WKWebView") != nil else { return [] }
-        var collector = MaskCollector(hiding: hiding)
+        var collector = MaskCollector(hiding: hiding, providedViews: provided)
         for window in windows {
             collector.collect(in: window, windowFrameOnCanvas: window.frame)
         }
@@ -260,10 +268,12 @@ package enum PintivCapture {
     /// before any image object exists. On any failure the whole bitmap is painted over before the
     /// context closes, so a failed render never yields unmasked pixels either. `hiding` sets what is
     /// masked (`MaskCollector`); `webFields`, what the probe found in web views (none: each web view
-    /// the level doesn't cover whole is covered whole). `extraMasks` (canvas points, like the
-    /// collected masks) are painted too, whatever `hiding` says.
+    /// the level doesn't cover whole is covered whole); `content`, what wrapper SDKs answered for
+    /// their views (`PintivContentHook`: a view asked with no usable answer is covered whole).
+    /// `extraMasks` (canvas points, like the collected masks) are painted too, whatever `hiding` says.
     static func render(windows: [UIWindow], canvasBounds: CGRect, scale: CGFloat, mode: PintivCaptureMode,
                        hiding: ScreenshotHiding = .standard, webFields: WebFieldScans = WebFieldScans(),
+                       content: PintivContentAnswers = PintivContentAnswers(),
                        extraMasks: [CGRect] = []) -> RenderResult {
         let pixelSize = MaskGeometry.pixelSize(canvasSize: canvasBounds.size, scale: scale)
         let format = UIGraphicsImageRendererFormat()
@@ -274,11 +284,11 @@ package enum PintivCapture {
         let fullImage = CGRect(origin: .zero, size: pixelSize)
 
         var drawn = true
-        var collector = MaskCollector(hiding: hiding, webFields: webFields)
+        var collector = MaskCollector(hiding: hiding, webFields: webFields, content: content)
         var pixelMasks: [CGRect] = []
 
         // First mask pass, before drawing: where private views are on screen right now.
-        var preDrawCollector = MaskCollector(hiding: hiding, webFields: webFields)
+        var preDrawCollector = MaskCollector(hiding: hiding, webFields: webFields, content: content)
         for window in windows {
             preDrawCollector.collect(in: window, windowFrameOnCanvas: window.frame)
         }

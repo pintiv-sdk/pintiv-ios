@@ -26,6 +26,13 @@ import UIKit
 /// what `WebFieldProbe` found in them before the capture (`webFields`): each such web view is listed
 /// in `webViewsToScan`, and one with no usable answer (none asked, the script failed or timed out,
 /// or the web view moved since) is covered whole.
+///
+/// A view a wrapper SDK answers for (`PintivContentHook`: a Capacitor app's web view, a Flutter view)
+/// isn't covered whole by default: the masks of its answer (`content`) are covered instead, `secure`
+/// ones at every level and `app` ones at `standard`, and, for a web view, the page's password and
+/// one-time-code inputs as above too. With no usable answer (none, late, incomplete, unsettled, a
+/// size that isn't the view's) or while the view is moving, the whole view is covered. A view the
+/// app marked `pintivMasked = true` is covered whole at `standard` as before.
 @MainActor
 struct MaskCollector {
     /// Hard cap on views walked per capture. Past it, masking is reported as failed and the capture
@@ -38,6 +45,11 @@ struct MaskCollector {
     /// What the probe found in the web views before this capture. Empty: every web view that
     /// isn't covered whole by the level is covered whole anyway (fail closed).
     let webFields: WebFieldScans
+    /// What wrapper SDKs answered for their views before this capture.
+    let content: PintivContentAnswers
+    /// The views with a content provider (`PintivContentHook`), for the walk before the question,
+    /// which has no answers yet (so their web views are listed in `webViewsToScan`).
+    let providedViews: [UIView]
 
     private(set) var visitedViews = 0
     /// The web views not covered whole by the level, whose fields the probe looks for, in walk order.
@@ -46,11 +58,19 @@ struct MaskCollector {
     private(set) var failed = false
 
     init(viewLimit: Int = 20_000, maskLimit: Int = 1_000, hiding: ScreenshotHiding = .standard,
-         webFields: WebFieldScans = WebFieldScans()) {
+         webFields: WebFieldScans = WebFieldScans(), content: PintivContentAnswers = PintivContentAnswers(),
+         providedViews: [UIView] = []) {
         self.viewLimit = viewLimit
         self.maskLimit = maskLimit
         self.hiding = hiding
         self.webFields = webFields
+        self.content = content
+        self.providedViews = providedViews
+    }
+
+    /// Whether a wrapper SDK answers for `view` in this capture: asked, or about to be.
+    private func isProvided(_ view: UIView) -> Bool {
+        content.wasAsked(view) || providedViews.contains { $0 === view }
     }
 
     /// Walks `window` and appends its masks, converted to canvas points.
@@ -74,7 +94,9 @@ struct MaskCollector {
             }
             if Self.drawsNothing(view) { continue }
 
-            switch Self.maskKind(view, hiding: hiding) {
+            var kind = Self.maskKind(view, hiding: hiding)
+            if kind != .masked && isProvided(view) { kind = .provided }
+            switch kind {
             case .masked:
                 let rect = Self.windowRect(of: view, in: window).intersection(clip)
                 if MaskGeometry.isUsable(rect) {
@@ -97,6 +119,13 @@ struct MaskCollector {
                 if MaskGeometry.isUsable(rect) {
                     guard coverFields(of: view, visibleRect: rect, in: window,
                                       windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+                }
+                // Its subviews are still walked: a native private view inside keeps its own mask.
+            case .provided:
+                let rect = Self.windowRect(of: view, in: window).intersection(clip)
+                if MaskGeometry.isUsable(rect) {
+                    guard coverContent(of: view, visibleRect: rect, in: window,
+                                       windowFrameOnCanvas: windowFrameOnCanvas) else { return }
                 }
                 // Its subviews are still walked: a native private view inside keeps its own mask.
             case .webViewOptOutArea:
@@ -154,6 +183,35 @@ struct MaskCollector {
             if MaskGeometry.isUsable(rect) { fieldRects.append(rect) }
         }
         for rect in fieldRects {
+            guard append(rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
+        }
+        return true
+    }
+
+    /// Covers what a wrapper SDK's answer for `view` lists (`visibleRect`: its visible rect in window
+    /// coordinates), each mask clipped to the view, and for a web view also its page's password and
+    /// one-time-code inputs (`coverFields`); or the whole visible view when there's no usable answer
+    /// or the view is moving. Returns false when the mask cap is reached.
+    @_optimize(size)
+    private mutating func coverContent(of view: UIView, visibleRect: CGRect, in window: UIWindow,
+                                       windowFrameOnCanvas: CGRect) -> Bool {
+        let isWebView = PintivWebViews.isWebView(view)
+        // Before the question (the walk that lists the web views to scan): nothing to paint yet.
+        if !content.wasAsked(view) {
+            if isWebView, !webViewsToScan.contains(where: { $0 === view }) { webViewsToScan.append(view) }
+            return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+        }
+        guard let answer = content.usable(for: view), Self.isStill(view, in: window) else {
+            if isWebView, !webViewsToScan.contains(where: { $0 === view }) { webViewsToScan.append(view) }
+            return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+        }
+        if isWebView {
+            guard coverFields(of: view, visibleRect: visibleRect, in: window,
+                              windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
+        }
+        for local in ContentAnswerCheck.maskRects(answer, hiding: hiding) {
+            let rect = view.convert(local, to: window).intersection(visibleRect)
+            guard MaskGeometry.isUsable(rect) else { continue }
             guard append(rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
         }
         return true
@@ -243,6 +301,9 @@ struct MaskCollector {
         case webViewScanned
         /// The marker of a SwiftUI `.pintivMask(false)`.
         case webViewOptOutArea
+        /// A view a wrapper SDK answers for (`PintivContentHook`): its answer's masks are covered,
+        /// or the whole view without a usable answer. Never returned by `maskKind`: the walk sets it.
+        case provided
         case notMasked
     }
 

@@ -19,14 +19,14 @@ module to import is **FeedbackUI**.
 ### In Xcode
 
 1. **File › Add Package Dependencies…**, and enter `https://github.com/pintiv-sdk/pintiv-ios`.
-2. Pick the dependency rule **Up to Next Minor Version** from `0.5.0` (see "Versions" below).
+2. Pick the dependency rule **Up to Next Minor Version** from `0.6.0` (see "Versions" below).
 3. Add the **Pintiv** library to your app target.
 
 ### In a Package.swift
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.5.0")),
+    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.6.0")),
 ],
 targets: [
     .target(
@@ -40,8 +40,8 @@ The app target's deployment target must be iOS 15.1 or later.
 
 ### Versions
 
-Releases are tagged with [Semantic Versioning](https://semver.org) (`0.5.0`, `0.5.1`, …). Before
-1.0.0 a minor release (`0.6.0`) may change the public API, so depend on **Up to Next Minor
+Releases are tagged with [Semantic Versioning](https://semver.org) (`0.6.0`, `0.6.1`, …). Before
+1.0.0 a minor release (`0.7.0`) may change the public API, so depend on **Up to Next Minor
 Version** (`.upToNextMinor(from:)`): you get patch releases, which never remove or change existing
 API (new `PintivEvent` cases can come in any release, so give a `switch` a `default`). From
 1.0.0, use **Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -161,16 +161,63 @@ Calling `configure` with another project key, on the same host too, drops the ol
 feedback list, its thumbnails and any similar feedback shown, and its unsent draft is never offered
 to the new one.
 
+## Send feedback buttons
+
+Every Send feedback button in your app makes the same call, `Pintiv.feedback(from:placement:)`. What
+each button does is set in pintiv's dashboard (App settings › Buttons & triggers › Feedback buttons),
+and the app picks changes up the next time feedback opens, with no app update.
+
+```swift
+// A Send feedback button with no name: it follows the dashboard's default.
+Pintiv.feedback(from: sendFeedbackButton)
+
+// A named button: the dashboard can set it apart from the default.
+Pintiv.feedback(from: settingsRow, placement: "settings")
+Pintiv.feedback(from: tabBarItemView, placement: "tab_bar")
+```
+
+`placement` is the button's ID in pintiv (its developer ID): 1 to 40 letters, digits, `_`, `-` or
+`.`, compared exactly. Without one, or with one outside those rules (ignored, with a warning in debug
+builds), the button follows the default. The button's ID and what it opens are set in pintiv: a team
+can set a button up there before the app uses it (Buttons & triggers › Set up another button), which
+gives its developer ID and the one line to add. Names aren't personal data: never put a user's name,
+email or ID in one.
+
+The dashboard asks two questions, for the default and for each named button:
+
+- **Where are your buttons?** "On the screens people comment on": the pin drops on the screen
+  they're on, right away. "In a menu, tab bar or settings": pintiv's pin follows them to the screen
+  they want, and they tap it there.
+- **Ask first:** a short menu first, before pointing; with an ideas board link, it also offers the
+  ideas board.
+
+`from` is optional: the pin's flight (or pinned feedback's tint) starts from that view; without it,
+the pin fades in at its spot, and pinned feedback spreads from the window's middle. pintiv's floating button and
+shake always point at the screen the person is on, and never ask first. `Pintiv.open()` is
+`Pintiv.feedback()` with no button and no name. With a pintiv server that predates these settings,
+every button does what the project's older setting says ("The feedback buttons' default behavior",
+below), as `open()` did.
+
+**SwiftUI:** the `.pintivFeedbackButton(placement:)` modifier makes a view a Send feedback button (a
+tap calls `feedback(from:placement:)`, with the view as `from`). Put it on the button's label, not on
+a SwiftUI `Button`, whose own action would take the tap:
+
+```swift
+Label("Send feedback", systemImage: "bubble.left")
+    .pintivFeedbackButton(placement: "settings")
+```
+
 ## Open feedback
 
-Three calls open feedback. Each of your buttons picks one; what comes after (the pin, the comment
-sheet, sending) is the same.
+Your Send feedback buttons call `Pintiv.feedback(from:placement:)` (above), and the dashboard decides
+what each does. Two other calls are fixed: they keep their behavior whatever the dashboard says. What
+comes after (the pin, the comment sheet, sending) is the same.
 
 | Call | What it opens |
 | --- | --- |
-| `Pintiv.open()` | Pinned feedback on the current screen, or the chooser when the project uses "Show feedback options" (below). |
-| `Pintiv.pointOut(from:)` | "Go to the screen" straight away: pintiv's pin and its hint over the app, no sheet. |
-| `Pintiv.pinHere(from:)` | Pinned feedback on the current screen straight away, with "Tap anywhere to leave feedback". |
+| `Pintiv.open()` | `Pintiv.feedback()` with no button and no name: the dashboard's default decides. |
+| `Pintiv.pointOut(from:)` | Fixed: "Go to the screen" straight away: pintiv's pin and its hint over the app, no sheet. |
+| `Pintiv.pinHere(from:)` | Fixed: pinned feedback on the current screen straight away, with "Tap anywhere to leave feedback". |
 
 ```swift
 Pintiv.pointOut(from: pointOutButton)       // the pin flies from your button
@@ -178,7 +225,7 @@ Pintiv.pinHere(from: pinThisScreenButton)   // pinned feedback spreads from your
 ```
 
 `from` is optional: without it, the pin fades in, and pinned feedback spreads from the window's middle
-with its prompt at the bottom. All three do nothing while `isEnabled` is false or feedback is
+with its prompt at the bottom. These, and `feedback(from:placement:)`, do nothing while `isEnabled` is false or feedback is
 already open. With pins off for the project (or when its settings can't be had), `pointOut` and
 `pinHere` do what `open()` does, as does `pinHere` on an excluded screen.
 
@@ -339,11 +386,13 @@ and with pins, similar feedback and shake off. In the dashboard each feature is 
 
 - **App Review.** In tester builds only (a Debug build, a TestFlight install, or a build
   configured with `apiHost: .staging`; never an App Store install), while the project's setting is
-  on (turned on in App Review with Turn on capture; off by default, paid plans), the SDK saves each screen once per
+  on (App settings › Privacy's "Save screens from tester builds": on for every new app, off for older apps unless
+  turned on, also from App Review's Turn on capture; paid plans), the SDK saves each screen once per
   build and the tap that led to the next screen, so your team can click through the build in
   pintiv's web app. No code: it starts after feedback was first opened in a launch, if the
   project's settings say so for this build. Each image is always masked at least at Screenshot privacy's default level, Hide sensitive fields, whatever the project's level says (secure, password, one-time code
-  and card fields and your marked views always; web views unless you opted them out),
+  and card fields and your marked views always; web views unless you opted them out, and in a web
+  view pintiv's Capacitor plugin answers for, the fields and elements it lists),
   with the keyboard left out and painted over, at most 1,600 pixels on its longest edge. Screens
   you exclude are never saved. pintiv's server is asked first and gets the image only when it
   doesn't have that screen for the build; at most one image a second, once a screen has been on
@@ -415,7 +464,20 @@ Masked by default:
   stays hidden. `pintivMasked = false` doesn't unmask them;
 - every `WKWebView` (and its subclasses), as one box: the SDK's view walk can't see inside web content. A web
   view that isn't masked whole still has its page's password and one-time-code fields covered
-  (see "Screenshot privacy").
+  (see "Screenshot privacy"). The exception is the web view of an app built with pintiv's
+  Capacitor plugin (below).
+
+**In an app built with pintiv's Capacitor plugin**, the plugin answers for its web view: before
+each screenshot, App Review's included, its page lists the boxes of its password, one-time-code and
+card fields and of the elements it marks `data-pintiv-mask`, and the SDK covers those instead of
+the whole web view. Password, one-time-code and card fields are covered at every Screenshot privacy
+level, "Hide nothing" included; the marked elements at Hide sensitive fields and in App Review's
+images; the rest of the page shows, as a native screen does. The page can't search closed shadow
+roots: a card field or a marked element inside one isn't found and shows (password and one-time-code
+fields there are still covered, as "Screenshot privacy" says), so put them in open shadow roots.
+Without a usable answer, the whole web view is covered (see "What is never sent"). To keep the web
+view covered whole, set `pintivMasked = true` on it (Hide sensitive fields, and App Review's
+images).
 
 SwiftUI's `.privacySensitive()` isn't seen: it leaves nothing in the view tree the SDK can read.
 Use `SecureField`, one of the `textContentType`s above or `.pintivMask()` instead.
@@ -449,10 +511,12 @@ feedback opens, so a change applies the next time feedback opens. There's no cod
 
 - **Hide sensitive fields** (the default): passwords, card details and what your app marks private; everything above.
 - **Hide passwords and card details only:** secure, password, one-time code and card fields, and web
-  views (unless opted out). Views your app marks private (`pintivMasked`, `.pintivMask()`) show; a
+  views (unless opted out, or answered for by pintiv's Capacitor plugin, which covers their password,
+  one-time-code and card fields). Views your app marks private (`pintivMasked`, `.pintivMask()`) show; a
   password field inside one is still masked.
 - **Hide nothing:** pintiv masks only password and one-time-code fields, native and in web pages; card
-  fields, views your app marks private and the rest of web views show. Feedback saved offline (or being sent) then keeps that
+  fields, views your app marks private and the rest of web views show (in a web view pintiv's
+  Capacitor plugin answers for, its card fields stay covered). Feedback saved offline (or being sent) then keeps that
   screenshot on the device until it sends.
 
 Password and one-time-code fields are always covered, at every level, "Hide nothing" included: secure
@@ -461,7 +525,8 @@ is `.password`, `.newPassword` or `.oneTimeCode`. `pintivMasked = false` doesn't
 
 **Password and one-time-code fields inside web pages are covered too** (an in-app sign-in page, say),
 at every level, "Hide nothing" included: before each screenshot the SDK asks each web view it doesn't
-cover whole (every one at "Hide nothing", and ones you opted out at the other levels) for its
+cover whole (every one at "Hide nothing", and ones you opted out, or pintiv's Capacitor plugin
+answers for, at the other levels) for its
 `input type="password"` fields and the inputs whose `autocomplete` holds `current-password`,
 `new-password` or `one-time-code`, in the page and its frames from the same origin, and covers them
 like native fields. The question is a short script, in a content world of its own that the page's
@@ -652,6 +717,17 @@ preferred languages. The one exception is an error report (below): the project k
 fixed user agent (`pintiv-ios`) and language (`en`). `configure` sends nothing: feedback saved offline earlier
 go once the app has been active for 3 seconds or feedback opens, when some wait (below).
 
+In an app built with pintiv's React Native package or Capacitor plugin, which run this SDK, the
+package names itself: each request to pintiv's API has the package's name and version, then this
+SDK's, as its user agent (`pintiv-react-native/<version> pintiv-ios/<version>`), in place of iOS's
+(and of the error report's fixed one; the images and thumbnails that load from pintiv's API host keep
+iOS's, and Google and Apple sign-in's page opens with the in-app browser's own); the project settings, usage counts and "Where users may get stuck" requests carry the
+package as `X-Pintiv-Platform` (`react_native` or `capacitor`) and its version as
+`X-Pintiv-Sdk-Version`, with this SDK's version in `X-Pintiv-Native-Sdk-Version` and
+`X-Pintiv-Os: ios`; and feedback's SDK version is the package's. Nothing about the person or the
+device is added. What else a package can give the SDK is under "What is never sent", and an app
+that uses this SDK directly sends none of it.
+
 - **Project settings** (`GET /v1/sdk/config`), once a day for "Where users may get stuck" (after the
   app has been active 3 seconds, only while usage counts and `isEnabled` are on), every time feedback opens (`open()`, `pointOut`,
   `pinHere`, shake and the screenshot feedback prompt), and on a shake or system screenshot that may open
@@ -700,7 +776,11 @@ go once the app has been active for 3 seconds or feedback opens, when some wait 
   - with pins on, what the pin points at: the view's accessibility identifier, or else its place
     in the app's view tree (the class names of its view controller and views, and a cell's
     section and row), the point within it, and the nearest scroll view (named the same way), its
-    scroll position and its content size. Never the text, labels or values on screen. At most 1 KB;
+    scroll position and its content size. Under pintiv's React Native package, a view without an
+    accessibility identifier can be named by its `nativeID`, and a pin can take the nearest identified
+    view behind the point; in a view a package answers for (below), the pin points at the element's
+    key or identifier and its route (`content:<route>/<id>`). Never the text, labels or values on
+    screen. At most 1 KB;
   - with drawing on, the marks drawn on the screenshot (each mark's kind, color and points). Areas
     hidden with the hide tool are painted black into the image on the device and never sent on
     their own;
@@ -784,6 +864,21 @@ The user can hide more areas of the screenshot before sending, or remove it and 
   ones that take HTML it only checks whether the HTML declares a shadow root, and keeps none of
   it) and its listeners for its own randomly named events. It stores nothing and sends nothing: the boxes are used on the device to paint the masks. `webViewCoveredWhole`
   counts carry a reason only (below).
+- Text from a view a cross-platform package answers for. pintiv's Capacitor plugin answers for
+  its app's web view, which the SDK's own view walk can't see into: before each screenshot, the SDK
+  asks it, through a hook that isn't public API, and it gives the SDK only boxes and keys. Masks:
+  boxes to cover, as password, one-time-code and card fields (covered at every Screenshot privacy
+  level) or as what the app marked private (covered at Hide sensitive fields). Anchors: what a pin
+  can point at, an element's key or identifier and its route (a route template such as
+  `/users/:id`), with its box. Never text, a field's value or a URL. The SDK waits 150 ms at most,
+  with the main thread free, and covers the whole view when there's no usable answer: none in time,
+  one that is stale, incomplete, still settling or from a newer protocol, a size that isn't the
+  view's, a box that isn't a number, more than 500 masks, or a view still moving. A web view's
+  password and one-time-code fields are covered too, whatever the answer says. With a usable answer,
+  the rest of the page shows in the screenshot, as Masking says ("In an app built with pintiv's
+  Capacitor plugin"). Answers are kept in memory only (the last one for each view, at most 20,
+  replaced the next time that view is asked; one may stay until the app ends); only the anchor of
+  the spot a person pins leaves the device, with their feedback (see "What is sent").
 - Sample feedback. With a sandbox key (`pk_test_`), the sample pins, their threads, the 🔥 and the
   sample reply after Send are drawn on the device from text in the SDK (and the app's name): on
   screen only, never saved or sent. The feedback the person sends meanwhile goes as any other
@@ -1009,8 +1104,9 @@ yet sent and, in tester builds with App Review on, for its screens that couldn't
   the context, the cached project settings, the pin filters chosen, the similar feedback found,
   the My feedback list and its thumbnails (at most 60), the images on the person's own comments and replies shown in a thread (at most 60), App Review's review pins and their threads,
   Sample feedback (and whether feedback was sent with the sandbox key in this launch, after which
-  the samples don't show again), the web fields' boxes for a screenshot, and the anonymous counts
-  not yet sent (at most 100). All of it goes when the app is terminated.
+  the samples don't show again), the web fields' boxes for a screenshot, a cross-platform package's
+  last answer for each view it answers for (boxes, keys and routes; see "What is never sent"), and the
+  anonymous counts not yet sent (at most 100). All of it goes when the app is terminated.
 - **The Ideas board's website data:** when someone opens the board, iOS keeps that site's
   cookies and website data for the app's Safari views (in the app's container, apart from
   Safari's). iOS manages it, not the SDK, and `reset()` doesn't remove it.

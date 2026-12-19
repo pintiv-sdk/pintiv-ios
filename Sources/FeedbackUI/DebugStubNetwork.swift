@@ -163,6 +163,8 @@ extension Pintiv {
             session.awaitedDecision = { await network.openDecision() }
             session.freshDecision = { network.freshOpenDecision() }
             session.followOnFreshDecision = { network.freshOpenDecision(joinRunning: false) }
+            // A named button's open (`feedback(from:placement:)`) asks the stub too, never a pintiv host.
+            session.placementDecisions = FeedbackSession.placementDecisions(network: network)
             network.setOutboxEventSink(OutboxEvents.sink)
             // `-pintivDebugOutboxClear YES`: a UI test starts with no saved report (debug only).
             if UserDefaults.standard.bool(forKey: "pintivDebugOutboxClear") { network.outbox?.removeAll() }
@@ -217,6 +219,7 @@ extension FeedbackSession {
         awaitedDecision = { await NetworkBridge.network.openDecision() }
         freshDecision = FeedbackSession.liveFreshDecision
         followOnFreshDecision = FeedbackSession.liveFollowOnFreshDecision
+        placementDecisions = FeedbackSession.livePlacementDecisions
     }
 }
 
@@ -270,6 +273,10 @@ struct StubScript: Sendable {
     var reviewPins = false
     /// `openRequests=`: the screens the team asked testers to open.
     var openRequests: [String] = []
+    /// `keepSent=1`: each accepted submission's screenshot (already masked) and its screen name are
+    /// written to the app's Caches folder, `pintiv-debug-sent/`, so a sample's simulator test can
+    /// check what left the device. Debug builds with the stub only.
+    var keepSent = false
 
     init(_ text: String) {
         for pair in text.split(separator: ";") {
@@ -304,6 +311,8 @@ struct StubScript: Sendable {
                 }
             case "pins":
                 pins = parts[1] == "1"
+            case "keepSent":
+                keepSent = parts[1] == "1"
             case "pinsOff":
                 pinsOff = parts[1] == "1"
             case "features":
@@ -496,6 +505,7 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             }
             if script.delay > 0 { try? await Task.sleep(nanoseconds: UInt64(script.delay * 1_000_000_000)) }
             if script.pins, (200..<300).contains(status) { pinsStub.remember(request) }
+            if script.keepSent, (200..<300).contains(status) { StubSentSubmissions.keep(request) }
             let body = (200..<300).contains(status) ? #"{"id":"sub_stub"}"# : #"{"error":{"code":"internal","message":"stub"}}"#
             return .success(HTTPResponse(status: status, headers: json, body: Data(body.utf8)))
         case (.post, "/v1/auth/email/start"):
@@ -1169,6 +1179,38 @@ final class StubReviewPins: @unchecked Sendable {
         }
         let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
         return HTTPResponse(status: 201, headers: Self.json, body: data)
+    }
+}
+
+/// `keepSent=1`: the last accepted submission's screenshot (masked, as sent) and screen name, in
+/// Caches (`pintiv-debug-sent/screenshot.jpg`, and `meta.json` with only `screenId`, the pin's
+/// anchor `target` (identities, never text) and the meta's field names). Debug stub only.
+enum StubSentSubmissions {
+    static var folder: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("pintiv-debug-sent", isDirectory: true)
+    }
+
+    static func keep(_ request: APIRequest) {
+        guard let folder, let type = request.headers["Content-Type"], let range = type.range(of: "boundary="),
+              let body = request.body else { return }
+        let parts = Multipart.parse(body, boundary: String(type[range.upperBound...]))
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let meta = parts.first(where: { $0.name == "meta" })
+            .flatMap { try? JSONSerialization.jsonObject(with: $0.data) as? [String: Any] }
+        var kept: [String: Any] = [:]
+        if let screen = meta?["screenId"] as? String { kept["screenId"] = screen }
+        if let target = (meta?["anchor"] as? [String: Any])?["target"] as? String { kept["anchorTarget"] = target }
+        kept["metaKeys"] = (meta?.keys).map { Array($0).sorted() } ?? []
+        if let data = try? JSONSerialization.data(withJSONObject: kept) {
+            try? data.write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
+        }
+        let image = folder.appendingPathComponent("screenshot.jpg")
+        if let screenshot = parts.first(where: { $0.name == "screenshot" }) {
+            try? screenshot.data.write(to: image, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: image)
+        }
     }
 }
 

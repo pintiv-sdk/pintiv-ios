@@ -177,6 +177,12 @@ package enum UsageEventSpec {
         // signals sent or dropped); iOS doesn't send them.
         "stuckSignalsSent": ["count": count],
         "stuckSignalsDropped": ["reason": Prop(.oneOf(["old", "retries", "refused", "lost"]), required: true)],
+        // Mirrors the spec's list of events (the web's pintiv button moved, once per drop); iOS doesn't send it.
+        "pintivButtonMoved": ["side": Prop(.oneOf(["left", "right"]), required: true), "by": Prop(.oneOf(["drag", "keyboard"]), required: true)],
+        // Mirrors the spec's list of events (the web's own pin moved, before or after Send); iOS doesn't send it
+        // (iOS's own move before Send is `pinMovedBeforeSend`).
+        "pinMoved": ["when": Prop(.oneOf(["before_send", "after_send"]), required: true),
+                     "by": Prop(.oneOf(["drag", "keyboard"]), required: true)],
         "tourTipShown": ["tip": tip],
         "tourTipDone": ["tip": tip],
         "tourSkipped": ["tip": tip],

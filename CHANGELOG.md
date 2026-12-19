@@ -3,6 +3,47 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.6.0] - 2026-12-18
+
+The hook pintiv's React Native and Capacitor packages build on, Sample feedback pins that stay on
+their spots as the screenshot zooms and pans, the screen's corners per screen and per corner while
+pinning feedback, and a text cursor that stays visible in dark mode. No new public API, permission,
+Info.plist key or background mode, and no change to the privacy manifest; still iOS 15.1 or later. An
+app that uses the SDK directly, from Swift, captures, sends and keeps exactly what 0.5.0 did.
+
+**For pintiv's cross-platform packages.** pintiv's React Native package (`@pintiv/react-native`) and
+Capacitor plugin (`@pintiv/capacitor`) build on a hook in this release (`@_spi(PintivWrapper)`). It
+isn't public API: don't call it from your app, and it may change in any release. Under one of those
+packages, what the SDK covers and sends changes as the README's "Masking" and "Privacy" sections
+say: never text from the app.
+
+**Sample feedback pins follow the screenshot.** With a sandbox key (`pk_test_`), Sample feedback's
+pins stay on the spots they mark when the screenshot is fitted again (a rotation or a resize), zoomed
+or panned, on every frame, and an open sample card follows its pin. Before, they stayed where the
+screenshot had been. The pins now draw above the "Samples · sandbox key only" label, so none hides under it after a zoom.
+Still drawn on the device only: nothing about the samples is saved or sent.
+
+**The screen's corners while pinning feedback, per screen and per corner.** The border pintiv draws
+around the screen while someone pins feedback follows the display's own corners, each corner on its
+own, as the interface is turned (upside down included). Its table now has every iPhone with
+rounded corners from iPhone X through iPhone 18 Pro Max and the two-screen iPhone Duo, and iPhone SE
+(2nd and 3rd generation; square corners): every one of them in Xcode 27.2's simulators (iPhone Duo's
+outer screen has 8 pt corners on the fold's side and 59 pt on the other, its inner screen 55 pt all
+round). On iPhone 18 Pro and 18 Pro Max, the controls beside the
+Dynamic Island sit against its narrower island (94.66 pt). A screen the table doesn't know keeps the
+smallest radius of its kind, as before.
+
+**The text cursor** in pintiv's fields (comment, reply, edit, sign-in) is the field's own text color,
+in light and dark with any accent, instead of the accent, which could all but vanish in dark mode.
+
+**Size.** The SDK links 71,288 bytes more than 0.5.0 (3,655,562 to 3,726,850 bytes of the SDK's code
+and data in a Release app, iOS simulator, arm64, Xcode 27.2), within the 76,217 bytes pintiv's size
+budget approved for this release's changes: 57,784 for the hook's masks and anchors and the packages'
+headers, 11,847 for React Native's pin anchors, and 6,586 for the sample pins and the corners.
+pintiv's size check now starts from this release's size.
+
+**Tests.** The SDK's unit tests that failed on iOS 27.2 pass again (no change to the SDK's behavior).
+
 ## [0.5.0] - 2026-12-16
 
 The public API tidied before 1.0 (every renamed name below with its replacement; the deprecated

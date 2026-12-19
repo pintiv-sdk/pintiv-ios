@@ -51,6 +51,9 @@ package struct PintivCaptureOptions: Sendable {
     /// feedback's own. App Review's doesn't, and doesn't run while a feedback capture does, so a
     /// feedback opened during it still gets its screenshot.
     package var holdsCaptureSlot = true
+    /// Why wrapper SDKs' views are asked for their content (`PintivContentHook`): `screenshot` for
+    /// feedback's own, `tour` for the tour's spotlight.
+    package var contentReason: PintivContentReason = .screenshot
 
     package init(mode: PintivCaptureMode = PintivCapture.defaultMode,
                 allowsFallback: Bool = true,
@@ -117,6 +120,10 @@ package struct PintivCaptureResult: @unchecked Sendable {
     /// left out, and so is a web view covered whole only at the draw (its page started loading,
     /// navigated or moved after a usable answer). Never a URL or anything from the page.
     package var webViewCoverReasons: [String] = []
+    /// Views a wrapper SDK answers for that were asked (`PintivContentHook`), and how long capture
+    /// waited for them (150 ms at most; the main thread is free meanwhile; overlaps the pages' wait).
+    package var contentViewsAsked = 0
+    package var contentWaitMilliseconds: Double = 0
 }
 
 /// Why no screenshot was produced. The feedback flow continues text-only in every case.

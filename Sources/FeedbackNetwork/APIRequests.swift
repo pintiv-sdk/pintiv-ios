@@ -3,19 +3,24 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.5.0"
+    package static let version = "0.6.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
 /// status, as the pintiv API's specification defines it: which SDK, its version and the app's bundle ID, in
-/// three headers on that request only. Never `X-Pintiv-Os` (the React Native SDK's: the native SDK
-/// implies it), and nothing about the device, the OS version, the installation or the app's user.
+/// three headers on that request (and the events batches) only. Under a wrapper (`PintivWrapper`,
+/// the React Native SDK's) the platform and version are the wrapper's, and `X-Pintiv-Native-Sdk-Version`
+/// and `X-Pintiv-Os` add this SDK's; a native app never sends those two. Nothing about the device, the
+/// OS version, the installation or the app's user.
 package struct InstallReport: Sendable, Equatable {
     package static let platformHeader = "X-Pintiv-Platform"
     package static let sdkVersionHeader = "X-Pintiv-Sdk-Version"
     package static let appIdHeader = "X-Pintiv-App-Id"
+    /// A wrapper's only: this SDK's own version, and its OS.
+    package static let nativeSdkVersionHeader = "X-Pintiv-Native-Sdk-Version"
+    package static let osHeader = "X-Pintiv-Os"
     /// Every header the report may send.
-    package static let headerNames = [platformHeader, sdkVersionHeader, appIdHeader]
+    package static let headerNames = [platformHeader, sdkVersionHeader, appIdHeader, nativeSdkVersionHeader, osHeader]
 
     /// The spec's `ProjectPlatform` for this SDK.
     package static let platform = "ios"
@@ -23,12 +28,22 @@ package struct InstallReport: Sendable, Equatable {
     package var sdkVersion: String
     /// The host app's bundle ID; nil when the app has none (the header is left out then).
     package var appId: String?
+    /// The SDK wrapping this one (nil in a native app).
+    package var wrapper: PintivWrapper?
 
-    /// This app's report, read once (`Bundle` is safe off the main thread).
-    package static let current = InstallReport(bundleIdentifier: Bundle.main.bundleIdentifier)
+    /// This app's bundle ID, read once (`Bundle` is safe off the main thread).
+    private static let native = InstallReport(bundleIdentifier: Bundle.main.bundleIdentifier)
 
-    package init(bundleIdentifier: String?, sdkVersion: String = PintivSDKInfo.version) {
+    /// This app's report: its bundle ID, and the wrapper as it is now.
+    package static var current: InstallReport {
+        var report = native
+        report.wrapper = PintivWrapper.current
+        return report
+    }
+
+    package init(bundleIdentifier: String?, sdkVersion: String = PintivSDKInfo.version, wrapper: PintivWrapper? = nil) {
         self.sdkVersion = sdkVersion
+        self.wrapper = wrapper
         appId = bundleIdentifier.flatMap(InstallReport.validAppId)
     }
 
@@ -52,6 +67,12 @@ package struct InstallReport: Sendable, Equatable {
             InstallReport.platformHeader: InstallReport.platform,
             InstallReport.sdkVersionHeader: sdkVersion,
         ]
+        if let wrapper {
+            headers[InstallReport.platformHeader] = wrapper.platform
+            headers[InstallReport.sdkVersionHeader] = wrapper.version
+            headers[InstallReport.nativeSdkVersionHeader] = sdkVersion
+            headers[InstallReport.osHeader] = InstallReport.platform
+        }
         if let appId { headers[InstallReport.appIdHeader] = appId }
         return headers
     }
@@ -227,7 +248,10 @@ package struct APIRequest: Sendable, Equatable {
     /// reports, usage counts, error reports), which then wait for another network.
     package var allowsConstrainedNetworkAccess = true
 
-    package func urlRequest(base: APIBase) -> URLRequest? {
+    /// The request as `URLSession` sends it. Under a wrapper (`PintivWrapper.current`), its
+    /// `User-Agent` names the wrapper, then this SDK (in place of the system's, or the diagnostics'
+    /// fixed `pintiv-ios`); a native app's requests are unchanged.
+    package func urlRequest(base: APIBase, wrapper: PintivWrapper? = PintivWrapper.current) -> URLRequest? {
         guard let url = base.url(path: path, query: query.map { URLQueryItem(name: $0.name, value: $0.value) }) else {
             return nil
         }
@@ -237,6 +261,7 @@ package struct APIRequest: Sendable, Equatable {
         request.httpShouldHandleCookies = false
         request.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if let wrapper { request.setValue(wrapper.userAgent(), forHTTPHeaderField: PintivWrapper.userAgentHeader) }
         request.httpBody = body
         return request
     }

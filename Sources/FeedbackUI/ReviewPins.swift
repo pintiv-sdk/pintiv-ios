@@ -546,6 +546,8 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         textField.font = ReviewPinsFont.make(15, .regular, .subheadline)
         textField.adjustsFontForContentSizeCategory = true
         textField.textColor = theme.onSurface
+        // The cursor in the field's own text color, not the window's accent (see `pintivCaret`).
+        textField.tintColor = theme.onSurface
         textField.attributedPlaceholder = NSAttributedString(string: PinsStrings.reply, attributes: [
             .foregroundColor: ReviewPinsColors.placeholder,
         ])

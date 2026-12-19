@@ -28,6 +28,9 @@ enum PinAnchorCapture {
               (0...1).contains(normalized.y), bounds.width > 0, bounds.height > 0 else { return nil }
         let point = CGPoint(x: bounds.minX + bounds.width * normalized.x, y: bounds.minY + bounds.height * normalized.y)
         guard let deepest = PinViewTree.deepestView(at: point, in: window), deepest !== window else { return nil }
+        // Inside a view a wrapper SDK answered for (a Capacitor app's page, a Flutter view): its
+        // element's key and route, when one holds the point (`ContentAnchoring`).
+        if let content = ContentAnchoring.capture(at: point, deepest: deepest, in: window) { return content }
         let scrollView = PinViewTree.nearestScrollView(from: deepest)
         let found: (view: UIView, target: String)?
         if let scrollView, PinViewTree.isScrollGap(deepest, of: scrollView) {
@@ -36,7 +39,9 @@ enum PinAnchorCapture {
             // above it, fixed on screen).
             found = PinViewTree.identity(of: scrollView, in: window).map { (scrollView, $0) }
         } else {
-            found = PinViewTree.target(for: deepest, boundary: scrollView, in: window)
+            found = PinViewTree.target(for: deepest, boundary: scrollView, in: window,
+                                       point: point,
+                                       siblingsBehind: PintivWrapper.current?.platform == PinViewTree.flatteningWrapper)
         }
         guard let (targetView, target) = found.map({ ($0.view, $0.target) }) else { return nil }
         let offset = PinAnchorMath.offset(of: point, in: PinViewTree.anchorFrame(of: targetView, in: window))
@@ -251,7 +256,8 @@ enum PinViewTree {
         guard depth < maxDepth, !root.isHidden, root.alpha > 0.01, root.bounds.contains(point) else { return nil }
         let passThrough = depth > 0 && isSystemPassThrough(root)
         if passThrough, !root.point(inside: point, with: nil) { return nil }
-        for subview in root.subviews.reversed() where !isScrollIndicator(subview) && !isSystemDecoration(subview) {
+        for subview in root.subviews.reversed()
+            where !isScrollIndicator(subview) && !isSystemDecoration(subview) && !isWrapperDecoration(subview) {
             if let hit = deepestView(at: subview.convert(point, from: root), in: subview, depth: depth + 1) {
                 return hit
             }
@@ -283,6 +289,16 @@ enum PinViewTree {
     @MainActor
     static func isSystemDecoration(_ view: UIView) -> Bool {
         isSystemClass(of: view, named: decorationNames, cache: &decorationClasses)
+    }
+
+    /// A wrapper's own views that draw over the app and are never what a person points at (React
+    /// Native's full-screen debugging overlay in development builds), looked past like a scroll
+    /// indicator (main thread only; nil in a native app). Set through `Pintiv.setAnchorIgnoredViews`.
+    @MainActor static var wrapperDecoration: (@MainActor (UIView) -> Bool)?
+
+    @MainActor
+    static func isWrapperDecoration(_ view: UIView) -> Bool {
+        wrapperDecoration?(view) ?? false
     }
 
     /// Whether `view`'s class has one of `names` in its name and comes from a system framework.
@@ -318,17 +334,44 @@ enum PinViewTree {
     /// The target for `deepest`: the nearest view (itself or an ancestor, below `boundary` unless
     /// it is `deepest`) with an identifier, else `deepest`'s path.
     @MainActor
-    static func target(for deepest: UIView, boundary: UIView?, in window: UIWindow) -> (view: UIView, target: String)? {
+    static func target(for deepest: UIView, boundary: UIView?, in window: UIWindow, point: CGPoint? = nil,
+                       siblingsBehind: Bool = false) -> (view: UIView, target: String)? {
         var current: UIView? = deepest
         var steps = 0
         while let view = current, view !== window, steps < maxDepth {
             if view === boundary, view !== deepest { break }
             if usableIdentifier(view) != nil, let target = identity(of: view, in: window) { return (view, target) }
+            if siblingsBehind, let point, let behind = identifiedSiblingBehind(view, at: point, in: window),
+               let target = identity(of: behind, in: window) {
+                return (behind, target)
+            }
             current = view.superview
             steps += 1
         }
         guard let path = path(to: deepest, in: window) else { return nil }
         return (deepest, path)
+    }
+
+    /// The wrapper whose renderer flattens views (React Native's Fabric): only under it does a pin take
+    /// an identified view behind the touched one (Capacitor, Flutter and KMP draw no such siblings).
+    static let flatteningWrapper = "react_native"
+
+    /// Under React Native: the nearest view behind `view` in the same parent that has an
+    /// identifier and holds `point` (window coordinates). React Native's renderer lifts a view's
+    /// children out of it into its parent when the view only lays them out (Fabric's view
+    /// flattening): a row with a `testID` then sits behind its own text, as a sibling, not around
+    /// it. At most 64 siblings are looked at; hidden and transparent ones are skipped.
+    @MainActor
+    static func identifiedSiblingBehind(_ view: UIView, at point: CGPoint, in window: UIWindow) -> UIView? {
+        guard let parent = view.superview, let index = parent.subviews.firstIndex(where: { $0 === view }) else { return nil }
+        var looked = 0
+        for sibling in parent.subviews[..<index].reversed() {
+            looked += 1
+            if looked > 64 { break }
+            guard !sibling.isHidden, sibling.alpha > 0.01, usableIdentifier(sibling) != nil else { continue }
+            if sibling.convert(sibling.bounds, to: window).contains(point) { return sibling }
+        }
+        return nil
     }
 
     /// A view's own identity: `id:` with its identifier (inside a table or collection cell, where
@@ -458,13 +501,22 @@ enum PinViewTree {
         return String(name.prefix(maxClassNameLength))
     }
 
-    /// The view's identifier when it has a usable one (not empty, at most 256 characters).
+    /// The view's identifier when it has a usable one (not empty, at most 256 characters): its
+    /// `accessibilityIdentifier`, else what a wrapper's provider gives for it (React Native's
+    /// `nativeID`, `Pintiv.setAnchorIdentifierProvider`). Never text, labels or values.
     @MainActor
     static func usableIdentifier(_ view: UIView) -> String? {
-        guard let identifier = view.accessibilityIdentifier, !identifier.isEmpty,
+        if let identifier = view.accessibilityIdentifier, !identifier.isEmpty, identifier.count <= maxIdentifierLength {
+            return identifier
+        }
+        guard let provider = wrapperIdentifier, let identifier = provider(view), !identifier.isEmpty,
               identifier.count <= maxIdentifierLength else { return nil }
         return identifier
     }
+
+    /// A wrapper's own stable ID for a view that has no `accessibilityIdentifier` (main thread only;
+    /// nil in a native app). Set through `Pintiv.setAnchorIdentifierProvider`.
+    @MainActor static var wrapperIdentifier: (@MainActor (UIView) -> String?)?
 
     @MainActor
     static func ancestor<T: UIView>(of view: UIView, as type: T.Type) -> T? {
@@ -501,6 +553,8 @@ final class PinTargetResolver {
     private var identifiers: [String: [UIView]]?
     private var controllers: [String: [UIViewController]]?
     private var descendants: [ObjectIdentifier: DescendantIndex] = [:]
+    /// The wrappers' `content:` targets in this window, built on the first one asked for (`ContentAnchoring`).
+    var contentTargets: [String: ContentAnchoring.Located]?
 
     init(window: UIWindow) {
         self.window = window
@@ -509,6 +563,9 @@ final class PinTargetResolver {
     /// The target's location: its view (visible, in this window), or its row's when the row is
     /// off screen. Nil when it can't be found.
     func locate(_ target: String) -> Location? {
+        if target.hasPrefix(ContentAnchoring.prefix) {
+            return ContentAnchoring.locate(target, in: window, resolver: self)
+        }
         if target.hasPrefix(PinViewTree.idPrefix) {
             guard let view = view(withIdentifier: String(target.dropFirst(PinViewTree.idPrefix.count))) else { return nil }
             return location(of: view)
