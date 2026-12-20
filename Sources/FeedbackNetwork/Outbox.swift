@@ -52,6 +52,10 @@ package struct OutboxItem: Sendable, Equatable {
     /// until that send failed and kept it. One a later flush finds still `pending` (the app ended
     /// mid-upload) is sent like any other, but isn't counted as a saved report sent.
     package var pending: Bool? = nil
+    /// How many resends of it were refused for its project key (`401` `invalid_project_key`: the
+    /// key was revoked or rotated) (nil: none). At
+    /// `PintivNetwork.keyRefusalLimit` it is deleted, never tried again.
+    package var keyRefusals: Int? = nil
 
     /// The version this SDK writes. 1: 0.4.0 and before (no `version` field). 2: `version`,
     /// `failures` and `notBefore`.
@@ -80,7 +84,8 @@ extension OutboxItem {
                   process: json.string("process"), epoch: json.int("epoch"),
                   imageBytes: json.optionalIntArray("imageBytes"), customerHash: json.optionalString("customerHash"),
                   version: json.optionalInt("version"), failures: json.optionalInt("failures"),
-                  notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"))
+                  notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"),
+                  keyRefusals: json.optionalInt("keyRefusals"))
         if json.failed { return nil }
     }
 
@@ -99,6 +104,7 @@ extension OutboxItem {
         if let failures { object["failures"] = failures }
         if let notBefore { object["notBefore"] = try StoredJSONWriter.millisecondsDate(notBefore) }
         if let pending { object["pending"] = pending }
+        if let keyRefusals { object["keyRefusals"] = keyRefusals }
         return try StoredJSONWriter.data(object)
     }
 }
@@ -123,6 +129,9 @@ package enum OutboxEvent: Sendable, Equatable {
     case saved
     /// A saved report was sent, `waitSeconds` after it was saved.
     case sent(waitSeconds: Int)
+    /// The saved report just sent was a comment on the whole screen (`meta.target: screen`),
+    /// right after its `sent`.
+    case wholeScreenSent
     /// A flush sent `count` saved reports (more than 0).
     case flushed(count: Int)
     /// The person discarded a saved report.
@@ -141,7 +150,8 @@ package enum OutboxExpiry: String, Sendable, Equatable {
     case signOut
     /// The app switched API hosts.
     case hostChange
-    /// The server refused it when it was sent again (a `4xx` other than `408`, `429` or `401`).
+    /// The server refused it when it was sent again (a `4xx` other than `408`, `429` or `401`), or
+    /// refused its project key `PintivNetwork.keyRefusalLimit` times.
     case refused
     /// Deleted unread: its file couldn't be decoded, had a name the outbox never makes, or its
     /// screenshot or an image was gone or not the size saved.

@@ -75,6 +75,9 @@ package struct SubmissionMeta: Sendable, Equatable {
     package var contactEmail: String?
     /// With a screenshot only.
     package var pin: DraftPin?
+    /// About the whole screen (`meta.target: screen`): never with `pin` or
+    /// `anchor`, which the JSON then leaves out whatever they hold.
+    package var wholeScreen = false
     /// With a screenshot only.
     package var capture: CaptureMetadata?
     /// The app's context (`Pintiv.context`): at most 20 pairs the server keeps. Nil or empty:
@@ -106,7 +109,9 @@ package struct SubmissionMeta: Sendable, Equatable {
         ]
         if let contactEmail { object["contactEmail"] = contactEmail }
         if let context, !context.isEmpty { object["context"] = context }
-        if let pin {
+        if wholeScreen {
+            object["target"] = "screen"
+        } else if let pin {
             object["annotation"] = ["type": "pin", "x": SubmissionMeta.decimal(pin.x), "y": SubmissionMeta.decimal(pin.y)]
             if let anchor = anchor?.sendable { object["anchor"] = anchor.jsonObject() }
         }
@@ -275,7 +280,7 @@ package enum SubmissionBuilder {
         var email = draft.contactEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = email, !(3...320).contains(value.unicodeScalars.count) || !value.contains("@") { email = nil }
         let screenId = draft.screenId.flatMap { $0.isEmpty ? nil : DeviceInfo.prefix($0, scalars: maxScreenIdLength) }
-        let meta = SubmissionMeta(comment: comment, type: draft.type, screenId: screenId, device: device,
+        var meta = SubmissionMeta(comment: comment, type: draft.type, screenId: screenId, device: device,
                                   contactEmail: email,
                                   pin: screenshot == nil ? nil : draft.pin,
                                   capture: screenshot == nil ? nil : draft.capture.map(clamped),
@@ -283,6 +288,11 @@ package enum SubmissionBuilder {
                                   anchor: screenshot == nil || draft.pin == nil ? nil : draft.anchor?.sendable,
                                   annotations: screenshot == nil ? nil : sendableAnnotations(draft.annotations),
                                   updates: draft.updatesChoice)
+        if draft.wholeScreen {
+            meta.wholeScreen = true
+            meta.pin = nil
+            meta.anchor = nil
+        }
         return .success((meta, screenshot))
     }
 

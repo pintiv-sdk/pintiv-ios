@@ -40,6 +40,28 @@ package protocol HTTPTransporting: Sendable {
     func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure>
 }
 
+#if DEBUG
+/// Debug builds only: while the in-app stub is on (`Pintiv.useStubNetwork`), no `HTTPTransport` reaches
+/// a pintiv host. The app's own network (the one outside the stub's) has its usage counts' batches
+/// answered by the stub (so a sample's test sees what they were sent with); every other request of it (a
+/// config refresh, the tour's config fetch, an error report) fails as offline, so nothing the stub makes up
+/// is kept as the app's (its branding, its flags, its config). Nil: the network as usual.
+package enum HTTPTransportDebugStub {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var stub: HTTPTransporting?
+
+    /// Whether the stub answers `request` (the usage counts' batches), else it fails as offline.
+    package static func answered(_ request: APIRequest) -> Bool {
+        request.method == .post && request.path == "/v1/sdk/events"
+    }
+
+    package static var transport: HTTPTransporting? {
+        get { lock.withLock { stub } }
+        set { lock.withLock { stub = newValue } }
+    }
+}
+#endif
+
 /// The SDK's only way to the network: an ephemeral `URLSession` (no cookies, no URL cache, no
 /// credential storage: nothing written to disk), HTTPS only (plain HTTP to the loopback host
 /// alone), a 15 s request timeout and no redirects.
@@ -86,6 +108,12 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
     }
 
     package func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure> {
+        #if DEBUG
+        // The in-app stub is on: nothing leaves the device (`HTTPTransportDebugStub`).
+        if let stub = HTTPTransportDebugStub.transport {
+            return HTTPTransportDebugStub.answered(request) ? await stub.send(request) : .failure(.network)
+        }
+        #endif
         // The base the request's credentials were read for, so a host switch while it waits or
         // retries never sends it (with its key and session) to another API.
         let base = request.base ?? baseProvider()

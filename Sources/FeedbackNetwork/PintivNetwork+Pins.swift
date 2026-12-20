@@ -123,8 +123,14 @@ extension PintivNetwork {
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}`. `thumbsUp` is
     /// the upvote: the answer's `upvotes` and `upvoted` say where it stands.
     package func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure> {
+        await setReaction(feedbackId: feedbackId, reaction: reaction, on: on, from: nil)
+    }
+
+    /// As above, with where it was picked (`?from=`, for the server's counts only).
+    package func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool,
+                             from: String?) async -> Result<ReactionState, APIFailure> {
         resetMarker.markSet()
-        return await sendPins({ APIRequests.reaction($0, feedbackId: feedbackId, reaction: reaction, on: on) },
+        return await sendPins({ APIRequests.reaction($0, feedbackId: feedbackId, reaction: reaction, on: on, from: from) },
                        expecting: 200) { ReactionState.parse($0.body) }
     }
 
@@ -132,9 +138,15 @@ extension PintivNetwork {
     /// a reaction on a reply (👍 there is an ordinary reaction, not an upvote).
     package func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
                                   on: Bool) async -> Result<ReplyReactionState, APIFailure> {
+        await setReplyReaction(feedbackId: feedbackId, replyId: replyId, reaction: reaction, on: on, from: nil)
+    }
+
+    /// As above, with where it was picked (`?from=`, for the server's counts only).
+    package func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey, on: Bool,
+                                  from: String?) async -> Result<ReplyReactionState, APIFailure> {
         resetMarker.markSet()
         return await sendPins({ APIRequests.replyReaction($0, feedbackId: feedbackId, replyId: replyId,
-                                                          reaction: reaction, on: on) },
+                                                          reaction: reaction, on: on, from: from) },
                               expecting: 200) { ReplyReactionState.parse($0.body) }
     }
 

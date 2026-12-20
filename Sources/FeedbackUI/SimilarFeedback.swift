@@ -6,13 +6,14 @@ import Foundation
 // text goes to the server only for this (`POST /v1/sdk/similar`); it is never logged or put in an
 // event. Failures stay quiet: no list and no error.
 
-/// Asks for similar feedback as the comment changes: from `minCharacters` (trimmed), after a
-/// `pause` in typing, measured on the SDK's clock so tests move it by hand. One request at a time;
+/// Asks for similar feedback as the comment changes: from `minWords` words, after a `pause` in
+/// typing (debounced), measured on the SDK's clock so tests move it by hand. One request at a time;
 /// an answer for a text that is no longer the comment is dropped; a text is never asked twice.
 /// Main thread only.
 @MainActor
 final class SimilarLookup {
-    static let minCharacters = 12
+    /// Never asked with fewer words than this ("Sounds like…").
+    nonisolated static let minWords = 3
     static let pause: TimeInterval = 0.4
     /// How many answers (and shown lists) are remembered, so going back to a text asks nothing.
     static let maxRemembered = 16
@@ -91,7 +92,7 @@ final class SimilarLookup {
         waitTask?.cancel()
         waitTask = nil
         queued = nil
-        guard trimmed.count >= Self.minCharacters else {
+        guard Self.wordCount(trimmed) >= Self.minWords else {
             show([])
             return
         }
@@ -110,6 +111,27 @@ final class SimilarLookup {
             self.waitTask = nil
             self.ask(trimmed)
         }
+    }
+
+    /// The words in `text`: runs of letters or digits split by spaces and punctuation, counted up
+    /// to `minWords` (no more is needed). An apostrophe or hyphen between two letters stays inside
+    /// the word ("can't", "doesn’t", "e-mail" are one word each).
+    nonisolated static func wordCount(_ text: String) -> Int {
+        let scalars = Array(text.unicodeScalars)
+        let joiners: Set<Unicode.Scalar> = ["'", "\u{2019}", "-"]
+        var count = 0
+        var inWord = false
+        for (index, scalar) in scalars.enumerated() {
+            let joins = inWord && joiners.contains(scalar) && index + 1 < scalars.count
+                && CharacterSet.alphanumerics.contains(scalars[index + 1])
+            let isWordPart = joins || CharacterSet.alphanumerics.contains(scalar)
+            if isWordPart, !inWord {
+                count += 1
+                if count >= minWords { return count }
+            }
+            inWord = isWordPart
+        }
+        return count
     }
 
     /// No more calls, and late answers are dropped (the composer closed).

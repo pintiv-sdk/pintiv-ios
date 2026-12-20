@@ -133,7 +133,13 @@ public enum Pintiv {
             // for another project or API; otherwise nothing until the saved reports' look.
             let stuckProjectChanged = switched && before.projectKey != nil
             PintivFailSafe.onMain(.other) {
-                if stuckProjectChanged { StuckSignalsCoordinator.shared.projectChanged() }
+                if stuckProjectChanged {
+                    StuckSignalsCoordinator.shared.projectChanged()
+                    // The unsent comment was the old project's: never offered after a switch.
+                    // Its file is deleted off the main thread.
+                    NetworkBridge.network.discardDraft()
+                    FeedbackSession.shared.forgetKeptDraft()
+                }
                 StuckSignalsCoordinator.shared.settingsChanged()
             }
             return (switched, diagnosticsOn)
@@ -238,15 +244,35 @@ public enum Pintiv {
     /// `excludedScreens` and the project's excluded screen IDs are matched against. Without a
     /// name, the screen ID is the view controller's class name. Names are cut to 100 characters.
     /// Never put a user's name, email or ID in one.
+    ///
+    /// A presented sheet or modal is a screen of its own: a name given while it's on top is its
+    /// name; without one, pins and feedback on it use the class name of the view controller on top,
+    /// never the name of the screen under it, which comes back once the sheet is gone.
     public static var screen: String? {
         get { PintivFailSafe.value(.start, fallback: nil) { PintivStore.shared.read(\.screen) } }
-        set {
-            PintivFailSafe.run(.start) {
-                PintivStore.shared.update { $0.screen = newValue.map(PintivLimits.clampedScreenName) }
-                PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
-                // "Where people get stuck" sees the move (nothing while it doesn't count).
-                PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.screenNamed() }
-            }
+        set { storeScreen(newValue, fromNavigation: false, function: "screen") }
+    }
+
+    /// Wrapper SDKs only (SPI, not public API): `screen`, set from the app's navigation (React
+    /// Native's `usePintivScreenTracking`), whose name can arrive just before the native modal its
+    /// route presents is up (`PresentedScreenNames.recordFromNavigation`). Safe from any thread;
+    /// never throws.
+    @_spi(PintivWrapper)
+    public static func setNavigationScreen(_ name: String?) {
+        storeScreen(name, fromNavigation: true, function: "setNavigationScreen(_:)")
+    }
+
+    /// `function`: the public entry point's name, which a caught error is reported under.
+    private static func storeScreen(_ newValue: String?, fromNavigation: Bool, function: String) {
+        PintivFailSafe.run(.start, function: function) {
+            let name = newValue.map(PintivLimits.clampedScreenName)
+            PintivStore.shared.update { $0.screen = name }
+            // Which sheet (if any) the name is for: read on the main thread, where it was given
+            // (the main queue's next turn when given off it).
+            PintivFailSafe.onMain(.other) { ScreenName.named(name, fromNavigation: fromNavigation) }
+            PintivFailSafe.onMain(.button) { FloatingButtonController.shared.refresh() }
+            // "Where people get stuck" sees the move (nothing while it doesn't count).
+            PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.screenNamed() }
         }
     }
 
@@ -529,6 +555,42 @@ public enum Pintiv {
         }
     }
 
+    /// Wrapper SDKs only (SPI): `provider` answers for the view `viewFinder` returns at each capture
+    /// (`PintivContentHook`), for a wrapper whose view may come after it registers, or change (a
+    /// Flutter engine's view controller). Nil removes the provider's registrations. The provider is
+    /// held weakly, the finder strongly (it should hold what it reads weakly). Callable from any
+    /// thread (the registry is changed on the main thread); never throws.
+    @_spi(PintivWrapper)
+    public static func setContentProvider(_ provider: PintivContentProvider?,
+                                          viewFinder: @escaping @MainActor () -> UIView?) {
+        PintivFailSafe.run(.capture) {
+            let weakProvider = WeakProvider(provider)
+            let finder = UncheckedFinder(viewFinder)
+            PintivFailSafe.onMain(.capture) {
+                guard let provider = weakProvider.provider else { return }
+                PintivContentHook.register(provider, finder: finder.finder)
+            }
+        }
+    }
+
+    /// Wrapper SDKs only (SPI): removes every registration of `provider`, by view or by finder.
+    @_spi(PintivWrapper)
+    public static func removeContentProvider(_ provider: PintivContentProvider) {
+        PintivFailSafe.run(.capture) {
+            let weakProvider = WeakProvider(provider)
+            PintivFailSafe.onMain(.capture) {
+                guard let provider = weakProvider.provider else { return }
+                PintivContentHook.unregister(provider: provider)
+            }
+        }
+    }
+
+    /// Carries a view finder to the main thread.
+    private final class UncheckedFinder: @unchecked Sendable {
+        let finder: @MainActor () -> UIView?
+        init(_ finder: @escaping @MainActor () -> UIView?) { self.finder = finder }
+    }
+
     /// Holds a content provider weakly until the main thread registers it.
     private final class WeakProvider: @unchecked Sendable {
         weak var provider: PintivContentProvider?
@@ -606,6 +668,12 @@ public enum Pintiv {
         PintivFailSafe.onMain(.identity) { BuildReviewRecorder.shared.reset() }
         // App Review's tip: "Got it" is forgotten for every build.
         PintivFailSafe.onMain(.identity) { ReviewAskStore.shared.clear() }
+        // The emoji picker's Frequently used and skin tone are forgotten (as the web's reset), and
+        // its decoded emoji leave memory.
+        PintivFailSafe.onMain(.identity) {
+            EmojiPickerStore.shared.clear()
+            EmojiPickerData.release()
+        }
         guard resetHasSomethingToForget else {
             PintivUILog.debug("reset: nothing set since the last reset; nothing to forget")
             return
@@ -804,8 +872,15 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case sendTapped
     /// No longer sent: the comment sheet's "Try again" after a failed send is gone.
     case tryAgainTapped
-    /// Feedback reopened with the unsent draft from before.
+    /// Feedback reopened with the unsent draft from before: "Continue your comment?"'s Continue
+    /// (or, when pin mode can't show, the draft opened back in the comment field).
     case draftRestored
+    /// Pin mode opened with an unsent draft from before: "Continue your comment?" showed.
+    case draftOffered
+    /// "Continue your comment?"'s Discard: the unsent draft was deleted.
+    case draftDiscarded
+    /// The dropped pin was dragged to another spot before Send (or moved by VoiceOver's "Move pin").
+    case pinNudged
     /// The sign-in sheet ("Get updates on this") showed.
     case signInShown
     /// The sign-in sheet was left without signing in ("Not now").
@@ -862,6 +937,11 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case similarShown
     /// A similar item was upvoted from the comment sheet.
     case similarUpvoted
+    /// "Sounds like…"'s Upvote took the place of the comment: the item got the person's vote and
+    /// the comment wasn't sent.
+    case upvotedInstead
+    /// Undo after "Upvoted instead": the vote was taken back and the comment came back.
+    case upvotedInsteadUndone
     /// My feedback opened (from the chooser).
     case myFeedbackOpened
     /// An item in My feedback was opened (its thread).
@@ -994,6 +1074,32 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case buildReviewAskShown
     /// App Review: the tip was dismissed ("Got it").
     case buildReviewAskDismissed
+    /// A red dot showed on the person's own pin: the team replied since they last opened it
+    /// (once per pin each time pin mode shows it).
+    case replyDotShown
+    /// The person opened their own feedback's thread while it had a new team reply.
+    case newReplyOpened
+    /// A fixed pin's thread opened (its pin shows a green check).
+    case fixedPinOpened
+    /// "You're on {current}. Update the app to get the fix." showed in a fixed pin's thread.
+    case updateNudgeShown
+    /// Overlapping pins grouped in one bubble were spread out (property: `size`, the pins in it).
+    case clusterExpanded
+    /// "What's sent" opened from the comment field's Screenshot button.
+    case screenshotPreviewOpened
+    /// The screenshot was turned off, to send text only (property: `from`: `preview`).
+    case screenshotTurnedOff
+    /// A comment on the whole screen started (property: `from`: `pill`, the "Comment on the whole
+    /// screen" button, or `voiceover`, the same button with VoiceOver on).
+    case wholeScreenStarted
+    /// A comment on the whole screen was sent (the server took it).
+    case wholeScreenSent
+    /// The full emoji picker opened from the quick reactions' + (property: `target`: `feedback`,
+    /// `reply` or `team_reply`, as on `reactionAdded`; in pintiv's usage counts as `on`).
+    case emojiPickerOpened
+    /// A search in the full emoji picker settled (half a second without typing, or the picker
+    /// closed) (property: `count`, the emoji it found). Never what was typed.
+    case emojiSearched
 
     init?(_ event: NetworkEvent) {
         switch event {
@@ -1013,6 +1119,7 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// `pinsShown`: the pins shown. `pinsFiltersApplied`: the filters that differ from their
     /// defaults (the running version, all time, every status and type), with Show: Mine as one,
     /// as the filter button's badge shows. `similarShown`: the similar items shown.
+    /// `emojiSearched`: the emoji a search in the full emoji picker found (never the text).
     public let count: Int?
     /// `pinsShown`: pins placed on what they point at.
     public let anchored: Int?
@@ -1062,9 +1169,13 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// `commentSent`: the person gets updates (signed in, or covered by the app's identity with
     /// Updates left on).
     public let updates: Bool?
-    /// `reactionAdded` and `reactionRemoved`: the reaction (`thumbs_up`, `eyes`, `heart`, `tada`
-    /// or `joy`).
+    /// `reactionAdded` and `reactionRemoved`: the reaction: its key for the five older ones
+    /// (`thumbs_up`, `eyes`, `heart`, `tada` or `joy`), else the emoji itself (🔥, 👏, …).
     public let emoji: String?
+    /// `screenshotTurnedOff`: `preview`. `wholeScreenStarted`: `pill` or `voiceover`.
+    /// `reactionAdded`: `long_press` when it came from a long press's quick reactions; from the
+    /// full emoji picker (the quick reactions' +), `frequent` (Frequently used), `search` (search
+    /// results) or `picker` (a category).
     /// `threadOpened`: `pin_mode`. `feedbackArchived`: `menu`. `feedbackRestored`: `toast` or
     /// `my_feedback`. `pinUpvoted` and `pinUnupvoted`: `box` (the thread's upvote box) or `picker`
     /// (👍 in its reactions).
@@ -1080,8 +1191,8 @@ public struct PintivEventProperties: Sendable, Equatable {
     public let filters: [String]?
     /// `updatesToggled`: whether update emails are now on for the feedback being written.
     public let on: Bool?
-    /// `reactionAdded` and `reactionRemoved`: what was reacted to: `feedback`, `reply` or
-    /// `team_reply`. In pintiv's usage counts as `on`.
+    /// `reactionAdded`, `reactionRemoved` and `emojiPickerOpened`: what was (or is being) reacted
+    /// to: `feedback`, `reply` or `team_reply`. In pintiv's usage counts as `on`.
     public let target: String?
     /// `placement_named`, on the open's events (`opened`, `chooserShown` and `pickScreenShown`):
     /// whether the open came from `Pintiv.feedback(from:placement:)` with a valid placement name.
@@ -1089,6 +1200,8 @@ public struct PintivEventProperties: Sendable, Equatable {
     public let placementNamed: Bool?
     /// `sandboxSampleOpened`: which sandbox sample opened (1 to 3).
     public let sample: Int?
+    /// `clusterExpanded`: the pins in the bubble that spread out.
+    public let size: Int?
 
     /// No properties.
     public static let none = PintivEventProperties()
@@ -1099,7 +1212,8 @@ public struct PintivEventProperties: Sendable, Equatable {
          reason: String? = nil, charsBucket: String? = nil, screenshot: String? = nil, imagesCount: Int? = nil,
          drew: Bool? = nil, updates: Bool? = nil, emoji: String? = nil, from: String? = nil,
          source: String? = nil, via: String? = nil, placementNamed: Bool? = nil, on: Bool? = nil,
-         filters: [String]? = nil, target: String? = nil, sample: Int? = nil) {
+         filters: [String]? = nil, target: String? = nil, sample: Int? = nil, size: Int? = nil) {
+        self.size = size
         self.target = target
         self.on = on
         self.filters = filters

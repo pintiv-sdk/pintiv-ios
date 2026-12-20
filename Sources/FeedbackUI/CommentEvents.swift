@@ -41,6 +41,19 @@ enum ReactionEventTarget: String, Equatable, Sendable {
     }
 }
 
+/// Where a reaction was picked, for `reactionAdded`'s `from` (nil: a chip or the smiley's picker,
+/// as before). The full picker's three are the web's (`REACTION_SOURCES`).
+enum ReactionFrom: String, Equatable, Sendable {
+    /// The long-press bar's quick reactions.
+    case longPress = "long_press"
+    /// The full picker (the bar's +): a category's grid.
+    case picker
+    /// The full picker's Frequently used.
+    case frequent
+    /// The full picker's search results.
+    case search
+}
+
 /// Where an archive or a restore came from, for `feedbackArchived`'s and `feedbackRestored`'s
 /// `from`.
 enum FeedbackArchiveFrom: String, Equatable, Sendable {
@@ -155,10 +168,23 @@ enum CommentEvents {
     // MARK: Threads and reactions
 
     /// A reaction the server took (`on`: added), on `target`. Never the feedback's upvote (its
-    /// box or 👍 in its reactions): that is `pinUpvoted`/`pinUnupvoted`.
-    static func reaction(_ key: PinReactionKey, on: Bool, target: ReactionEventTarget) {
+    /// box or 👍 in its reactions): that is `pinUpvoted`/`pinUnupvoted`. `emoji` is the old key
+    /// for the five (`thumbs_up`, …) and the emoji itself for any other (pintiv's usage counts
+    /// take both: `UsageEventSpec.Kind.emoji`). `from` goes on an added one only.
+    static func reaction(_ key: PinReactionKey, on: Bool, target: ReactionEventTarget, from: ReactionFrom? = nil) {
         PintivStore.shared.emit(on ? .reactionAdded : .reactionRemoved,
-                                properties: PintivEventProperties(emoji: key.rawValue, target: target.rawValue))
+                                properties: PintivEventProperties(emoji: key.rawValue, from: on ? from?.rawValue : nil,
+                                                                  target: target.rawValue))
+    }
+
+    /// The full emoji picker opened, for a reaction on `target`.
+    static func emojiPickerOpened(target: ReactionEventTarget) {
+        PintivStore.shared.emit(.emojiPickerOpened, properties: PintivEventProperties(target: target.rawValue))
+    }
+
+    /// A search in the full emoji picker settled with `count` emoji found (never the text).
+    static func emojiSearched(count: Int) {
+        PintivStore.shared.emit(.emojiSearched, properties: PintivEventProperties(count: max(0, count)))
     }
 
     static func threadOpened(from: ThreadOpenedFrom) {

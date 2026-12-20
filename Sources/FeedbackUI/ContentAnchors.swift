@@ -7,7 +7,10 @@ import UIKit
 /// element is in (its `/` written as `.`; `_` for none) and the wrapper's key or identifier (an
 /// AnchorPath: a web element's ids, test ids, stable classes and tags, a widget's key), never text.
 /// Placed again from the last answer of the wrapper's view (the screenshot's, asked when feedback
-/// opens).
+/// opens). An anchor that scrolls (Flutter sends its scrolling ancestor's offset) also records it,
+/// with the container `content:<route>/scroll:/<axis>`: when the anchor is in no answer any more (a
+/// lazy list let its row go), the pin moves by how far that container scrolled since, as a native
+/// list's pin does (`PinPlacer`'s step 3).
 enum ContentAnchoring {
     static let prefix = "content:"
     /// The longest route segment (the spec's AnchorPath segment: 64 characters).
@@ -39,20 +42,127 @@ enum ContentAnchoring {
     private static func anchor(at point: CGPoint, in view: UIView, answer: PintivContentAnswer,
                                window: UIWindow) -> PinAnchor? {
         let local = view.convert(point, from: window)
-        var best: (target: String, rect: CGRect, area: CGFloat)?
+        var best: (target: String, rect: CGRect, area: CGFloat, anchor: PintivContentAnchor)?
         for candidate in answer.anchors where candidate.visible {
             guard let rect = candidate.box.rect, rect.width > 0, rect.height > 0, rect.contains(local),
                   let target = target(route: candidate.route, id: candidate.id, source: candidate.source) else { continue }
             let area = rect.width * rect.height
-            if best == nil || area < (best?.area ?? .infinity) { best = (target, rect, area) }
+            if best == nil || area < (best?.area ?? .infinity) { best = (target, rect, area, candidate) }
         }
         guard let best else { return nil }
         let frame = view.convert(best.rect, to: window)
         let offset = PinAnchorMath.offset(of: point, in: frame)
-        let anchor = PinAnchor(target: best.target, offsetX: offset.x, offsetY: offset.y, scroll: nil)
-        guard PinAnchorMath.encodedBytes(anchor) <= PinAnchor.maxEncodedBytes,
-              best.target.unicodeScalars.count <= PinAnchorMath.maxTargetLength else { return nil }
-        return anchor
+        let anchor = PinAnchor(target: best.target, offsetX: offset.x, offsetY: offset.y,
+                               scroll: scroll(of: best.anchor, viewSize: view.bounds.size))
+        // Within 1 KB: without its scroll when only that is too much; nil when the target alone is.
+        guard let fitted = PinAnchorMath.fitted(anchor), fitted.target == best.target else { return nil }
+        return fitted
+    }
+
+    // MARK: Scrolled content
+
+    /// The source a content scroll container is named with (`content:<route>/scroll:/<axis>`): never
+    /// one a wrapper sends (Flutter's are `key` and `semantics`), so it can't be an anchor's target.
+    static let scrollSource = "scroll"
+    /// The spec's largest scroll offset and content side (`PinAnchor.scroll`).
+    static let maxScrollValue = 10_000_000.0
+
+    /// The scroll container of the anchors in `route` that scroll along `axis` (`vertical` or
+    /// `horizontal`): `content:<route>/scroll:/<axis>`. Nil for another axis or none.
+    static func scrollContainer(route: String?, axis: String?) -> String? {
+        guard let axis, axis == "vertical" || axis == "horizontal" else { return nil }
+        return target(route: route, id: axis, source: scrollSource)
+    }
+
+    /// The offset along `axis` as a point (the other side 0), kept within the spec's 0 to 10,000,000
+    /// (an overscroll's negative offset as 0). Nil for a number that isn't finite or another axis.
+    static func scrollPoint(_ offset: Double?, axis: String?) -> CGPoint? {
+        guard let offset, offset.isFinite, axis == "vertical" || axis == "horizontal" else { return nil }
+        let value = CGFloat(min(max(offset, 0), maxScrollValue))
+        return axis == "vertical" ? CGPoint(x: 0, y: value) : CGPoint(x: value, y: 0)
+    }
+
+    /// A pin's `scroll` from the anchor it was dropped on: its scrolling ancestor's
+    /// offset, so the pin keeps its place by that offset once a lazy list has let the anchor's row go
+    /// (the row is then in no answer). The content size isn't in the answer: the view's size stands
+    /// in for it (the scale the team's views read offsets in; a vertical list is as wide as its view).
+    /// Nil when the anchor doesn't scroll, or the view has no size.
+    static func scroll(of anchor: PintivContentAnchor, viewSize: CGSize) -> PinAnchor.Scroll? {
+        guard let container = scrollContainer(route: anchor.route, axis: anchor.scrollAxis),
+              let point = scrollPoint(anchor.scrollOffset, axis: anchor.scrollAxis),
+              viewSize.width.isFinite, viewSize.height.isFinite, viewSize.width > 0, viewSize.height > 0 else { return nil }
+        return PinAnchor.Scroll(container: container, offsetX: Double(point.x), offsetY: Double(point.y),
+                                contentWidth: min(Double(viewSize.width), maxScrollValue),
+                                contentHeight: min(Double(viewSize.height), maxScrollValue))
+    }
+
+    /// A content scroll container now: its view, its offset (as `scrollPoint`) and the stems of the
+    /// anchors in it (`stem`).
+    struct ScrollLocated {
+        weak var view: UIView?
+        let offset: CGPoint
+        var stems: Set<String> = []
+    }
+
+    /// A target's last level without its trailing digits (`row-20` is `row-`): a list's rows share
+    /// it. A pin is placed by a container's offset only when an anchor of the same stem is in it now,
+    /// so another list on the same route and axis (another tab's) never moves it.
+    static func stem(of target: String) -> String {
+        let last = target.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? target
+        return String(String.UnicodeScalarView(last.unicodeScalars.reversed().drop { ("0"..."9").contains($0) }.reversed()))
+    }
+
+    /// Every content scroll container of the last answers of the wrapper views in `window`, with its
+    /// offset now. A container whose anchors disagree (two lists on one route and axis, scrolled
+    /// apart, or in two views) is left out: which one the pin was in can't be told, so the pin goes by
+    /// its screenshot position, as before.
+    @MainActor
+    @_optimize(size)
+    static func scrollIndex(in window: UIWindow, answers: PintivContentAnswers) -> [String: ScrollLocated] {
+        var index: [String: ScrollLocated] = [:]
+        var ambiguous: Set<String> = []
+        for (view, answer) in answers.validEntries() where view.window === window {
+            for candidate in answer.anchors {
+                guard let container = scrollContainer(route: candidate.route, axis: candidate.scrollAxis),
+                      !ambiguous.contains(container),
+                      let point = scrollPoint(candidate.scrollOffset, axis: candidate.scrollAxis),
+                      let target = target(route: candidate.route, id: candidate.id, source: candidate.source) else { continue }
+                if let kept = index[container] {
+                    if kept.view !== view || abs(kept.offset.x - point.x) > 0.5 || abs(kept.offset.y - point.y) > 0.5 {
+                        index[container] = nil
+                        ambiguous.insert(container)
+                    } else {
+                        index[container]?.stems.insert(stem(of: target))
+                    }
+                } else {
+                    index[container] = ScrollLocated(view: view, offset: point, stems: [stem(of: target)])
+                }
+            }
+        }
+        return index
+    }
+
+    /// Where a `content:` scroll container is now, for a pin on `target`: its offset and where its
+    /// view can be seen (window points). Nil when no anchor of the last answers scrolls in it, it's
+    /// ambiguous, or none of its anchors has the target's stem (another list).
+    @MainActor
+    @_optimize(size)
+    static func locateScroll(_ container: String, for target: String, in window: UIWindow, resolver: PinTargetResolver,
+                             answers: PintivContentAnswers? = nil) -> (offset: CGPoint, visible: CGRect)? {
+        guard container.hasPrefix(prefix) else { return nil }
+        let index: [String: ScrollLocated]
+        if let answers {
+            index = scrollIndex(in: window, answers: answers)
+        } else if let kept = resolver.contentScrolls {
+            index = kept
+        } else {
+            index = scrollIndex(in: window, answers: PintivContentHook.lastAnswers)
+            resolver.contentScrolls = index
+        }
+        guard let found = index[container], found.stems.contains(stem(of: target)), let view = found.view,
+              view.window === window else { return nil }
+        let visible = resolver.visibleArea(from: view).intersection(view.convert(view.bounds, to: window))
+        return (found.offset, visible.isNull ? .zero : visible)
     }
 
     /// A target's view and rect (in the view), from the last answers: built once per placement pass.

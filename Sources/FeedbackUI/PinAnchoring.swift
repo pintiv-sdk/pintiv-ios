@@ -82,9 +82,9 @@ enum PinPlacer {
     ///
     /// In order: (1) the target found and on screen: at its frame plus the offset; (2) the
     /// target found (or its row, by index path) but off screen: an edge marker; (3) the scroll
-    /// container found: the screenshot position moved by how far it scrolled since (an edge
-    /// marker when that is off screen); (4) the screenshot position. The window's views are
-    /// indexed once per call, so 200 pins cost one walk.
+    /// container found (a scroll view, or a wrapper's `content:` one): the screenshot position moved
+    /// by how far it scrolled since (an edge marker when that is off screen); (4) the screenshot
+    /// position. The window's views are indexed once per call, so 200 pins cost one walk.
     @MainActor
     static func place(_ pins: [PinSummary], in window: UIWindow?) -> [String: PinPlacement] {
         var result: [String: PinPlacement] = [:]
@@ -118,14 +118,22 @@ enum PinPlacer {
             let point = PinAnchorMath.point(in: location.frame, offsetX: anchor.offsetX, offsetY: anchor.offsetY)
             return PinAnchorMath.classify(point, visible: location.visible, windowSize: size, onScreen: .anchored)
         }
-        // 3: the scroll container, by how far it scrolled since the drop.
-        if let scroll = anchor.scroll, let scrollView = resolver.scrollView(scroll.container) {
-            let recorded = CGPoint(x: screen.x * size.width, y: screen.y * size.height)
-            let point = PinAnchorMath.scrolled(recorded,
-                                               recordedOffset: CGPoint(x: scroll.offsetX, y: scroll.offsetY),
-                                               currentOffset: scrollView.contentOffset)
-            let visible = resolver.visibleArea(from: scrollView)
-            return PinAnchorMath.classify(point, visible: visible, windowSize: size, onScreen: .byScroll)
+        // 3: the scroll container, by how far it scrolled since the drop: a scroll view, or a wrapper's
+        // scrolled content (`content:`, from its last answer: a lazy list's row it let go).
+        if let scroll = anchor.scroll {
+            let now: (offset: CGPoint, visible: CGRect)?
+            if scroll.container.hasPrefix(ContentAnchoring.prefix) {
+                now = resolver.locateContentScroll(scroll.container, for: anchor.target)
+            } else {
+                now = resolver.scrollView(scroll.container).map { ($0.contentOffset, resolver.visibleArea(from: $0)) }
+            }
+            if let now {
+                let recorded = CGPoint(x: screen.x * size.width, y: screen.y * size.height)
+                let point = PinAnchorMath.scrolled(recorded,
+                                                   recordedOffset: CGPoint(x: scroll.offsetX, y: scroll.offsetY),
+                                                   currentOffset: now.offset)
+                return PinAnchorMath.classify(point, visible: now.visible, windowSize: size, onScreen: .byScroll)
+            }
         }
         // 4.
         return PinPlacement(kind: .byScreen, normalized: screen)
@@ -555,6 +563,8 @@ final class PinTargetResolver {
     private var descendants: [ObjectIdentifier: DescendantIndex] = [:]
     /// The wrappers' `content:` targets in this window, built on the first one asked for (`ContentAnchoring`).
     var contentTargets: [String: ContentAnchoring.Located]?
+    /// The wrappers' `content:` scroll containers in this window, built on the first one asked for.
+    var contentScrolls: [String: ContentAnchoring.ScrollLocated]?
 
     init(window: UIWindow) {
         self.window = window
@@ -579,6 +589,11 @@ final class PinTargetResolver {
             let frame = container.convert(rect, to: window)
             return Location(frame: frame, visible: visibleArea(from: container))
         }
+    }
+
+    /// A wrapper's `content:` scroll container: its offset now and where it can be seen.
+    func locateContentScroll(_ container: String, for target: String) -> (offset: CGPoint, visible: CGRect)? {
+        ContentAnchoring.locateScroll(container, for: target, in: window, resolver: self)
     }
 
     /// The scroll view a scroll anchor's `container` names, when it is in the window and visible.

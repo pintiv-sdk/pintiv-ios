@@ -26,6 +26,16 @@ struct ComposerScreenshot {
     }
 }
 
+/// The screenshot as it was when What's sent turned it off: the masked JPEG the draft held (its
+/// masks painted in) and what went with it. Memory only, while the composer lives.
+struct TurnedOffScreenshot {
+    var screenshot: ComposerScreenshot
+    var jpeg: Data
+    var capture: CaptureMetadata?
+    var annotations: [DrawAnnotation]
+    var drawingMasks: [CGRect]
+}
+
 /// The composer's state: the comment, the type, the screenshot and its review, and sign-in. One
 /// per feedback session; main thread only.
 ///
@@ -33,7 +43,7 @@ struct ComposerScreenshot {
 /// under ⋯. Send hands the draft to the session, which holds it 5 seconds for Undo.
 ///
 /// Similar feedback (as on the web): one line above the field with the top match and its upvote,
-/// once there's a match, from 12 characters. The draft text is asked about only while the line
+/// once there's a match, from 3 words. Its Upvote takes the place of the comment (with Undo). The draft text is asked about only while the line
 /// can show (editing in the dock); Send pauses the lookup and Undo resumes it.
 ///
 /// Every change goes to the in-memory draft at once, so a failed send or the app leaving keeps
@@ -59,6 +69,14 @@ final class ComposerModel: ObservableObject {
     }
     /// The pin, normalized, when there is a screenshot.
     @Published private(set) var pin: CGPoint?
+    /// The comment is about the whole screen ("Comment on the whole screen"): no pin and no
+    /// anchor, sent as `meta.target: screen`. A pin dropped meanwhile makes it a pinned comment.
+    @Published private(set) var wholeScreen = false
+    /// What's sent turned the screenshot off: the draft is text only (as after Remove), and these
+    /// are the masked bytes and what went with them, in memory only, to turn it back on.
+    private var turnedOff: TurnedOffScreenshot?
+    /// What's sent's switch is off (the Screenshot switch reads "No screenshot").
+    @Published private(set) var isScreenshotOff = false
     @Published private(set) var isSignedIn = false
     /// The app's identity covers the person's update emails (the config's `updates`, `via`
     /// `app`): Updates starts on, its popover says where they go, and pintiv's own sign-in never
@@ -89,6 +107,8 @@ final class ComposerModel: ObservableObject {
     /// The config's statuses, for the similar items' status names.
     private let statuses: [PinStatus]
     private var similar: SimilarLookup?
+    /// The similar items as the lookup gave them, before the votes given here are marked.
+    private var serverSimilarItems: [SimilarItem] = []
 
     private(set) var draftId: UUID
     let services: FeedbackServices
@@ -111,12 +131,11 @@ final class ComposerModel: ObservableObject {
         guard !isClosed else { return nil }
         return similarItems.first
     }
-    /// The similar item whose upvote the dock is sending.
-    @Published private(set) var dockUpvotingId: String?
+    /// The similar item whose upvote instead of this comment is being sent (the session sets it).
+    @Published var dockUpvotingId: String?
     /// The votes given from the dock (ID: count), so a list shown again keeps them. Bounded by
     /// the items ever shown (3 per list, `SimilarLookup.maxRemembered` lists).
     private var dockVotes: [String: Int] = [:]
-    private var dockUpvoteTask: Task<Void, Never>?
     /// Up to 3 images, already shrunk and stripped; the draft holds the same.
     @Published private(set) var images: [Data] = []
     /// Small previews of `images`, decoded off the main thread.
@@ -128,6 +147,8 @@ final class ComposerModel: ObservableObject {
     @Published private(set) var canHaveScreenshot = false
     /// The dock's Send: the session holds the draft for Undo, then sends it.
     var onSendRequested: (() -> Void)?
+    /// The similar line's Upvote: the session upvotes that item instead of sending this comment.
+    var onUpvoteInsteadRequested: ((SimilarItem) -> Void)?
     private var previewTask: Task<Void, Never>?
     /// `Pintiv.identify(token:)` named another person (or none), posted on the main thread.
     static let identityChanged = Notification.Name("dev.pintiv.identityChanged")
@@ -211,7 +232,9 @@ final class ComposerModel: ObservableObject {
         self.draftId = draft.id
         self.screenshot = screenshot
         self.type = draft.type
-        if let pin = draft.pin { self.pin = CGPoint(x: pin.x, y: pin.y) }
+        // A kept whole-screen draft comes back about the whole screen (never with a pin).
+        self.wholeScreen = draft.wholeScreen
+        if let pin = draft.pin, !draft.wholeScreen { self.pin = CGPoint(x: pin.x, y: pin.y) }
         // The config is read from memory; nil features: every feature off.
         let setup = services.features?.featuresSetup()
         statuses = setup?.statuses ?? []
@@ -284,10 +307,12 @@ final class ComposerModel: ObservableObject {
         if chosen != nil { PintivStore.shared.emit(.typeChosen) }
     }
 
-    /// The pin moved (or was placed) on the canvas. Removing it drops its anchor too.
+    /// The pin moved (or was placed) on the canvas. Removing it drops its anchor too. A pin on a
+    /// whole-screen comment makes it a pinned comment.
     func setPin(_ position: CGPoint?) {
         pin = position
         if position == nil { anchor = nil }
+        if position != nil, wholeScreen { setWholeScreen(false) }
         // Without the JPEG yet, the pin joins the draft with it (`attachScreenshot`).
         guard screenshot != nil else { return }
         services.sending.updateDraft(id: draftId) { draft in
@@ -359,11 +384,92 @@ final class ComposerModel: ObservableObject {
         removeScreenshot(emit: true)
     }
 
+    // MARK: What's sent and the whole screen
+
+    /// The draft if it is still this composer's.
+    private var liveDraft: Draft? {
+        services.sending.liveDraft().flatMap { $0.id == draftId ? $0 : nil }
+    }
+
+    /// What's sent can open: the screenshot is in the draft (its masks painted), or turned off
+    /// there and still in memory.
+    var canPreviewScreenshot: Bool {
+        !isClosed && ((hasScreenshot && !isPreparingScreenshot) || isScreenshotOff)
+    }
+
+    /// The masked JPEG What's sent shows: the very bytes the draft uploads (its masks painted in),
+    /// or, with the switch off, the ones it would upload turned back on. Nil: nothing to show.
+    func sentScreenshotData() -> Data? {
+        guard canPreviewScreenshot else { return nil }
+        if let turnedOff { return turnedOff.jpeg }
+        return liveDraft?.screenshot
+    }
+
+    /// What's sent's switch. Off: the draft is text only, as after Remove (no screenshot, capture,
+    /// pin, anchor or marks; `commentSent` says `removed`), and `screenshotTurnedOff` is counted;
+    /// pin mode and the pin on screen stay. On: all of it comes back from memory (the pin where it
+    /// is now). False when nothing changed.
+    @discardableResult
+    func setScreenshotSent(_ on: Bool) -> Bool {
+        guard !isClosed else { return false }
+        if on {
+            guard let stash = turnedOff else { return false }
+            turnedOff = nil
+            isScreenshotOff = false
+            screenshot = stash.screenshot
+            drawingMasks = stash.drawingMasks
+            let position = wholeScreen ? nil : pin
+            let anchor = position == nil ? nil : self.anchor
+            services.sending.updateDraft(id: draftId) { draft in
+                draft.screenshot = stash.jpeg
+                draft.capture = stash.capture
+                draft.pin = position.map { DraftPin(x: Double($0.x), y: Double($0.y)) }
+                draft.anchor = anchor
+                draft.annotations = stash.annotations
+            }
+            return true
+        }
+        guard let current = screenshot, !isPreparingScreenshot, let draft = liveDraft, let jpeg = draft.screenshot
+        else { return false }
+        turnedOff = TurnedOffScreenshot(screenshot: current, jpeg: jpeg, capture: draft.capture,
+                                        annotations: draft.annotations, drawingMasks: drawingMasks)
+        isScreenshotOff = true
+        screenshot = nil
+        drawingMasks = []
+        services.sending.updateDraft(id: draftId) { draft in
+            draft.screenshot = nil
+            draft.capture = nil
+            draft.pin = nil
+            draft.anchor = nil
+            draft.annotations = []
+        }
+        AnswersEvents.screenshotTurnedOffFromPreview()
+        return true
+    }
+
+    /// "Comment on the whole screen" (on), or a pin dropped on it (off). On: no pin and no
+    /// anchor; the draft is sent as `meta.target: screen`.
+    func setWholeScreen(_ on: Bool) {
+        guard !isClosed else { return }
+        wholeScreen = on
+        if on {
+            pin = nil
+            anchor = nil
+        }
+        services.sending.updateDraft(id: draftId) { draft in
+            draft.wholeScreen = on
+            if on {
+                draft.pin = nil
+                draft.anchor = nil
+            }
+        }
+    }
+
     /// The masked JPEG finished encoding after the composer opened (the pin was placed while it
     /// was still being encoded): it joins the draft now. With hidden areas from the drawing, the
     /// draft gets it only once they are painted in (Send waits for it meanwhile).
     func attachScreenshot(_ attached: ComposerScreenshot, capture: CaptureMetadata?) {
-        guard screenshot == nil, !hasSent else { return }
+        guard screenshot == nil, !hasSent, turnedOff == nil else { return }
         screenshot = attached
         let masks = drawingMasks
         let data: Data? = masks.isEmpty ? attached.baseJPEG : nil
@@ -420,6 +526,9 @@ final class ComposerModel: ObservableObject {
             pin = nil
             anchor = nil
             drawingMasks = []
+            // Turned off in What's sent: it can't come back any more.
+            turnedOff = nil
+            isScreenshotOff = false
             return
         }
         paintTask?.cancel()
@@ -600,6 +709,8 @@ final class ComposerModel: ObservableObject {
     }
 
     private func showSimilar(_ items: [SimilarItem]) {
+        // As the server sent them: a vote taken back (Undo) shows the item as it was.
+        serverSimilarItems = items
         guard !dockVotes.isEmpty else {
             similarItems = items
             return
@@ -619,38 +730,38 @@ final class ComposerModel: ObservableObject {
         return statuses.first { $0.id == id }?.name
     }
 
-    /// A similar item's upvote (as on the web): adds the person's vote (`PUT …/upvote`) and shows
-    /// the line as upvoted with the new count. The dock stays open and the comment stays as
-    /// written (Send still sends it). A failure stays quiet; an item already upvoted isn't sent
-    /// again.
+    /// The dock's Upvote on the similar line ("Sounds like…"): the person's vote
+    /// goes to that item instead of this comment. The session takes it from here: the comment and
+    /// its pin are dropped, and "Upvoted instead. Your text wasn't sent." shows with Undo for 5
+    /// seconds. An item already upvoted, or a line from another project, does nothing.
     func upvoteSimilar(_ id: String) {
-        guard let client = services.features, dockUpvotingId == nil, !isClosed,
+        guard services.features != nil, dockUpvotingId == nil, !isClosed,
               let item = similarItems.first(where: { $0.id == id }), !item.upvoted,
               similar?.isStillInScope() == true else { return }
-        dockUpvotingId = id
-        dockUpvoteTask = Task { [weak self] in
-            let result = await client.setUpvote(feedbackId: id, on: true)
-            guard !Task.isCancelled else { return }
-            self?.finishDockUpvote(id, result)
-        }
+        showsUpdatesPopover = false
+        // Held for Undo: the line can't show, so nothing more is asked (Undo resumes it).
+        similar?.pause()
+        onUpvoteInsteadRequested?(item)
     }
 
-    private func finishDockUpvote(_ id: String, _ result: Result<UpvoteState, APIFailure>) {
-        dockUpvoteTask = nil
-        dockUpvotingId = nil
+    /// The upvote instead of this comment was taken back (Undo, or it failed): the item shows as
+    /// it was.
+    func upvoteInsteadUndone() {
         guard !isClosed else { return }
-        guard case .success(let state) = result, state.upvoted else {
-            PintivUILog.debug("similar upvote failed")
-            return
+        showSimilar(serverSimilarItems)
+    }
+
+    /// The upvote instead of this comment went through: the item keeps the vote's mark if the
+    /// comment comes back (Undo then takes the vote back, and clears it).
+    func noteUpvoteInstead(_ id: String, upvotes: Int?) {
+        guard !isClosed else { return }
+        if let upvotes {
+            if dockVotes.count >= SimilarLookup.maxRemembered * SimilarItem.maxItems { dockVotes = [:] }
+            dockVotes[id] = max(0, upvotes)
+        } else {
+            dockVotes[id] = nil
         }
-        // Another project's item never takes a vote's mark.
-        guard similar?.isStillInScope() == true else { return }
-        if dockVotes.count >= SimilarLookup.maxRemembered * SimilarItem.maxItems { dockVotes = [:] }
-        dockVotes[id] = max(0, state.upvotes)
-        showSimilar(similarItems)
-        SimilarEvents.emit(.upvoted)
-        Haptics.similarUpvoted()
-        PintivAccessibility.announce(SimilarStrings.upvotedAnnouncement)
+        showSimilar(serverSimilarItems)
     }
 
     /// The session closed (any way): tasks stop and late results are dropped. A send already
@@ -660,6 +771,7 @@ final class ComposerModel: ObservableObject {
         isClosed = true
         // The images go at once (a kept draft's JPEG stays in the draft, in memory).
         screenshot = nil
+        turnedOff = nil
         paintTask?.cancel()
         paintTask = nil
         previewTask?.cancel()
@@ -668,8 +780,6 @@ final class ComposerModel: ObservableObject {
         showsUpdatesPopover = false
         signIn?.cancel()
         similar?.stop()
-        dockUpvoteTask?.cancel()
-        dockUpvoteTask = nil
         dockUpvotingId = nil
     }
 }

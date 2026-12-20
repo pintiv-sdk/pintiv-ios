@@ -11,8 +11,8 @@ import UIKit
 // answered, the SDK asks each registered view on screen for its layout, asynchronously, and waits a short, bounded time (`PintivContentHook.timeout`):
 // the main thread stays free while the wrapper answers (a Flutter or JavaScript answer may need the
 // main thread itself). The answer gives, in the view's logical pixels (points) from its top-left
-// corner, the masks (`app`: what the app marked private; `secure`: password, one-time-code and card
-// fields) and the anchors a pin can point at (a key or identifier and its route, never text). It is
+// corner, the masks (`app`: what the app marked private; `card`: card fields; `secure`: password and
+// one-time-code fields) and the anchors a pin can point at (a key or identifier and its route, never text). It is
 // the shape of the Flutter SDK's layout answer (`PintivLayoutAnswer`), so each wrapper
 // passes its answer through as it is.
 //
@@ -38,19 +38,23 @@ public struct PintivContentBox: Sendable {
         self.height = height
     }
 
-    /// The box as a rect, or nil when a number isn't finite or a side is negative.
-    package var rect: CGRect? {
+    /// The box as a rect, or nil when a number isn't finite or a side is negative. SPI, as the rest of
+    /// the hook: a wrapper's own package (Flutter's Swift Package Manager half) reads it.
+    @_spi(PintivWrapper)
+    public var rect: CGRect? {
         guard left.isFinite, top.isFinite, width.isFinite, height.isFinite, width >= 0, height >= 0 else { return nil }
         return CGRect(x: left, y: top, width: width, height: height)
     }
 }
 
-/// What a mask covers: `app`, what the app marked private (dropped at the "Only passwords and card
-/// details" and "Nothing" levels); `secure`, a password, one-time-code or card field (kept at every
-/// level).
+/// What a mask covers: `app`, what the app marked private (dropped at the "Hide passwords and card
+/// details only" and "Hide nothing" levels); `card`, a card field (dropped at "Hide nothing" only, as a native card
+/// field is); `secure`, a password or one-time-code field, or a field the wrapper can't tell apart
+/// from one (kept at every level). A wrapper that doesn't tell cards apart sends them as `secure`.
 @_spi(PintivWrapper)
 public enum PintivContentMaskKind: String, Sendable {
     case app
+    case card
     case secure
 }
 
@@ -78,7 +82,8 @@ public struct PintivContentAnchor: Sendable {
     /// A kind other than nil or `key` goes into the pin's target, so two kinds of the same id stay apart.
     public var source: String?
     /// The nearest scrolling ancestor's offset (logical pixels) and its axis (`vertical` or
-    /// `horizontal`), when it scrolls. Kept with the answer; not used for placement yet.
+    /// `horizontal`), when it scrolls. A pin dropped on the anchor records it, and is placed by it
+    /// once the anchor is in no answer (a lazy list let its row go).
     public var scrollOffset: Double?
     public var scrollAxis: String?
 
@@ -174,6 +179,10 @@ public enum PintivContentHook {
     struct Entry {
         weak var view: UIView?
         weak var provider: PintivContentProvider?
+        /// Finds the provider's view again at each capture, for a wrapper whose view may come later or
+        /// change (Flutter's engine gets its view controller after its plugins register): nil for a
+        /// view registered as it is.
+        var finder: (@MainActor () -> UIView?)?
     }
 
     static var entries: [Entry] = []
@@ -182,9 +191,33 @@ public enum PintivContentHook {
     @_optimize(size)
     public static func register(_ provider: PintivContentProvider, for view: UIView) {
         PNTVPerformGuarded {
-            entries.removeAll { $0.view == nil || $0.provider == nil || $0.view === view }
+            entries.removeAll { ($0.view == nil && $0.finder == nil) || $0.provider == nil || ($0.view === view && $0.finder == nil) }
             entries.append(Entry(view: view, provider: provider))
             if entries.count > maxViews { entries.removeFirst(entries.count - maxViews) }
+        }
+    }
+
+    /// Registers `provider` for whatever view `finder` returns at each capture (none: nothing is asked),
+    /// replacing any earlier registration of the same provider. For a wrapper whose view can come after
+    /// it registers, or change, so a view is never left out of the hook (and captured unmasked) because
+    /// it came late. Safe to call again.
+    @_optimize(size)
+    public static func register(_ provider: PintivContentProvider, finder: @escaping @MainActor () -> UIView?) {
+        PNTVPerformGuarded {
+            entries.removeAll { $0.provider == nil || $0.provider === provider || ($0.view == nil && $0.finder == nil) }
+            entries.append(Entry(view: nil, provider: provider, finder: finder))
+            if entries.count > maxViews { entries.removeFirst(entries.count - maxViews) }
+        }
+    }
+
+    /// Points each finder's entry at its view now (nil when there is none).
+    @_optimize(size)
+    static func refreshFinders() {
+        for index in entries.indices {
+            guard let finder = entries[index].finder else { continue }
+            var found: UIView?
+            _ = PNTVPerformGuarded { found = finder() }
+            entries[index].view = found
         }
     }
 
@@ -192,7 +225,15 @@ public enum PintivContentHook {
     @_optimize(size)
     public static func unregister(_ view: UIView) {
         PNTVPerformGuarded {
-            entries.removeAll { $0.view == nil || $0.view === view }
+            entries.removeAll { ($0.view == nil && $0.finder == nil) || ($0.view === view && $0.finder == nil) }
+        }
+    }
+
+    /// Removes `provider`'s registrations, by view or by finder.
+    @_optimize(size)
+    public static func unregister(provider: PintivContentProvider) {
+        PNTVPerformGuarded {
+            entries.removeAll { $0.provider == nil || $0.provider === provider }
         }
     }
 
@@ -205,6 +246,7 @@ public enum PintivContentHook {
     /// The registered views in `windows`, in registration order.
     @_optimize(size)
     static func registeredViews(in windows: [UIWindow]) -> [UIView] {
+        refreshFinders()
         var views: [UIView] = []
         for entry in entries {
             guard let view = entry.view, entry.provider != nil, let window = view.window,
@@ -378,12 +420,22 @@ enum ContentAnswerCheck {
     }
 
     /// The masks to paint at `hiding`, as rects in the view's coordinates, padded: `secure` ones at
-    /// every level, `app` ones at `standard` only.
+    /// every level, `card` ones at every level but `none`, `app` ones at `standard` only.
     @_optimize(size)
     static func maskRects(_ answer: PintivContentAnswer, hiding: ScreenshotHiding) -> [CGRect] {
         answer.masks.compactMap { mask in
-            guard mask.kind == .secure || hiding == .standard, let rect = mask.box.rect else { return nil }
+            guard isPainted(mask.kind, hiding: hiding), let rect = mask.box.rect else { return nil }
             return rect.insetBy(dx: -PintivContentHook.padding, dy: -PintivContentHook.padding)
+        }
+    }
+
+    /// Whether a mask of `kind` is painted at `hiding`.
+    @_optimize(size)
+    static func isPainted(_ kind: PintivContentMaskKind, hiding: ScreenshotHiding) -> Bool {
+        switch kind {
+        case .secure: return true
+        case .card: return hiding != .none
+        case .app: return hiding == .standard
         }
     }
 }

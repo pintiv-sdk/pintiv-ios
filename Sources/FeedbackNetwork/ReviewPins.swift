@@ -3,14 +3,17 @@ import Foundation
 // App Review on the phone (the code name stays `buildReview`): in a tester
 // build with App Review on, pin mode also shows the team's review pins set to Team and testers
 // (`GET /v1/sdk/review-build/pins`), and testers reply on them through the
-// existing replies route. Network side only: the models, their lenient bounded parsing, the two
-// requests and what pin mode reads from the cached config. Logs carry the route and status only,
+// existing replies route. The team answers on a pin too: its replies come in
+// order with the testers' (`author` `team`, with `teamByline`), and the pin and each reply carry
+// their reactions, which testers change through the thread reaction routes with the pin's ID.
+// Network side only: the models, their lenient bounded parsing, the requests and what pin mode
+// reads from the cached config. Logs carry the route and status only,
 // never a comment, a name or a screen.
 
 /// The team member who left a review pin, as testers see them (`SdkTeamByline`): their first name
 /// and last name's initial ("Alex K."), and their initials for the avatar ("AK"); "The team" ("T")
 /// when the server has no name to show. Never a full name, an email or an ID.
-package struct ReviewPinByline: Sendable {
+package struct ReviewPinByline: Sendable, Equatable {
     package var name: String
     package var initials: String
 
@@ -43,7 +46,12 @@ package struct ReviewPin: Sendable {
     package var createdAt: Date?
     /// Every reply on the pin; `replies` holds the newest 20 at most, oldest first.
     package var replyCount: Int
+    /// The testers' replies and the team's (`author` `team`, with `teamByline`), in order.
     package var replies: [PinReply]
+    /// The pin's own reactions, all five in the spec's order (empty when it has none): testers'
+    /// and the team's counts, with whether the caller gave each. No upvote: 👍 is an ordinary
+    /// reaction on a review pin.
+    package var reactions: [PinReaction]
 
     /// The spec's caps.
     package static let maxPins = 500
@@ -55,7 +63,7 @@ package struct ReviewPin: Sendable {
     package static let maxResponseBytes = HTTPTransport.largestResponseBytes
 
     package init(id: String, x: Double, y: Double, byline: ReviewPinByline, comment: String, createdAt: Date? = nil,
-                 replyCount: Int = 0, replies: [PinReply] = []) {
+                 replyCount: Int = 0, replies: [PinReply] = [], reactions: [PinReaction] = []) {
         self.id = id
         self.x = x
         self.y = y
@@ -64,6 +72,7 @@ package struct ReviewPin: Sendable {
         self.createdAt = createdAt
         self.replyCount = replyCount
         self.replies = replies
+        self.reactions = reactions
     }
 }
 
@@ -131,7 +140,8 @@ extension ReviewPin {
         let kept = Array(replies.suffix(maxReplies))
         let count = PinsJSON.integer(object["replyCount"], in: 0...PinSummary.maxCount) ?? kept.count
         return ReviewPin(id: id, x: x, y: y, byline: byline, comment: comment, createdAt: PinsJSON.date(object["createdAt"]),
-                         replyCount: max(count, kept.count), replies: kept)
+                         replyCount: max(count, kept.count), replies: kept,
+                         reactions: PinReaction.parseList(object["reactions"]))
     }
 
     /// `GET /v1/sdk/review-build/pins`'s answer (`SdkReviewBuildTeamPins`): nil unless it is an
@@ -181,6 +191,19 @@ extension APIRequests {
         request.headers.merge(reviewBuildHeaders(app)) { base, _ in base }
         return request
     }
+
+    /// `PUT` (on) or `DELETE` (off) a reaction on a review pin (`replyId` nil:
+    /// `/v1/sdk/feedback/{id}/reactions/{reaction}`) or on one of its replies
+    /// (`.../replies/{replyId}/reactions/{reaction}`), with the build's headers, which the server
+    /// matches as for a reply. The ordinary routes' requests; nil for a bad ID.
+    package static func reviewPinReaction(_ credentials: RequestCredentials, pinId: String, replyId: String?,
+                                          reaction: PinReactionKey, on: Bool, app: AppBuild) -> APIRequest? {
+        let built = replyId.map { replyReaction(credentials, feedbackId: pinId, replyId: $0, reaction: reaction, on: on) }
+            ?? self.reaction(credentials, feedbackId: pinId, reaction: reaction, on: on)
+        guard var request = built else { return nil }
+        request.headers.merge(reviewBuildHeaders(app)) { base, _ in base }
+        return request
+    }
 }
 
 // MARK: The network
@@ -208,5 +231,16 @@ extension PintivNetwork {
         resetMarker.markSet()
         return await sendPinsRequest({ APIRequests.reviewPinReply($0, pinId: pinId, text: text, app: app) },
                                      expecting: 201) { PinReply.parse(json: $0.body) }
+    }
+
+    /// A tester's reaction on a review pin (`replyId` nil) or on one of its replies: the
+    /// comment's reactions after the change. A review pin answers the ordinary list (by emoji;
+    /// empty when none is left, and no votes), so both are read as a reply's answer.
+    package func setReviewPinReaction(pinId: String, replyId: String?, reaction: PinReactionKey, on: Bool,
+                                      app: AppBuild) async -> Result<ReplyReactionState, APIFailure> {
+        resetMarker.markSet()
+        return await sendPinsRequest({ APIRequests.reviewPinReaction($0, pinId: pinId, replyId: replyId,
+                                                                     reaction: reaction, on: on, app: app) },
+                                     expecting: 200) { ReplyReactionState.parse($0.body) }
     }
 }

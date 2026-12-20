@@ -348,6 +348,10 @@ final class OutboxCoordinator: ObservableObject {
         installTriggers()
         PintivUILog.debug("outbox: looking for saved reports")
         flush()
+        // A comment kept 24 hours ("Continue your comment?") goes from the disk once it is older,
+        // even if feedback never opens again. Off the main thread, with the same look.
+        let network = self.network()
+        Task.detached(priority: .utility) { network.pruneExpiredDraft() }
         // "Where people get stuck" starts (or sends its finished days) with the same look.
         PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.gateLooked() }
         return true
@@ -749,6 +753,7 @@ enum OutboxEvents {
             case .saved: OutboxCoordinator.shared.savedInBackground()
             case .flushed: break
             case .sent, .discarded, .expired: OutboxCoordinator.shared.changed()
+            case .wholeScreenSent: break
             }
         }
     }
@@ -765,6 +770,9 @@ enum OutboxEvents {
             // One per report, as the other three events are.
             return Array(repeating: (.savedReportExpired, PintivEventProperties(reason: reason.rawValue)),
                          count: max(0, min(count, OutboxStore.maxItems * 10)))
+        case .wholeScreenSent:
+            // A comment on the whole screen, saved on the device and now taken by the server.
+            return [(.wholeScreenSent, .none)]
         case .flushed:
             return []
         }

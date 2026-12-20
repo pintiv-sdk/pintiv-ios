@@ -33,6 +33,10 @@ import UIKit
 /// one-time-code inputs as above too. With no usable answer (none, late, incomplete, unsettled, a
 /// size that isn't the view's) or while the view is moving, the whole view is covered. A view the
 /// app marked `pintivMasked = true` is covered whole at `standard` as before.
+///
+/// A mask for a view an opaque presented sheet certainly hides (`SheetCover`: drawn behind it and
+/// wholly inside its opaque part, the sheet settled) is left out, so the screen under a sheet
+/// never paints its masks over the sheet. A view only partly covered keeps its whole mask.
 @MainActor
 struct MaskCollector {
     /// Hard cap on views walked per capture. Past it, masking is reported as failed and the capture
@@ -56,6 +60,10 @@ struct MaskCollector {
     private(set) var webViewsToScan: [UIView] = []
     private(set) var rects: [CGRect] = []
     private(set) var failed = false
+    /// Masks left out because a sheet hides their view (`SheetCover`), in this collector's walks.
+    private(set) var coveredBySheet = 0
+    /// The opaque sheets of the window being walked.
+    private var covers: [SheetCover.Cover] = []
 
     init(viewLimit: Int = 20_000, maskLimit: Int = 1_000, hiding: ScreenshotHiding = .standard,
          webFields: WebFieldScans = WebFieldScans(), content: PintivContentAnswers = PintivContentAnswers(),
@@ -78,6 +86,8 @@ struct MaskCollector {
         guard !failed else { return }
         // Walked at every level, `none` included: passwords and one-time codes are always masked.
         let windowBounds = window.bounds
+        covers = SheetCover.covers(in: window)
+        defer { covers = [] }
         // Each entry carries the clip in effect for that view, in window coordinates.
         var stack: [(view: UIView, clip: CGRect)] = [(window, windowBounds)]
         // Web views masked by default, and SwiftUI opt-out areas, in window coordinates, with the
@@ -100,7 +110,7 @@ struct MaskCollector {
             case .masked:
                 let rect = Self.windowRect(of: view, in: window).intersection(clip)
                 if MaskGeometry.isUsable(rect) {
-                    guard append(rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+                    guard append(rect, of: view, windowFrameOnCanvas: windowFrameOnCanvas) else { return }
                 }
                 // The whole view is covered: its subviews need no separate masks.
                 continue
@@ -154,6 +164,8 @@ struct MaskCollector {
                 // Opted out by a SwiftUI area: its page's password and code fields are still covered.
                 guard coverFields(of: view, visibleRect: webView.rect, in: window,
                                   windowFrameOnCanvas: windowFrameOnCanvas) else { return }
+            } else if let view = webView.view {
+                guard append(webView.rect, of: view, windowFrameOnCanvas: windowFrameOnCanvas) else { return }
             } else {
                 guard append(webView.rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return }
             }
@@ -171,19 +183,19 @@ struct MaskCollector {
               PintivWebViews.boolProperty(webView, "isLoading") == false,
               let now = WebViewGeometry(of: webView), now.matches(geometry),
               Self.isStill(webView, in: window) else {
-            return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+            return append(visibleRect, of: webView, windowFrameOnCanvas: windowFrameOnCanvas)
         }
         var fieldRects: [CGRect] = []
         fieldRects.reserveCapacity(documentRects.count)
         for documentRect in documentRects {
             guard let local = WebFieldProbe.webViewRect(forDocumentRect: documentRect, in: webView) else {
-                return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+                return append(visibleRect, of: webView, windowFrameOnCanvas: windowFrameOnCanvas)
             }
             let rect = webView.convert(local, to: window).intersection(visibleRect)
             if MaskGeometry.isUsable(rect) { fieldRects.append(rect) }
         }
         for rect in fieldRects {
-            guard append(rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
+            guard append(rect, of: webView, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
         }
         return true
     }
@@ -199,11 +211,11 @@ struct MaskCollector {
         // Before the question (the walk that lists the web views to scan): nothing to paint yet.
         if !content.wasAsked(view) {
             if isWebView, !webViewsToScan.contains(where: { $0 === view }) { webViewsToScan.append(view) }
-            return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+            return append(visibleRect, of: view, windowFrameOnCanvas: windowFrameOnCanvas)
         }
         guard let answer = content.usable(for: view), Self.isStill(view, in: window) else {
             if isWebView, !webViewsToScan.contains(where: { $0 === view }) { webViewsToScan.append(view) }
-            return append(visibleRect, windowFrameOnCanvas: windowFrameOnCanvas)
+            return append(visibleRect, of: view, windowFrameOnCanvas: windowFrameOnCanvas)
         }
         if isWebView {
             guard coverFields(of: view, visibleRect: visibleRect, in: window,
@@ -212,7 +224,7 @@ struct MaskCollector {
         for local in ContentAnswerCheck.maskRects(answer, hiding: hiding) {
             let rect = view.convert(local, to: window).intersection(visibleRect)
             guard MaskGeometry.isUsable(rect) else { continue }
-            guard append(rect, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
+            guard append(rect, of: view, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
         }
         return true
     }
@@ -249,6 +261,17 @@ struct MaskCollector {
             current = candidate.superview
         }
         return nil
+    }
+
+    /// Appends a mask for `view` (window coordinates in, canvas points stored), unless an opaque
+    /// sheet certainly hides it there (`SheetCover.hides`): then it's left out and counted. Returns
+    /// false, and marks the collection failed, when the mask cap is reached.
+    private mutating func append(_ windowRect: CGRect, of view: UIView, windowFrameOnCanvas: CGRect) -> Bool {
+        if !covers.isEmpty, SheetCover.hides(windowRect, of: view, covers: covers) {
+            coveredBySheet += 1
+            return true
+        }
+        return append(windowRect, windowFrameOnCanvas: windowFrameOnCanvas)
     }
 
     /// Appends a mask (window coordinates in, canvas points stored). Returns false, and marks the

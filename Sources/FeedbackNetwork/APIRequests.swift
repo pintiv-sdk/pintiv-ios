@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.6.0"
+    package static let version = "0.7.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -80,9 +80,10 @@ package struct InstallReport: Sendable, Equatable {
 
 /// The kind of build the SDK runs in, sent as `X-Pintiv-Build` on the in-app features' routes (pins,
 /// threads, replies, upvotes, similar, My feedback and seen: the ones the spec gives the header; the
-/// server uses it for features set to `testers`), and on the config and the two capture routes for
-/// App Review (on the config with the app's version and build: `AppBuild`). Nothing about the
-/// device, the user or the app beyond it.
+/// server uses it for features set to `testers`), on the config and the two capture routes for
+/// App Review (on the config with the app's version and build: `AppBuild`), and on submissions (the
+/// server counts a tester build's first report as App Review's). Nothing about the device, the user
+/// or the app beyond it.
 package enum BuildKind: String, Sendable, Equatable, CaseIterable {
     /// The SDK compiled with `DEBUG`.
     case debug
@@ -321,7 +322,8 @@ package enum APIRequests {
 
     /// `POST /v1/submissions`: `meta` as JSON and, when there is one, the masked screenshot, as
     /// `multipart/form-data`, then up to 3 attached images (`image` parts, in order). The identity
-    /// token and the session go along when the SDK has them.
+    /// token and the session go along when the SDK has them, and the kind of build (`X-Pintiv-Build`)
+    /// always, as on the review-build routes.
     package static func submission(_ credentials: RequestCredentials, idempotencyKey: String,
                                    meta: SubmissionMeta, screenshot: Data?, images: [Data] = [],
                                    boundary: String = Multipart.makeBoundary()) -> APIRequest? {
@@ -347,6 +349,10 @@ package enum APIRequests {
         var headers = baseHeaders(credentials)
         headers["Idempotency-Key"] = idempotencyKey
         headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
+        // The kind of build: never part of the idempotency check (the server hashes `meta`, the
+        // screenshot and the images), so a saved report resent under its key goes with the kind of
+        // this launch.
+        headers[BuildKind.headerName] = credentials.build.rawValue
         if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
         if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
         return APIRequest(operationId: "createSubmission", method: .post, path: "/v1/submissions",
@@ -431,8 +437,8 @@ package enum APIRequests {
     package static let maxThreadResponseBytes = 1024 * 1024
 
     /// The headers of the in-app features' routes (pins, threads, replies, upvotes, similar, My
-    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes (and, for App Review,
-    /// the config and the capture routes), and the identity
+    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes (and the submissions
+    /// route, and, for App Review, the config and the capture routes), and the identity
     /// token and the session when the SDK has them, so the server can tell `mine` and the author.
     @inline(never)
     static func pinsHeaders(_ credentials: RequestCredentials) -> [String: String] {
@@ -533,23 +539,38 @@ package enum APIRequests {
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}` (nil for a bad ID).
+    /// One of the five goes as its old key, as before (its answer is the older five); any other emoji
+    /// goes as itself, percent-encoded in the URL (its answer is the emoji given). `from`, for the
+    /// server's counts only (`SdkReactionFrom`): where it was picked, sent as `?from=` when one of
+    /// `reactionSources`.
     package static func reaction(_ credentials: RequestCredentials, feedbackId: String, reaction: PinReactionKey,
-                                 on: Bool) -> APIRequest? {
+                                 on: Bool, from: String? = nil) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId) else { return nil }
-        return APIRequest(operationId: on ? "putSdkReaction" : "deleteSdkReaction", method: on ? .put : .delete,
-                          path: "/v1/sdk/feedback/\(id)/reactions/\(reaction.rawValue)", headers: pinsHeaders(credentials),
-                          body: nil, base: credentials.base)
+        var request = APIRequest(operationId: on ? "putSdkReaction" : "deleteSdkReaction", method: on ? .put : .delete,
+                                 path: "/v1/sdk/feedback/\(id)/reactions/\(reaction.rawValue)",
+                                 headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+        request.query = reactionFromQuery(from)
+        return request
+    }
+
+    /// `?from=` for a reaction route: only a source the spec lists (`SdkReactionFrom`).
+    static func reactionFromQuery(_ from: String?) -> [APIRequest.QueryItem] {
+        guard let from, UsageEventSpec.reactionSources.contains(from) else { return [] }
+        return [APIRequest.QueryItem(name: "from", value: from)]
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/replies/{replyId}/reactions/{reaction}`
     /// (nil for a bad ID). The route takes emoji only: the reaction goes as its emoji,
     /// percent-encoded in the URL.
     package static func replyReaction(_ credentials: RequestCredentials, feedbackId: String, replyId: String,
-                                      reaction: PinReactionKey, on: Bool) -> APIRequest? {
+                                      reaction: PinReactionKey, on: Bool, from: String? = nil) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId), let reply = validFeedbackId(replyId) else { return nil }
-        return APIRequest(operationId: on ? "putSdkReplyReaction" : "deleteSdkReplyReaction", method: on ? .put : .delete,
-                          path: "/v1/sdk/feedback/\(id)/replies/\(reply)/reactions/\(reaction.emoji)",
-                          headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+        var request = APIRequest(operationId: on ? "putSdkReplyReaction" : "deleteSdkReplyReaction",
+                                 method: on ? .put : .delete,
+                                 path: "/v1/sdk/feedback/\(id)/replies/\(reply)/reactions/\(reaction.emoji)",
+                                 headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+        request.query = reactionFromQuery(from)
+        return request
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote` (nil for a bad ID).

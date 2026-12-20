@@ -39,53 +39,106 @@ final class PinsLayerView: UIView {
 }
 
 /// A numbered pin: a 28 pt white circle with a pintiv-blue 2 pt ring and number; the
-/// person's own pins are filled blue with a white ring and show "Y" instead of the number. Its
-/// touch target is 44 pt.
+/// person's own pins are filled blue with a white ring and show "Y" instead of the number. A fixed
+/// pin (`PinSummary.fixed`) is a green circle with a white check instead; the person's own shows a
+/// red dot at its top right while the team's reply is new (`newReply`). Its touch target is 44 pt.
 final class NumberedPinView: UIControl {
     static let diameter: CGFloat = 28
     static let touchSide: CGFloat = 44
+    /// The fixed pin's green (the design's #15803D; white on it reads at 5:1).
+    static let fixedColor = UIColor(red: 0x15 / 255.0, green: 0x80 / 255.0, blue: 0x3D / 255.0, alpha: 1)
+    /// The reply dot: 12 pt, #E53935 with a 2 pt white ring, its edge 3 pt past the circle's top right.
+    static let replyDotColor = UIColor(red: 0xE5 / 255.0, green: 0x39 / 255.0, blue: 0x35 / 255.0, alpha: 1)
+    static let replyDotSide: CGFloat = 12
 
     let pinId: String
     let number: Int
+    /// The pin as drawn (its new reply cleared once its thread opened).
+    private(set) var pin: PinSummary
     private let circle = UIView()
     let label = UILabel()
+    /// The red dot of a new team reply (the person's own pins only).
+    let replyDot = UIView()
     /// The ring's color (the accent), resolved for the view's style.
     private let ringColor: UIColor
+    /// A soft disc behind the pin: the item just upvoted instead of a comment ("Sounds like…").
+    private let halo = UIView()
+    var showsHalo = false {
+        didSet { halo.isHidden = !showsHalo }
+    }
+
+    /// Whether the reply dot shows: the person's own pin with a new team reply.
+    var showsReplyDot: Bool { pin.mine && pin.newReply }
+
+    /// The visible circle's diameter (the same for every style: someone's, the person's own, fixed).
+    var circleDiameter: CGFloat { Self.diameter }
 
     /// Someone's pin is a white disc with an accent ring and the number in the accent (made
     /// readable on white); the person's own is filled with the accent, ringed in white, its "Y" in
-    /// `onPrimary` (white or near-black, whichever reads better on it), as a pin just sent.
+    /// `onPrimary` (white or near-black, whichever reads better on it), as a pin just sent. A fixed
+    /// one is green with a white check (ringed in white when it's the person's own).
     init(pin: PinSummary, theme: PintivTheme) {
         pinId = pin.id
         number = pin.number
-        ringColor = pin.mine ? .white : theme.primary
+        self.pin = pin
+        ringColor = pin.mine ? .white : pin.fixed ? Self.fixedColor : theme.primary
         super.init(frame: CGRect(x: 0, y: 0, width: Self.touchSide, height: Self.touchSide))
         circle.isUserInteractionEnabled = false
         circle.layer.cornerRadius = Self.diameter / 2
         circle.layer.borderWidth = 2
-        circle.backgroundColor = pin.mine ? theme.primary : .white
+        circle.backgroundColor = pin.fixed ? Self.fixedColor : pin.mine ? theme.primary : .white
         circle.layer.shadowColor = UIColor.black.cgColor
         circle.layer.shadowOpacity = 0.18
         circle.layer.shadowRadius = 3
         circle.layer.shadowOffset = CGSize(width: 0, height: 1)
+        halo.isUserInteractionEnabled = false
+        halo.backgroundColor = theme.primary.withAlphaComponent(0.18)
+        halo.isHidden = true
+        addSubview(halo)
         addSubview(circle)
-        label.text = pin.mine ? PintivStrings.yourPinMark : "\(pin.number)"
+        if pin.fixed {
+            label.text = AnswersPinsStrings.fixedMark
+            label.font = .systemFont(ofSize: 12, weight: .semibold)
+            label.textColor = .white
+        } else {
+            label.text = pin.mine ? PintivStrings.yourPinMark : "\(pin.number)"
+            label.font = .systemFont(ofSize: !pin.mine && pin.number >= 100 ? 10 : 13, weight: .semibold)
+            label.textColor = pin.mine ? theme.onPrimary : theme.pinNumberOnWhite
+        }
         label.textAlignment = .center
-        label.font = .systemFont(ofSize: !pin.mine && pin.number >= 100 ? 10 : 13, weight: .semibold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
-        label.textColor = pin.mine ? theme.onPrimary : theme.pinNumberOnWhite
         circle.addSubview(label)
+        replyDot.isUserInteractionEnabled = false
+        replyDot.isAccessibilityElement = false
+        replyDot.backgroundColor = Self.replyDotColor
+        replyDot.layer.cornerRadius = Self.replyDotSide / 2
+        replyDot.layer.borderWidth = 2
+        replyDot.layer.borderColor = UIColor.white.cgColor
+        addSubview(replyDot)
         applyRingColor()
         isAccessibilityElement = true
         accessibilityTraits = .button
-        accessibilityLabel = PintivStrings.pinThreadLabel(number: pin.number, preview: pin.preview, mine: pin.mine)
         accessibilityHint = PintivStrings.pinThreadHint
         accessibilityIdentifier = "pintiv.pin.\(pin.number)"
+        applyReplyState()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    /// The thread opened: the reply dot goes (the server marks the reply seen with that fetch).
+    func clearReplyDot() {
+        guard pin.newReply else { return }
+        pin.newReply = false
+        applyReplyState()
+    }
+
+    private func applyReplyState() {
+        replyDot.isHidden = !showsReplyDot
+        accessibilityLabel = AnswersPinsStrings.pinLabel(number: pin.number, preview: pin.preview, mine: pin.mine,
+                                                         fixed: pin.fixed, newReply: showsReplyDot)
+    }
 
     private func applyRingColor() {
         circle.layer.borderColor = ringColor.resolvedColor(with: traitCollection).cgColor
@@ -100,8 +153,12 @@ final class NumberedPinView: UIControl {
         super.layoutSubviews()
         let side = Self.diameter
         circle.frame = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+        halo.frame = circle.frame.insetBy(dx: -8, dy: -8)
+        halo.layer.cornerRadius = halo.frame.width / 2
         circle.layer.shadowPath = UIBezierPath(ovalIn: circle.bounds).cgPath
         label.frame = circle.bounds.insetBy(dx: 3, dy: 3)
+        let dot = Self.replyDotSide
+        replyDot.frame = CGRect(x: circle.frame.maxX + 3 - dot, y: circle.frame.minY - 3, width: dot, height: dot)
     }
 
     /// The visible circle, in the superview's coordinates (what controls keep clear of).
@@ -438,7 +495,10 @@ final class PinsModeController: NSObject {
     let context: Context
     let layer = PinsLayerView()
     private weak var overlay: OverlayViewController?
-    private let theme: PintivTheme
+    let theme: PintivTheme
+    /// The bubbles of overlapping pins, the spread one and the reply dots reported
+    /// (`PinClusters.swift`).
+    let clusters = PinClusterState()
 
     /// The pins, by number.
     private(set) var pins: [PinSummary] = []
@@ -474,6 +534,8 @@ final class PinsModeController: NSObject {
     let markerAbove: PinsEdgeMarker
     let markerBelow: PinsEdgeMarker
     private(set) var pinViews: [NumberedPinView] = []
+    /// The pin shown with a halo (the item just upvoted instead of a comment); nil: none.
+    private(set) var highlightedPinId: String?
 
     // App Review: the team's review pins on this screen of this build, and the
     // tip when the team asked testers to open a screen.
@@ -537,6 +599,8 @@ final class PinsModeController: NSObject {
         markerAbove = PinsEdgeMarker(above: true, theme: overlay.theme)
         markerBelow = PinsEdgeMarker(above: false, theme: overlay.theme)
         super.init()
+        // While a bubble is spread out, "Tap anywhere to leave feedback" makes way (Flow 14, step 2).
+        clusters.onSpreadChanged = { [weak self] in self?.overlay?.updatePillVisibility() }
         layer.addSubview(markerAbove)
         layer.addSubview(markerBelow)
         layer.addSubview(stepper)
@@ -631,6 +695,8 @@ final class PinsModeController: NSObject {
         pins = Array(page.pins.prefix(PinsPage.maxPins)).sorted { $0.number < $1.number }
         versions = Array(page.versions.prefix(PinsPage.maxVersions))
         selectedIndex = nil
+        // New pins: any spread bubble groups again.
+        clusters.spread = nil
         place()
         if emit { PinsEventLog.emit(PinsEvents.shown(pins.compactMap { placements[$0.id] })) }
         screenContentChanged()
@@ -656,6 +722,7 @@ final class PinsModeController: NSObject {
             guard let placement = placements[pin.id], !Self.isOffscreen(placement.kind) else { return nil }
             let view = NumberedPinView(pin: pin, theme: theme)
             view.addTarget(self, action: #selector(pinTapped(_:)), for: .touchUpInside)
+            view.showsHalo = pin.id == highlightedPinId
             return view
         }
         // Under the controls, the markers and the popover.
@@ -720,13 +787,21 @@ final class PinsModeController: NSObject {
         let pinsHidden = hidden || isSteppedAside
         let controlsHidden = pinsHidden || isComposing
         let tappable = !isComposing
+        // A pin inside a bubble stays hidden; the bubble takes taps as a pin does.
+        if pinsHidden || isComposing { clusters.spread = nil }
         for view in pinViews {
-            view.isHidden = pinsHidden
+            view.isHidden = pinsHidden || clusters.hidden.contains(.pin(view.pinId))
             view.isUserInteractionEnabled = tappable
             view.isAccessibilityElement = tappable
         }
+        for view in clusters.bubbles {
+            view.isHidden = pinsHidden || view.members.isEmpty
+            view.isUserInteractionEnabled = tappable
+            view.isAccessibilityElement = tappable
+        }
+        clusters.disc.isHidden = pinsHidden || clusters.spread == nil
         for view in reviewPinViews {
-            view.isHidden = pinsHidden
+            view.isHidden = pinsHidden || clusters.hidden.contains(.review(view.pinId))
             view.isUserInteractionEnabled = tappable
             view.isAccessibilityElement = tappable
         }
@@ -759,14 +834,12 @@ final class PinsModeController: NSObject {
         layer.frame = bounds
         guard let overlay else { return strip.close }
         let geometry = overlay.geometry
-        var pinRects: [CGRect] = []
         for view in pinViews {
             guard let placement = placements[view.pinId] else { continue }
             let point = geometry.overlayPoint(forNormalized: placement.normalized)
             guard point.x.isFinite, point.y.isFinite else { continue }
             view.bounds = CGRect(x: 0, y: 0, width: NumberedPinView.touchSide, height: NumberedPinView.touchSide)
             view.center = point
-            if !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
         }
         for view in reviewPinViews {
             guard let pin = reviewPins.first(where: { $0.id == view.pinId }) else { continue }
@@ -774,8 +847,13 @@ final class PinsModeController: NSObject {
             guard point.x.isFinite, point.y.isFinite else { continue }
             view.bounds = CGRect(x: 0, y: 0, width: TeamPinView.touchSide, height: TeamPinView.touchSide)
             view.center = point
-            if !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
         }
+        // Overlapping pins group into bubbles (or spread) where they are now: after a rotation, a
+        // zoom or pan, a reload.
+        var pinRects = layoutClusters(within: safe)
+        for view in pinViews where !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
+        for view in reviewPinViews where !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
+        reportReplyDots()
 
         // The top strip: the visual buttons slide; their touch targets (4 pt around) keep clear of
         // the keep-out (the cutout's widest state).
@@ -834,9 +912,29 @@ final class PinsModeController: NSObject {
     }
 
     /// Lays out again with the last strip (the canvas zoomed or panned).
+    /// Shows a halo on the pin of feedback `id` (the item just upvoted instead of a comment); nil
+    /// takes it away. A pin not on this screen shows nothing.
+    @_optimize(size)
+    func highlightPin(id: String?) {
+        highlightedPinId = id
+        for view in pinViews { view.showsHalo = id != nil && view.pinId == id }
+    }
+
     func relayout() {
         guard let strip = lastStrip else { return }
         overlay?.pinsModeCloseFrameDidChange(layout(bounds: strip.bounds, safe: strip.safe, strip: strip.strip))
+    }
+
+    /// A thread opened: the pins (and bubbles) are laid out again with it, then the card; before the
+    /// first layout pass, the card alone.
+    func relayoutForThread() {
+        if lastStrip != nil { relayout() } else { layoutThread() }
+    }
+
+    /// The person opened their own pin's thread: its new reply is seen, so the dot goes.
+    private func replyOpened(_ id: String) {
+        if let index = pins.firstIndex(where: { $0.id == id }) { pins[index].newReply = false }
+        pinViews.first { $0.pinId == id }?.clearReplyDot()
     }
 
     // MARK: The stepper
@@ -907,11 +1005,13 @@ final class PinsModeController: NSObject {
         PinsEventLog.emit(.opened)
     }
 
-    /// A tap on the screenshot: closes an open thread (and says it took the tap).
+    /// A tap on the screenshot: closes an open thread and groups spread pins again (and says it
+    /// took the tap, so no pin drops).
     func handleCanvasTap() -> Bool {
-        guard isThreadOpen else { return false }
+        let wasOpen = isThreadOpen
         closeThread()
-        return true
+        let grouped = collapseSpread()
+        return wasOpen || grouped
     }
 
     // MARK: Show: All | Mine (the filters sheet's first row)
@@ -933,7 +1033,20 @@ final class PinsModeController: NSObject {
     private func openThread(for pin: PinSummary, anchor: ThreadAnchor, movesFocus: Bool = true) {
         guard let overlay, !isTornDown else { return }
         // A step to the pin already open reopens it in place: not another thread opened.
-        if threadModel?.pin.id != pin.id { CommentEvents.threadOpened(from: .pinMode) }
+        if threadModel?.pin.id != pin.id {
+            CommentEvents.threadOpened(from: .pinMode)
+            if pin.fixed { AnswersEvents.fixedPinOpened() }
+        }
+        var pin = pin
+        if pin.mine, pin.newReply {
+            // The server marks the reply seen with the thread's fetch; the dot goes now and stays
+            // gone until a reload says otherwise.
+            AnswersEvents.newReplyOpened()
+            replyOpened(pin.id)
+            pin.newReply = false
+        }
+        // A pin outside the spread bubble: it groups again (the pin opened leaves its own bubble).
+        if clusters.spread?.contains(.pin(pin.id)) != true { clusters.spread = nil }
         closeThread()
         let model = PinThreadModel(pin: pin, statuses: context.setup.statuses, client: client)
         model.onPickImages = ImagePickerPresenter.threadPicker { [weak overlay] in overlay }
@@ -968,7 +1081,8 @@ final class PinsModeController: NSObject {
             host?.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height ?? 0
         }, anchor: anchor, overlay: overlay)
         model.load()
-        layoutThread()
+        // The open pin never hides in a bubble: the clusters are redone before the card is placed.
+        relayoutForThread()
         guard movesFocus, let popover = threadPopover else { return }
         focusMovesForTests += 1
         UIAccessibility.post(notification: .layoutChanged, argument: popover)
@@ -1311,6 +1425,8 @@ final class PinsModeController: NSObject {
             closeThread()
             return true
         }
+        // Spread pins group again (VoiceOver's escape, as a tap outside), before pin mode closes.
+        if collapseSpread() { return true }
         return false
     }
 
@@ -1404,17 +1520,28 @@ extension PinsModeController {
     /// Opens a review pin's thread (as a tap on it would). For tests and actions too.
     func openReviewPin(id: String) {
         guard let overlay, !isTornDown, let pin = reviewPins.first(where: { $0.id == id }) else { return }
+        if clusters.spread?.contains(.review(id)) != true { clusters.spread = nil }
         closeThread()
         selectedIndex = nil
         updateStepper()
         let send: (@Sendable (String) async -> Result<PinReply, APIFailure>)?
+        let react: ReviewPinThreadModel.React?
         if let client = context.reviewClient, let app = context.review?.setup.app {
             send = { text in await client.replyToReviewPin(pinId: id, text: text, app: app) }
+            react = { replyId, key, on in
+                await client.setReviewPinReaction(pinId: id, replyId: replyId, reaction: key, on: on, app: app)
+            }
         } else {
             send = nil
+            react = nil
         }
-        let model = ReviewPinThreadModel(pin: pin, send: send)
+        let model = ReviewPinThreadModel(pin: pin, send: send, react: react)
         model.onReplied = { [weak self] reply in self?.reviewPinReplied(id: id, reply: reply) }
+        model.onReacted = { [weak self] target, reactions, key, on in
+            guard let self, !self.isTornDown else { return }
+            self.reviewPinReacted(id: id, target: target, reactions: reactions)
+            PinsEventLog.emit(.reacted(key, on: on))
+        }
         let host = ReviewPinThreadViewController(model: model, theme: theme)
         host.onHeightChange = { [weak self] height in
             guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
@@ -1426,7 +1553,7 @@ extension PinsModeController {
         presentThread(host, sizer: { [weak host] width in
             host?.naturalHeight(width: width) ?? 0
         }, anchor: .reviewPin(id), overlay: overlay)
-        layoutThread()
+        relayoutForThread()
         PinsEventLog.emit(.reviewPinOpened)
         guard let popover = threadPopover else { return }
         focusMovesForTests += 1
@@ -1441,6 +1568,19 @@ extension PinsModeController {
         if pin.replies.count > ReviewPin.maxReplies { pin.replies.removeFirst(pin.replies.count - ReviewPin.maxReplies) }
         pin.replyCount += 1
         reviewPins[index] = pin
+    }
+
+    /// The server took a reaction: the pin's copy keeps the message's reactions, so the thread
+    /// shows them when opened again.
+    private func reviewPinReacted(id: String, target: ReactionTarget, reactions: [PinReaction]) {
+        guard !isTornDown, let index = reviewPins.firstIndex(where: { $0.id == id }) else { return }
+        switch target {
+        case .feedback:
+            reviewPins[index].reactions = reactions
+        case .reply(let replyId):
+            guard let reply = reviewPins[index].replies.firstIndex(where: { $0.id == replyId }) else { return }
+            reviewPins[index].replies[reply].reactions = reactions
+        }
     }
 
     // MARK: The tip
@@ -1535,6 +1675,17 @@ final class PinsFeatureOffWatcher: PinsClient {
     func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
                           on: Bool) async -> Result<ReplyReactionState, APIFailure> {
         await watched(await inner.setReplyReaction(feedbackId: feedbackId, replyId: replyId, reaction: reaction, on: on))
+    }
+
+    func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool,
+                     from: String?) async -> Result<ReactionState, APIFailure> {
+        await watched(await inner.setReaction(feedbackId: feedbackId, reaction: reaction, on: on, from: from))
+    }
+
+    func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey, on: Bool,
+                          from: String?) async -> Result<ReplyReactionState, APIFailure> {
+        await watched(await inner.setReplyReaction(feedbackId: feedbackId, replyId: replyId, reaction: reaction, on: on,
+                                                   from: from))
     }
 
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {

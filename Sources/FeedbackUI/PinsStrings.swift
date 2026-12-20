@@ -38,7 +38,8 @@ enum PinsStrings {
     static let previousPin = "Previous pin"
     static let selected = "selected"
 
-    /// A reaction's spoken name.
+    /// A reaction's spoken name: the five's and the quick reactions' own words; any other emoji
+    /// as itself (VoiceOver reads its name).
     static func reactionName(_ key: PinReactionKey) -> String {
         switch key {
         case .thumbsUp: return "Thumbs up"
@@ -46,8 +47,28 @@ enum PinsStrings {
         case .heart: return "Heart"
         case .tada: return "Party popper"
         case .joy: return "Laughing"
+        case QuickReactions.fire: return "Fire"
+        case QuickReactions.clap: return "Clapping"
+        default: return key.emoji
         }
     }
+
+    // Answers and trust.
+    /// The status chip of a fixed item without a version.
+    static let fixed = "Fixed"
+    /// The status chip of a fixed item: "Fixed in 6.0.4".
+    static func fixedIn(_ version: String) -> String { "Fixed in \(version)" }
+    /// The line under the header when the running app is older than the fix: "You’re on 6.0.3.
+    /// Update the app to get the fix."
+    static func updateForFix(current: String) -> String {
+        "You\u{2019}re on \(current). Update the app to get the fix."
+    }
+    /// The badge on a team reply that came since the person last looked.
+    static let newBadge = "New"
+    /// VoiceOver's name for the long-press bar, and the action that opens it.
+    static let quickReactions = "Quick reactions"
+    /// The bar's + and the full picker's title.
+    static let allReactions = addReaction
 
     /// VoiceOver's label for a reaction: "Thumbs up, 5, selected" on a chip, "Thumbs up,
     /// selected" in the picker.

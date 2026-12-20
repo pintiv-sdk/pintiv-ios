@@ -8,6 +8,9 @@ import Foundation
 final class StubFeatures: @unchecked Sendable {
     private let lock = NSLock()
     private var upvoted: Set<String> = []
+    /// The top similar item is served as the screen's fixture pin 2 (so "Upvoted instead" can
+    /// show that pin's halo): its served ID → the fixture's. Bounded by the screens asked about.
+    private var servedAs: [String: String] = [:]
     private var seen: Set<String> = []
     private let similarFails: Bool
     private let myFeedbackOff: Bool
@@ -89,9 +92,15 @@ final class StubFeatures: @unchecked Sendable {
         switch (request.method, request.path) {
         case (.post, "/v1/sdk/similar"):
             if similarFails { return Self.status(429, "rate_limited") }
-            let items = Self.similarFixtures.map { item -> [String: Any] in
-                let on = lock.pintivLocked { upvoted.contains(item.id) }
-                return ["id": item.id, "preview": item.preview, "statusId": item.statusId ?? NSNull(),
+            let screen = (request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["screen"] as? String
+            let items = Self.similarFixtures.enumerated().map { index, item -> [String: Any] in
+                var id = item.id
+                if index == 0, let screen {
+                    id = StubPins.fixtureId(screen: screen, index: 2)
+                    lock.pintivLocked { if servedAs.count < 64 { servedAs[id] = item.id } }
+                }
+                let on = lock.pintivLocked { upvoted.contains(id) }
+                return ["id": id, "preview": item.preview, "statusId": item.statusId ?? NSNull(),
                         "upvotes": item.upvotes + (on ? 1 : 0), "upvoted": on]
             }
             return Self.ok(["items": items])
@@ -113,7 +122,8 @@ final class StubFeatures: @unchecked Sendable {
         let id = parts[3]
         switch (request.method, parts[4]) {
         case (.put, "upvote"), (.delete, "upvote"):
-            guard let base = Self.similarFixtures.first(where: { $0.id == id }) else { return Self.status(404, "not_found") }
+            let fixtureId = lock.pintivLocked { servedAs[id] } ?? id
+            guard let base = Self.similarFixtures.first(where: { $0.id == fixtureId }) else { return Self.status(404, "not_found") }
             let on = request.method == .put
             lock.pintivLocked { if on { upvoted.insert(id) } else { upvoted.remove(id) } }
             return Self.ok(["upvotes": base.upvotes + (on ? 1 : 0), "upvoted": on])

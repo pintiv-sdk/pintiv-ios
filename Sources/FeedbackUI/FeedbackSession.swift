@@ -54,7 +54,7 @@ final class FeedbackSession {
     /// The time from `open()` to the overlay being on screen, in milliseconds, for the last open.
     private(set) var lastOpenToVisibleMilliseconds: Double?
     /// The composer, from the first pin (or the text-only sheet) to the close.
-    private(set) var composer: ComposerModel?
+    var composer: ComposerModel?
     /// The captured screenshot as the composer takes it (the JPEG, its bitmap and the app's masks).
     private var capturedScreenshot: ComposerScreenshot?
     private(set) var captureMetadata: CaptureMetadata?
@@ -70,6 +70,10 @@ final class FeedbackSession {
         var pendingCodeSince: Date?
     }
     private var keptScreenshot: KeptState?
+    /// This open's read of the kept draft (off the main thread), offered once pin mode shows.
+    private var draftLookup: Task<Draft?, Never>?
+    /// Pin mode shows a kept draft's own screenshot (Continue), not this open's capture.
+    private var showsRestoredScreenshot = false
     /// An email code lives 10 minutes: its step comes back only within them.
     static let codeLifetime: TimeInterval = 10 * 60
     /// How the last session closed. For tests.
@@ -80,7 +84,7 @@ final class FeedbackSession {
     private weak var previousKeyWindow: UIWindow?
     private weak var previousFirstResponder: UIResponder?
     /// Bumped on every open and close, so work still running from a closed session is dropped.
-    private var generation = 0
+    private(set) var generation = 0
 
     // Seams for the tests. The defaults are the real capture, decoder and scene.
     var sceneProvider: @MainActor () -> UIWindowScene? = { PintivCapture.preferredScene() }
@@ -312,6 +316,8 @@ final class FeedbackSession {
 
     /// The comment sent last, held for Undo until its 5 seconds run out (then it sends).
     private(set) var heldSend: HeldSend?
+    /// An upvote given instead of a comment ("Sounds like…"), held 5 seconds for Undo.
+    var heldUpvote: HeldUpvote?
     /// Comments sent in this session and not undone (saved offline ones don't count as sent).
     private(set) var deliveredCount = 0
     /// Comments sent in this session in any way (sent, or saved to send): × then closes as sent.
@@ -547,6 +553,9 @@ final class FeedbackSession {
                 model?.requestFocus()
             }
         }
+        // The element under the pin (its outline, VoiceOver's "Move pin") is read from the app's
+        // window the screenshot shows.
+        controller.elementsWindow = { [weak self] in self?.appWindow() }
         window.rootViewController = controller
         window.applyPintivAppearance(theme)
         // Shown at once, still transparent: it holds touches so the app can't change under the
@@ -555,14 +564,16 @@ final class FeedbackSession {
         overlay = window
         FloatingButtonController.shared.refresh()
 
-        // A draft kept from before (a failed send closed, or the app left): offered back as it was.
-        if let draft = services.sending.liveDraft(), !services.sending.isSubmitting(draftId: draft.id) {
-            restore(draft, services: services, start: start)
-            return
-        }
-        if keptScreenshot != nil { keptScreenshot = nil }
+        // A draft kept from before (closed before Send, a failed send, the app ended): read off the
+        // main thread while the screen is captured, then offered in pin mode ("Continue your
+        // comment?").
+        let sending = services.sending
+        draftLookup = Task.detached(priority: .userInitiated) { sending.keptDraft() }
+        if keptScreenshot != nil, sending.liveDraft() == nil { keptScreenshot = nil }
 
         if settings.isCurrentScreenExcluded || settings.screen.map(serverExcluded.contains) == true {
+            // At once, never waiting on the disk: a draft kept in this launch opens back in the field
+            // (`showTextOnly`); one from an earlier launch waits for the next time pin mode opens.
             showTextOnly(.excludedScreen, start: start)
             return
         }
@@ -632,7 +643,7 @@ final class FeedbackSession {
 
     /// The masked JPEG is ready: kept for the composer (and given to it if the pin came first).
     private func screenshotReady(_ result: PintivCaptureResult, image: UIImage?, scene: UIWindowScene?, keyboardVisible: Bool) {
-        guard phase == .screenshot, let image else { return }
+        guard phase == .screenshot, let image, !showsRestoredScreenshot else { return }
         let width = CGFloat(max(1, result.width)), height = CGFloat(max(1, result.height))
         let appMasks = result.maskRects.map {
             CGRect(x: $0.minX / width, y: $0.minY / height, width: $0.width / width, height: $0.height / height)
@@ -669,6 +680,10 @@ final class FeedbackSession {
             guard let self, let model, self.generation == session, self.composer === model else { return }
             self.dockSend(model)
         }
+        model.onUpvoteInsteadRequested = { [weak self, weak model] item in
+            guard let self, let model, self.generation == session, self.composer === model else { return }
+            self.upvoteInstead(model, item: item)
+        }
         model.onScreenshotRemoved = { [weak self] in
             guard let self, self.generation == session, self.phase == .screenshot else { return }
             self.overlayController?.releaseScreenshot()
@@ -679,9 +694,10 @@ final class FeedbackSession {
     }
 
     /// Opens the composer with a kept draft, without a new screenshot.
-    private func restore(_ draft: Draft, services: FeedbackServices, start: CFTimeInterval) {
-        let kept = keptScreenshot?.draftId == draft.id ? keptScreenshot : nil
-        keptScreenshot = nil
+    @inline(never)
+    private func restore(_ draft: Draft, services: FeedbackServices, start: CFTimeInterval, emits: Bool = true,
+                         kept given: KeptState?? = nil) {
+        let kept = given ?? keptScreenshotState(for: draft.id)
         let model = makeComposer(draft: draft, screenshot: nil, services: services)
         if let painted = draft.screenshot {
             // Decoded off the main thread: the draft's JPEG (with the customer's masks) for the
@@ -699,7 +715,7 @@ final class FeedbackSession {
                                                            paintedImage: paintedImage))
             }
         }
-        PintivStore.shared.emit(.draftRestored)
+        if emits { PintivStore.shared.emit(.draftRestored) }
         showTextOnly(.restoredDraft, start: start)
         if let email = kept?.pendingCodeEmail, let since = kept?.pendingCodeSince,
            services.clock.now().timeIntervalSince(since) < Self.codeLifetime {
@@ -724,10 +740,77 @@ final class FeedbackSession {
         // The tap tip shows the first time pin mode opens.
         controller.offerTapTip()
         didBecomeVisible(start: start, session: session)
+        if let lookup = draftLookup {
+            draftLookup = nil
+            offerKeptDraft(lookup, session: session)
+        }
+    }
+
+    // MARK: A kept draft ("Continue your comment?")
+
+    /// The app's window, for the draft's screen name.
+    @_optimize(size)
+    func appWindowForDraft() -> UIWindow? { appWindow() }
+
+    /// What restores a kept draft's screenshot as it was (its masks still undoable), when it is
+    /// `draftId`'s; taken once.
+    @_optimize(size)
+    func keptScreenshotState(for draftId: UUID) -> KeptState? {
+        let kept = keptScreenshot?.draftId == draftId ? keptScreenshot : nil
+        keptScreenshot = nil
+        return kept
+    }
+
+    /// Continue on a draft with no screenshot: the comment comes back in the field (text only).
+    /// `kept`: its kept state, already taken by Continue.
+    @_optimize(size)
+    func restoreTextOnly(_ draft: Draft, services: FeedbackServices, kept: KeptState?) {
+        guard isOpen, composer == nil else { return }
+        overlayController?.releaseScreenshot()
+        restore(draft, services: services, start: CACurrentMediaTime(), emits: false, kept: .some(kept))
+    }
+
+    /// Continue: pin mode shows the draft's own masked screenshot (the one it will send, with its
+    /// hidden areas), its pin where it was, and the dock with the comment, images and marks.
+    @_optimize(size)
+    func restoreInPinMode(_ draft: Draft, screenshot: ComposerScreenshot, image: UIImage, pixelSize: CGSize,
+                          services: FeedbackServices, kept: KeptState?) {
+        guard let controller = overlayController, phase == .screenshot, composer == nil else { return }
+        controller.showScreenshot(image, pixelSize: pixelSize)
+        // The draft's marks come back on the drawing, so drawing again (or dropping the pin again)
+        // keeps them. Its hidden areas are already in its screenshot's pixels.
+        controller.restoreDrawing(annotations: draft.annotations)
+        // The app's window may show something else now: no outline and no "Move pin" on this image.
+        controller.elementsWindow = nil
+        // The screen captured at this open isn't the one on show any more: its late JPEG is ignored.
+        showsRestoredScreenshot = true
+        capturedScreenshot = screenshot
+        screenshotJPEG = draft.screenshot
+        captureMetadata = draft.capture
+        let model = makeComposer(draft: draft, screenshot: screenshot, services: services)
+        controller.restoreComment(model, pin: draft.pin.map { CGPoint(x: $0.x, y: $0.y) })
+        emitComposerShown()
+        CommentEvents.fieldOpened()
+        PintivAccessibility.announce(DockStrings.undone)
+        if let email = kept?.pendingCodeEmail, let since = kept?.pendingCodeSince,
+           services.clock.now().timeIntervalSince(since) < Self.codeLifetime {
+            model.openSignIn(resumingCodeFor: email)
+        }
     }
 
     private func showTextOnly(_ reason: TextOnlyReason, start: CFTimeInterval?) {
         guard let controller = overlay?.rootViewController as? OverlayViewController else { return }
+        // No pin mode for this open (an excluded screen, no screenshot): a kept draft comes back in
+        // the field as before, rather than being offered.
+        if composer == nil, reason == .excludedScreen || reason == .noScreenshot {
+            let services = servicesProvider()
+            if let draft = services.sending.liveDraft(), !services.sending.isSubmitting(draftId: draft.id),
+               !HeldUpvote.givingUp.contains(draft.id) {
+                draftLookup = nil
+                restore(draft, services: services, start: start ?? CACurrentMediaTime())
+                return
+            }
+        }
         let wasVisible = phase == .screenshot || { if case .textOnly = phase { return true }; return false }()
         screenshotJPEG = nil
         capturedScreenshot = nil
@@ -821,6 +904,11 @@ final class FeedbackSession {
             }
             return
         }
+        // An upvote given instead of a comment: the comment is dropped for good (the vote stays).
+        if let held = heldUpvote {
+            heldUpvote = nil
+            held.finish()
+        }
         // A comment held for Undo: sent now (the person moved on), or dropped with a reset.
         if let held = heldSend {
             heldSend = nil
@@ -842,6 +930,8 @@ final class FeedbackSession {
         screenshotJPEG = nil
         capturedScreenshot = nil
         captureMetadata = nil
+        draftLookup = nil
+        showsRestoredScreenshot = false
         pinsActive = false
         pinsSetup = PinsSetup()
         lastCloseKind = kind
@@ -859,10 +949,9 @@ final class FeedbackSession {
             defer { model.invalidate() }
             let sending = model.services.sending
             switch kind {
-            case .cancelled:
-                sending.removeDraft(id: model.draftId)
-                keptScreenshot = nil
-            case .appLeft:
+            case .cancelled, .appLeft:
+                // Closed before Send (×, Esc, the app leaving): a comment is kept for 24 hours, on
+                // disk too, and offered back the next time pin mode opens.
                 if model.trimmedComment.isEmpty {
                     sending.removeDraft(id: model.draftId)
                     keptScreenshot = nil
@@ -991,6 +1080,8 @@ final class FeedbackSession {
         keyboardVisibleProvider = { UIResponder.pintivCurrentFirstResponder() is UITextInput }
         pinsKeyboardAtOpen = false
         heldSend = nil
+        heldUpvote = nil
+        HeldUpvote.givingUp = []
         sentInSession = false
         deliveredCount = 0
         sessionHiddenAreas = []
@@ -1031,7 +1122,7 @@ final class FeedbackSession {
         sceneObservers = []
     }
 
-    private var overlayController: OverlayViewController? { overlay?.rootViewController as? OverlayViewController }
+    var overlayController: OverlayViewController? { overlay?.rootViewController as? OverlayViewController }
 
     /// Closes the session when the app leaves it (background, scene closed): same as Cancel.
     private func closeWithoutUser() {
@@ -1068,9 +1159,12 @@ extension FeedbackSession: OverlayViewControllerDelegate {
         }
         if composer == nil {
             // A new comment: the one held for Undo sends now (the draft is read before the new
-            // one replaces it).
+            // one replaces it), and one given up for an upvote goes for good.
+            heldUpvote?.finish()
             heldSend?.commit()
             overlayController?.hideUndoToast()
+            // A new comment: "Continue your comment?" goes (the kept draft stays for next time).
+            controller.hideDraftOffer()
             let model = makeScreenshotComposer()
             model.setPin(controller.pin.position)
             updateAnchor(controller.pin.position)
@@ -1095,9 +1189,33 @@ extension FeedbackSession: OverlayViewControllerDelegate {
             composer.setDrawing(controller.drawingOutput)
             return
         }
+        heldUpvote?.finish()
         heldSend?.commit()
         controller.hideUndoToast()
+        controller.hideDraftOffer()
         let model = makeScreenshotComposer()
+        model.setDrawing(controller.drawingOutput)
+        controller.showComposer(model)
+        emitComposerShown()
+        CommentEvents.fieldOpened()
+    }
+
+    /// "Comment on the whole screen": a new comment with no pin, about the whole screen (its
+    /// screenshot, images and drawing as for a pinned one); or the comment whose pin was lifted to
+    /// drop again turns into one.
+    func overlayDidStartWholeScreen() {
+        guard phase == .screenshot, let controller = overlayController else { return }
+        if let composer {
+            composer.setWholeScreen(true)
+            updateAnchor(nil)
+            return
+        }
+        heldUpvote?.finish()
+        heldSend?.commit()
+        controller.hideUndoToast()
+        controller.hideDraftOffer()
+        let model = makeScreenshotComposer()
+        model.setWholeScreen(true)
         model.setDrawing(controller.drawingOutput)
         controller.showComposer(model)
         emitComposerShown()
@@ -1222,7 +1340,10 @@ extension FeedbackSession: OverlaySentDelegate {
         composer = nil
         // Pin mode stays on after Send: the toast says a tap comments again (there's no Done bar).
         let sentText = controller.mode == .screenshot ? DockStrings.sentTapAgain : DockStrings.sent
-        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : sentText)
+        // Text only (What's sent turned the screenshot off) or about the whole screen: no spot,
+        // so no "your comment" pin is left.
+        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : sentText,
+                                          leavesPin: !model.isScreenshotOff && !model.wholeScreen)
         held.addedPin = sent.addedPin
         held.drawing = sent.drawing
         Haptics.feedbackSent()
@@ -1234,7 +1355,8 @@ extension FeedbackSession: OverlaySentDelegate {
         held.model.invalidate()
         switch outcome {
         case .sent:
-            break
+            // The server took a comment about the whole screen.
+            if held.model.wholeScreen { AnswersEvents.wholeScreenSent() }
         case .saved:
             // The toast said so already when the device was offline at Send.
             if held.showedOffline {
@@ -1271,6 +1393,10 @@ extension FeedbackSession: OverlaySentDelegate {
     }
 
     func overlayDidTapUndo() {
+        if let held = heldUpvote {
+            bringBack(held, undone: true)
+            return
+        }
         guard let held = heldSend, let controller = overlayController, composer == nil, held.undo() else { return }
         heldSend = nil
         CommentEvents.undone()
@@ -1283,6 +1409,7 @@ extension FeedbackSession: OverlaySentDelegate {
     }
 
     func overlayDidDismissToast() {
+        heldUpvote?.finish()
         heldSend?.commit()
         overlayController?.hideUndoToast()
     }

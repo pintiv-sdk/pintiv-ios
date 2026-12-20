@@ -212,7 +212,7 @@ final class BuildReviewRecorder {
     var screenKey: @MainActor (UIWindow?) -> String? = { BuildReviewKey.clean(ScreenName.current(appWindow: $0)) }
     /// Whether a screen is excluded (`Pintiv.excludedScreens`, the project's excluded screen IDs).
     var isExcluded: @MainActor (String, RemoteConfig) -> Bool = { key, config in
-        PintivStore.shared.read(\.excludedScreens).contains(key) || config.excludedScreenIds.contains(key)
+        BuildReviewRecorder.liveIsExcluded(key, config)
     }
     /// Whether the device is in Low Data Mode.
     var isLowData: @MainActor () -> Bool = { PintivReachability.shared.isConstrained }
@@ -753,15 +753,26 @@ final class BuildReviewRecorder {
 
     // MARK: Tests
 
+    /// `key` is excluded, or, while a sheet with no name of its own is up, the name of the screen
+    /// under it is (`ScreenName.nameUnderSheet`): a sheet over an excluded screen has a key of its
+    /// own and stays excluded, as before it had one.
+    static func liveIsExcluded(_ key: String, _ config: RemoteConfig, appWindow: UIWindow? = nil) -> Bool {
+        let excluded = PintivStore.shared.read(\.excludedScreens)
+        let under = ScreenName.nameUnderSheet(named: PintivStore.shared.read(\.screen),
+                                              appWindow: appWindow ?? liveAppWindow())
+        return [key, under].contains { name in
+            guard let name else { return false }
+            return excluded.contains(name) || config.excludedScreenIds.contains(name)
+        }
+    }
+
     func resetForTests() {
         reset()
         handled = [:]
         now = { CACurrentMediaTime() }
         appWindow = { BuildReviewRecorder.liveAppWindow() }
         screenKey = { BuildReviewKey.clean(ScreenName.current(appWindow: $0)) }
-        isExcluded = { key, config in
-            PintivStore.shared.read(\.excludedScreens).contains(key) || config.excludedScreenIds.contains(key)
-        }
+        isExcluded = { key, config in BuildReviewRecorder.liveIsExcluded(key, config) }
         isLowData = { PintivReachability.shared.isConstrained }
         isQuiet = { UIApplication.shared.applicationState == .active && !FeedbackSession.shared.isOpen }
         capture = { options in await PintivCapture.capture(options).result?.jpegData }

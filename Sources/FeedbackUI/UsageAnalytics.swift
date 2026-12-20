@@ -185,6 +185,7 @@ final class UsageAnalytics {
         put("source", properties.source)
         put("via", properties.via)
         put("sample", properties.sample)
+        put("size", properties.size)
         if let haptics = properties.haptics { candidates["haptics"] = .bool(haptics) }
         if let drew = properties.drew { candidates["drew"] = .bool(drew) }
         if let updates = properties.updates { candidates["updates"] = .bool(updates) }

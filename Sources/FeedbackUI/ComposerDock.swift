@@ -14,7 +14,7 @@ enum DockStrings {
     static let send = "Send"
     static let sendDisabledHint = "Write a comment first."
     static let screenshot = "Screenshot"
-    static let screenshotHint = "Opens the screenshot to hide, draw on or remove it."
+    static let screenshotHint = "Shows what's sent with your comment."
     static let screenshotOff = "No screenshot"
     static let images = "Images"
     static func images(_ count: Int, of limit: Int) -> String { "Images \(count)/\(limit)" }
@@ -64,7 +64,7 @@ enum DockStrings {
 struct ComposerDockView: View {
     @ObservedObject var model: ComposerModel
     let theme: PintivTheme
-    /// The Screenshot switch: the review (Hide, Draw, Remove).
+    /// The Screenshot switch: What's sent (its image opens the review: Hide, Draw, Remove).
     let onScreenshot: () -> Void
     /// The Images switch: the photo picker (nil: images aren't offered).
     let onImages: (() -> Void)?
@@ -78,19 +78,33 @@ struct ComposerDockView: View {
     @ScaledMetric(relativeTo: .body) private var lineHeight: CGFloat = 22
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            switches
-            if !model.imagePreviews.isEmpty {
-                ImageThumbnailStrip(images: model.imagePreviews,
-                                    canAdd: onImages != nil && model.images.count < ComposerModel.maxImages,
-                                    onRemove: { model.removeImage(at: $0) }, onAdd: { onImages?() }, theme: theme)
+        VStack(alignment: .leading, spacing: 0) {
+            // "Sounds like…" is a band on top of the dock, above its grab handle, as the design
+            // draws it: its height goes to the container, which puts the handle under it.
+            if let item = model.dockSimilarItem {
+                VStack(spacing: 0) {
+                    DockSimilarLine(model: model, item: item, theme: theme)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    Divider()
+                }
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: DockTopBandHeightKey.self, value: geometry.size.height)
+                })
             }
-            if let item = model.dockSimilarItem { DockSimilarLine(model: model, item: item, theme: theme) }
-            field
+            VStack(alignment: .leading, spacing: 10) {
+                switches
+                if !model.imagePreviews.isEmpty {
+                    ImageThumbnailStrip(images: model.imagePreviews,
+                                        canAdd: onImages != nil && model.images.count < ComposerModel.maxImages,
+                                        onRemove: { model.removeImage(at: $0) }, onAdd: { onImages?() }, theme: theme)
+                }
+                field
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(model.hasScreenshot ? "pintiv.composer" : "pintiv.composer.textOnly")
@@ -138,10 +152,12 @@ struct ComposerDockView: View {
     private func chip(_ spec: DockChipSpec, showsTitle: Bool) -> some View {
         switch spec.kind {
         case .screenshot:
+            // What's sent: also with the screenshot turned off there, to turn it
+            // back on.
             DockChip(title: spec.title, systemImage: "photo", on: model.hasScreenshot, theme: theme,
                      hint: DockStrings.screenshotHint, identifier: "pintiv.dock.screenshot", showsTitle: showsTitle,
                      action: { model.hideUpdatesPopover(); onScreenshot() })
-                .disabled(!model.hasScreenshot || model.isPreparingScreenshot)
+                .disabled(!model.canPreviewScreenshot)
         case .images:
             DockChip(title: spec.title, systemImage: "paperclip", on: !model.images.isEmpty, theme: theme,
                      hint: DockStrings.imagesHint, identifier: "pintiv.dock.images", showsTitle: showsTitle,
@@ -385,6 +401,8 @@ final class UndoToastView: UIView {
         didSet {
             closeButton.isHidden = !showsClose
             setNeedsLayout()
+            // Its width changes: the overlay sizes it again.
+            superview?.setNeedsLayout()
         }
     }
 

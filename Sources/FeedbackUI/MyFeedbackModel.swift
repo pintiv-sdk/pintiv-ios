@@ -207,8 +207,10 @@ final class MyFeedbackModel: ObservableObject {
 
     // MARK: Threads
 
-    /// Opens `item`'s thread and marks it seen: its marker clears at once and
-    /// `POST /v1/sdk/me/feedback/{id}/seen` goes out when it had a new reply.
+    /// Opens `item`'s thread and marks it seen: its marker clears at once. The thread's own load
+    /// marks it seen on the server (after answering with the team's new replies marked `isNew`);
+    /// `POST /v1/sdk/me/feedback/{id}/seen` goes out only when that load fails or is dropped, so
+    /// it can never reach the server first and take the "New" marks away.
     func open(_ item: MyFeedbackItem) {
         guard !dropIfProjectChanged(), !isClosed, thread == nil else { return }
         let summary = PinSummary(id: item.id, number: 0, x: 0, y: 0, statusId: item.statusId,
@@ -218,20 +220,40 @@ final class MyFeedbackModel: ObservableObject {
         // The upvote box (or 👍 in the picker) counts as in pin mode's thread.
         model.onUpvoteToggled = { on, from in PinsEventLog.emit(on ? .upvoted(from: from) : .unupvoted(from: from)) }
         thread = model
+        let id = item.id
+        let hadNewReply = markSeen(id)
+        if hadNewReply {
+            model.onLoadEnded = { [weak self] loaded in
+                if !loaded { self?.sendSeen(id) }
+            }
+        }
         model.load()
         MyFeedbackEvents.emit(.itemOpened)
-        markSeen(item.id)
     }
 
-    /// Back from the thread to the list.
+    /// Back from the thread to the list. A thread closed before its load ended may not have
+    /// marked the feedback seen: `POST .../seen` does.
     func closeThread() {
+        if let thread, thread.loadState == .loading, thread.onLoadEnded != nil { sendSeen(thread.pin.id) }
         thread?.close()
         thread = nil
     }
 
-    private func markSeen(_ id: String) {
-        guard let index = items.firstIndex(where: { $0.id == id }), items[index].hasNewReply else { return }
+    /// Clears the row's new-reply marker; true when it had one.
+    @discardableResult
+    private func markSeen(_ id: String) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }), items[index].hasNewReply else { return false }
+        // As pin mode's reply dot: the new reply is seen, so the row's marker and the pill go.
+        AnswersEvents.newReplyOpened()
         items[index].hasNewReply = false
+        items[index].newReplyCount = nil
+        return true
+    }
+
+    /// `POST /v1/sdk/me/feedback/{id}/seen`, once per item.
+    private func sendSeen(_ id: String) {
+        // Never for a project the app has left (defense in depth: leaving closes the thread first).
+        guard isForConfiguredProject, !isClosed else { return }
         guard let client, !seenSent.contains(id), seenSent.count < MyFeedbackItem.maxItems else { return }
         seenSent.insert(id)
         // Not held by the sheet: the read state lands even if the sheet closes first. A failure

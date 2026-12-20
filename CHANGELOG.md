@@ -3,6 +3,131 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.7.0] - 2026-12-19
+
+Answers and trust while pinning feedback (the reply dot, fixed pins, pin bubbles, What's sent,
+comments on the whole screen, long-press reactions with every emoji, and new haptics), nudge the
+pin, Continue your comment and "Sounds like…", the team's replies and reactions on App Review's
+review pins, a presented sheet as its own screen while pinning feedback, feedback saved offline that
+says "Saved" from the start, the kind of build on each feedback sent, and additions to the hook
+pintiv's cross-platform packages build on. New public API: the new `PintivEvent` cases below and
+`PintivEventProperties.size`. Two new things kept on the device: an unsent comment, for 24 hours
+(`Application Support/pintiv/draft`), and the emoji picker's last picks and skin tone
+(UserDefaults); the README's "Privacy" section lists both. No new permission, Info.plist key or
+background mode, and no change to what the privacy manifest declares (its note on the SDK's
+UserDefaults keys now names the emoji picker's); still iOS 15.1 or later.
+
+**Answers and trust while pinning feedback:**
+
+- A red dot on the person's own pin when the team replied since they last opened it. Opening the
+  thread marks the team's new replies "New" and the dot goes; My feedback shows the same.
+- A fixed item's pin is a green check instead of its number. Its thread's status says "Fixed in
+  {version}" (or "Fixed"), and when the running app is older: "You're on {current}. Update the app
+  to get the fix."
+- Pins whose circles would overlap group into one bubble with the count. A tap spreads them around
+  the spot, a tap on one opens its thread, a tap outside groups them again; redone after rotation
+  and scrolling.
+- What's sent: the comment field's Screenshot opens a sheet with the exact image that will be sent
+  (masked, with the pin), a switch to send text only, and Done.
+- Comment on the whole screen: a button at the bottom of pinned feedback (the first element
+  VoiceOver reads) opens the comment field with no pin, a dashed outline around the screen and a
+  "Whole screen" chip; it sends `meta.target: screen` with no pin.
+- Long-press any comment or reply for six quick reactions (👍 ❤️ 😂 🎉 🔥 👏) and + for every emoji:
+  the web SDK's picker (search, Frequently used, every emoji by category, the skin tone) in a sheet
+  that swipes down to close. The add-reaction icon still works. Reactions can now be any single
+  emoji. The picker's emoji data comes from emojibase-data 18.0.0 (MIT; see NOTICE), built into the
+  SDK: the picker loads nothing. Its last picks and skin tone are kept in UserDefaults; `reset()`
+  removes them.
+- Dark mode: the "Comment on the whole screen" button and the "Whole screen" chip have their own
+  dark colors.
+- While a bubble of pins is spread out, "Tap anywhere to leave feedback" makes way.
+- Haptics: a light tap when the pin drops (was medium), a success notification when it sends, and
+  nothing on a drawing's Undo (was a light tap). Still off with `configure(..., haptics: false)`,
+  and UIKit follows the system's haptics setting.
+- New events: `replyDotShown`, `newReplyOpened`, `fixedPinOpened`, `updateNudgeShown`,
+  `clusterExpanded` (with `size`), `screenshotPreviewOpened`, `screenshotTurnedOff` (with `from`:
+  `preview`), `wholeScreenStarted` (with `from`: `pill` or `voiceover`) and `wholeScreenSent`;
+  `reactionAdded` carries `from`: `long_press` from the quick reactions, and `frequent`, `search` or
+  `picker` from the full picker; `emojiPickerOpened` (with `target`) and `emojiSearched` (with
+  `count`, never the text) as the web SDK sends them. New property: `PintivEventProperties.size`.
+  All of them are in pintiv's own usage counts too, and a reaction's emoji is counted whichever
+  emoji it is.
+
+**Nudge the pin, Continue your comment and "Sounds like…":**
+
+- Nudge the pin: while the comment is open, the dropped pin can be held and dragged; the keyboard
+  and the text stay, a dashed outline follows the element under the pin, and letting go keeps the
+  new spot. VoiceOver's "Move pin" steps it through the nearest elements. New event: `pinNudged`.
+- Continue your comment: × (or Esc, a call, the app leaving or being ended) keeps an unsent comment
+  for 24 hours, now on disk too (`Application Support/pintiv/draft`: excluded from backup, the
+  app's default data protection, the masked screenshot only, written off the main thread). The
+  next time pinned feedback opens, "Continue your comment?" offers it back (Continue, or "Go to
+  <screen> to continue" on another screen) or Discards it. × no longer asks "Discard this
+  feedback?" (`feedbackDiscardAsked` and `feedbackDiscarded` are no longer sent). A project switch,
+  `reset()` or `identify(token:)` leaving an identified person drops the draft; a draft read back
+  from disk is offered only to the person who wrote it, and it is deleted from the disk once 24
+  hours old even if feedback never opens again. New events: `draftOffered`, `draftDiscarded`
+  (`draftRestored` now means Continue).
+- "Sounds like…": similar feedback is asked for from 3 words (was 12 characters), still after a
+  pause, and shows in a band above the dock's grab handle: "Sounds like", the item's first line,
+  "▲ n · Upvote". Upvote now adds the vote instead of sending the comment ("Upvoted instead. Your
+  text wasn't sent.", with Undo and no × for 5 seconds; the item's pin shows with a halo
+  meanwhile). New events: `upvotedInstead`, `upvotedInsteadUndone`.
+- The dock takes a new height at once while the keyboard is up (a line showing, as "Sounds
+  like…"): before, it eased in and the field dipped under the keyboard for a moment.
+
+**App Review: the team's replies and reactions on review pins.** In a tester build's pinned
+feedback, a review pin's thread shows the team's replies in order with the testers' (the member's
+initials and name with the Team label), and the pin and each reply take reactions as other threads
+do (the add-reaction icon, the picker of five, the chips with their counts). No new public API; the
+existing `reactionAdded` and `reactionRemoved` events are sent.
+
+**A presented sheet is its own screen while pinning feedback.** A page sheet, full-screen cover or
+React Native `Modal` shows only its own pins: a `Pintiv.screen` name counts for a sheet only when
+given while it's on top, else the sheet is keyed by the class name of the view controller on top
+of it, and the name of the screen under it comes back once it's gone. The screenshot no longer
+draws the masks of views an opaque, settled sheet wholly covers over the sheet; anything partly
+covered, see-through or moving keeps its mask. No new public API.
+
+**Offline, Send says "Saved" from the start.** With no connection when the person taps Send, the
+dock shows the saved state at once ("Saved on your device. We'll send it when you're back
+online.") and never "Sent" first. A send that gets no answer, or a server error once its retries are
+spent, ends in the saved state, never in an error; a send that goes through still says "Sent".
+
+**Saved feedback whose key is refused stops.** Feedback saved on the device is tried again only on
+the host and with the project key it was saved with (as before). When that host refuses the key
+(`401` `invalid_project_key`: revoked or rotated), it is now deleted after 4 tries, with
+`submitFailed` sent once, instead of being tried until its 7 days run out.
+
+**The kind of build on each feedback sent.** Each feedback sent (`POST /v1/submissions`, and
+feedback saved offline when it is sent again) carries the kind of build in `X-Pintiv-Build`
+(`debug`, `testflight`, `internal` or `store`), as App Review's routes and the Android SDK do.
+
+**For pintiv's cross-platform packages.** pintiv's cross-platform packages, its Flutter package
+included, build on additions in this release to the hook they share (`@_spi(PintivWrapper)`). It
+isn't public API: don't call it from your app, and it may change in any release. Under one of
+those packages, what the SDK covers and sends is as the README's "Masking" and "Privacy" sections
+say: never text from the app. An app that uses the SDK directly, from Swift, isn't affected.
+
+**In debug builds with the in-app stub,** `keepSent=1` also keeps the headers the last submission
+and events batch went with (`User-Agent` and the SDK's `X-Pintiv-*` values, the other names only)
+and answers the events batch as the server does. While the stub is on, the app's own network no
+longer reaches the configured pintiv host: its usage counts' batches go to the stub, and its other
+requests (a config refresh, the tour's config fetch, error reports) fail as offline.
+
+**Size.** The SDK links 582,880 bytes more than 0.6.0 (3,726,850 to 4,309,730 bytes of the
+SDK's code and data in a Release app, iOS simulator, arm64, Xcode 27.2). pintiv's size budget
+approved 572,924 bytes for this release's changes: 415,688 for answers and trust while pinning
+feedback (most of it the full emoji picker and its emoji data), 79,634 for nudge the pin, Continue
+your comment and "Sounds like…", 40,537 for the team's replies and reactions on review pins, 25,095
+for a presented sheet as its own screen, and 11,970 for the cross-platform packages' list-row pins
+and tour anchors. The other 9,956 bytes (saved feedback whose key is refused, the kind of build on
+each feedback sent and smaller fixes) are within the size check's 10,000-byte tolerance. pintiv's
+size check now starts from this release's size.
+
+**Tests.** Two of the SDK's timing-dependent unit tests wait on their conditions instead of fixed
+delays, and the unit tests build in Release too (no change to the SDK's behavior).
+
 ## [0.6.0] - 2026-12-18
 
 The hook pintiv's React Native and Capacitor packages build on, Sample feedback pins that stay on

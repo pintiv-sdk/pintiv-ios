@@ -19,14 +19,14 @@ module to import is **FeedbackUI**.
 ### In Xcode
 
 1. **File › Add Package Dependencies…**, and enter `https://github.com/pintiv-sdk/pintiv-ios`.
-2. Pick the dependency rule **Up to Next Minor Version** from `0.6.0` (see "Versions" below).
+2. Pick the dependency rule **Up to Next Minor Version** from `0.7.0` (see "Versions" below).
 3. Add the **Pintiv** library to your app target.
 
 ### In a Package.swift
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.6.0")),
+    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.7.0")),
 ],
 targets: [
     .target(
@@ -40,8 +40,8 @@ The app target's deployment target must be iOS 15.1 or later.
 
 ### Versions
 
-Releases are tagged with [Semantic Versioning](https://semver.org) (`0.6.0`, `0.6.1`, …). Before
-1.0.0 a minor release (`0.7.0`) may change the public API, so depend on **Up to Next Minor
+Releases are tagged with [Semantic Versioning](https://semver.org) (`0.7.0`, `0.7.1`, …). Before
+1.0.0 a minor release (`0.8.0`) may change the public API, so depend on **Up to Next Minor
 Version** (`.upToNextMinor(from:)`): you get patch releases, which never remove or change existing
 API (new `PintivEvent` cases can come in any release, so give a `switch` a `default`). From
 1.0.0, use **Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -253,7 +253,10 @@ keeps its status bar, and the controls stay below it.
 In the comment sheet, "Remove" under the screenshot's thumbnail sends text only (and drops the pin
 and any drawing). Dragging the sheet's handle down lowers it to a bar, so the whole screenshot shows
 and the pin can be moved; Continue, a tap on the bar or a drag up brings it back as it was. × with
-a comment typed asks "Discard this feedback?" first.
+a comment typed closes at once and keeps the comment for 24 hours: the next time pin mode opens,
+"Continue your comment?" offers it back (Continue, or "Go to <screen> to continue" on another
+screen) or Discards it. While the comment is open, the dropped pin can be dragged to a nearby
+element (VoiceOver: "Move pin"), with a dashed outline around the element under it.
 
 **Drag to scroll.** While pinning feedback, before a pin drops, a drag on the frozen screen hands the screen
 back: pinned feedback fades and "Go to the screen" opens, its pin where the finger lifted, so the person
@@ -371,9 +374,11 @@ and with pins, similar feedback and shake off. In the dashboard each feature is 
   then arrow, box, pen, highlight and hide, with undo, and Done back to the field. Each mark is sent
   as the nearest of red, yellow, blue and white (the colors the server takes). Hide paints the area
   black into the screenshot on the device.
-- **Similar feedback.** Once the comment is 12 characters or more and the person pauses, the
-  comment sheet shows up to 3 similar items from the same screen (found by its `Pintiv.screen`
-  name, or its view controller's class name), which the person can upvote instead of sending new feedback.
+- **Similar feedback ("Sounds like…").** Once the comment is 3 words or more and the person
+  pauses, the top similar item from the same screen (found by its `Pintiv.screen` name, or its
+  view controller's class name) shows above the dock: "Sounds like", its first line and "▲ n ·
+  Upvote". Upvote adds the person's vote to it instead of sending their comment ("Upvoted instead.
+  Your text wasn't sent.", with Undo for 5 seconds).
 - **My feedback.** With "Show feedback options", the chooser lists the person's own feedback with its
   status, the team's replies (a badge for new ones) and "Fixed in" a version, or "Update the app to
   get it". Each item opens its thread.
@@ -452,7 +457,9 @@ bitmap as the screen is drawn, in memory, before the image is shown, kept or sen
 can't be worked out safely, there is no screenshot and feedback goes text-only. An unmasked
 screenshot is never written to disk: only feedback saved offline, or feedback being sent while its send
 is under way, keeps its JPEG, masked as Screenshot privacy says, on the device until it is sent (see "Offline feedback"; at "Hide nothing" only password and
-one-time-code fields are masked in it, as your team chose); in tester builds, App Review keeps
+one-time-code fields are masked in it, as your team chose), and so does a comment closed before Send,
+for up to 24 hours, for "Continue your comment?" (the same masked JPEG, with the person's hidden areas
+painted in); in tester builds, App Review keeps
 the screens it couldn't send yet, always masked at least at the default level (Hide sensitive fields).
 
 Masked by default:
@@ -478,6 +485,13 @@ fields there are still covered, as "Screenshot privacy" says), so put them in op
 Without a usable answer, the whole web view is covered (see "What is never sent"). To keep the web
 view covered whole, set `pintivMasked = true` on it (Hide sensitive fields, and App Review's
 images).
+
+**In an app built with pintiv's Flutter package**, the package answers for its Flutter views the
+same way, through the same hook: before each screenshot, it lists the boxes of their password,
+one-time-code and card fields and of the widgets the app marks private. Password and one-time-code
+fields are covered at every Screenshot privacy level; card fields it reports as card fields at every
+level but "Hide nothing", as native card fields are; marked widgets at Hide sensitive fields. Without
+a usable answer, the whole Flutter view is covered, at every level.
 
 SwiftUI's `.privacySensitive()` isn't seen: it leaves nothing in the view tree the SDK can read.
 Use `SecureField`, one of the `textContentType`s above or `.pintivMask()` instead.
@@ -517,7 +531,7 @@ feedback opens, so a change applies the next time feedback opens. There's no cod
 - **Hide nothing:** pintiv masks only password and one-time-code fields, native and in web pages; card
   fields, views your app marks private and the rest of web views show (in a web view pintiv's
   Capacitor plugin answers for, its card fields stay covered). Feedback saved offline (or being sent) then keeps that
-  screenshot on the device until it sends.
+  screenshot on the device until it sends, and a comment closed before Send keeps it for up to 24 hours.
 
 Password and one-time-code fields are always covered, at every level, "Hide nothing" included: secure
 text inputs (`isSecureTextEntry`, SwiftUI's `SecureField`) and text inputs whose `textContentType`
@@ -717,12 +731,13 @@ preferred languages. The one exception is an error report (below): the project k
 fixed user agent (`pintiv-ios`) and language (`en`). `configure` sends nothing: feedback saved offline earlier
 go once the app has been active for 3 seconds or feedback opens, when some wait (below).
 
-In an app built with pintiv's React Native package or Capacitor plugin, which run this SDK, the
-package names itself: each request to pintiv's API has the package's name and version, then this
-SDK's, as its user agent (`pintiv-react-native/<version> pintiv-ios/<version>`), in place of iOS's
+In an app built with pintiv's React Native package, Flutter package or Capacitor plugin, which run
+this SDK, the package names itself: each request to pintiv's API has the package's name and
+version, then this SDK's, as its user agent (`pintiv-react-native/<version> pintiv-ios/<version>`,
+`pintiv-flutter/…` or `pintiv-capacitor/…`), in place of iOS's
 (and of the error report's fixed one; the images and thumbnails that load from pintiv's API host keep
 iOS's, and Google and Apple sign-in's page opens with the in-app browser's own); the project settings, usage counts and "Where users may get stuck" requests carry the
-package as `X-Pintiv-Platform` (`react_native` or `capacitor`) and its version as
+package as `X-Pintiv-Platform` (`react_native`, `flutter` or `capacitor`) and its version as
 `X-Pintiv-Sdk-Version`, with this SDK's version in `X-Pintiv-Native-Sdk-Version` and
 `X-Pintiv-Os: ios`; and feedback's SDK version is the package's. Nothing about the person or the
 device is added. What else a package can give the SDK is under "What is never sent", and an app
@@ -756,15 +771,19 @@ that uses this SDK directly sends none of it.
 - **App Review's review pins**, in the same tester builds with App Review on, in pinned feedback once
   feedback was opened in the launch (whether or not pins are on): the screen's key and the build
   (platform, version and build number), to list the team's review pins on this screen of this
-  build (`GET /v1/sdk/review-build/pins`), and the text of a reply the tester sends on one (text
-  only: no images, no screenshot). Like the pins requests below, they carry the identity token
-  and the sign-in session when there are any, and they go over a network in Low Data Mode too, as
-  the person's own Send does. The review pins (each with its author's name and initials, as
-  pintiv's server sends them) are shown, never stored.
+  build (`GET /v1/sdk/review-build/pins`); on one, the text of a reply the tester sends (text
+  only: no images, no screenshot) and the reactions they add or take back on the pin or on one of
+  its replies (any one emoji), each with the build (platform, version and build number). Like the
+  pins requests below, they carry the identity token and the sign-in session when there are any,
+  and they go over a network in Low Data Mode too, as the person's own Send does. The review pins
+  and the replies on them, the team's included (each with its author's name and initials, as
+  pintiv's server sends them), are shown, never stored.
 - **Feedback**, when the user sends:
   - the comment, and the feedback type when one was set (the comment field no longer offers a type,
     so it stays at its default);
   - the screen name from `Pintiv.screen` (else the top view controller's class name), or null;
+    while a sheet or full-screen cover is presented, the name given while it is on top, else the
+    class name of the view controller on top of it;
   - the app version and build, the platform, the OS version, the device model identifier (for
     example `iPhone15,2`), the SDK version and the locale;
   - the context from `Pintiv.context`, when set;
@@ -779,15 +798,21 @@ that uses this SDK directly sends none of it.
     scroll position and its content size. Under pintiv's React Native package, a view without an
     accessibility identifier can be named by its `nativeID`, and a pin can take the nearest identified
     view behind the point; in a view a package answers for (below), the pin points at the element's
-    key or identifier and its route (`content:<route>/<id>`). Never the text, labels or values on
+    key or identifier and its route (`content:<route>/<id>`) and, when the element is in a list
+    that scrolls (pintiv's Flutter package says so), how far that list has scrolled
+    (`content:<route>/scroll:/<axis>`, with the view's size). Never the text, labels or values on
     screen. At most 1 KB;
+  - for a comment on the whole screen: `target: screen` in place of the pin, with no pin position
+    and nothing it points at (no pin, no anchor); the screenshot, unless the person turned it off,
+    and the rest go as for any comment;
   - with drawing on, the marks drawn on the screenshot (each mark's kind, color and points). Areas
     hidden with the hide tool are painted black into the image on the device and never sent on
     their own;
   - a random key per draft, so a retried send is never counted twice;
   - the identity token from `identify(token:)` and the sign-in session, when there are any.
-- **Feedback saved offline**, later (see "Offline feedback"): the same request, byte for byte, with its
-  own idempotency key and the install ID it was saved with. It goes only to the host it was saved
+- **Feedback saved offline**, later (see "Offline feedback"): the same request body, byte for byte,
+  with its own idempotency key and the install ID it was saved with (its build kind header is the
+  sending launch's). It goes only to the host it was saved
   for: with no identity token when it was made with none; with the same user's current identity
   token when it was made by an identified user; and with the current sign-in session only when it
   is the session it was made in or a newer one of the same person. Never over a network in Low
@@ -795,18 +820,24 @@ that uses this SDK directly sends none of it.
 - **Pins, threads, replies and upvotes**: with pins on, while pinned feedback is open, the screen name and
   the filters chosen (Mine or All, app versions, time range, statuses, type) to list the screen's
   pins. Then, from a pin or from an item in My feedback (even with pins off): the thread the person
-  opens, the text of a reply they send (and its images, up to 3), their upvotes and reactions,
+  opens (which marks its new replies seen), the text of a reply they send (and its images, up to
+  3), their upvotes and reactions (any one emoji; when it was picked from the quick reactions or
+  from the picker's Frequently used, search or full list, which of those),
   and, on their own feedback, the new text when they Edit it, Archive (and Restore) and Delete,
   and Delete on their own replies. The images on their own comments and replies load from pintiv's API host, as My feedback's thumbnails do.
 - **Similar feedback**, with that feature on, while the person types: the comment typed so far
-  (once it is 12 characters or more, after a short pause; up to 5,000 characters) and the screen
+  (once it is 3 words or more, after a short pause; up to 5,000 characters) and the screen
   name, to find similar feedback on that screen. It is sent before the person taps Send, and even
-  if they never do. An upvote from that list is sent as an upvote.
+  if they never do. An upvote from that list is sent as an upvote. Upvote on the "Sounds like…"
+  line sends only the upvote, instead of the comment: the comment, its pin and its screenshot
+  aren't sent (Undo, for 5 seconds, takes the vote back).
 - **My feedback**, with that feature on, when the chooser opens: a request for the person's own
-  feedback, and a "seen" mark when they open an item with new replies. Thumbnails of their own
+  feedback. Opening an item's thread marks its new replies seen; a separate "seen" mark goes only
+  when that thread didn't load. Thumbnails of their own
   screenshots load only from pintiv's API host, with no project key, install ID, token or cookie.
-- **The build kind** (the `X-Pintiv-Build` header), on the project settings request, App Review's
-  requests (review pins included) and the pins, similar feedback and My feedback requests only:
+- **The build kind** (the `X-Pintiv-Build` header), on the project settings request, each feedback
+  sent, App Review's requests (review pins included) and the pins, similar feedback and My feedback
+  requests only:
   `debug`, `testflight`, `internal` (the app uses `.staging`) or `store`,
   so the API can tell test builds from store builds. TestFlight is told by the name of the app's
   receipt file; the file is never read.
@@ -833,7 +864,14 @@ that uses this SDK directly sends none of it.
   `diagnostics: false` turns these reports off; pintiv still catches its errors and hides its
   button after one.
 
-The user can hide more areas of the screenshot before sending, or remove it and send text only.
+**What's sent.** Before sending, the person can open What's sent (the comment field's Screenshot):
+it shows the exact image that will be sent, the same masked JPEG with their hidden areas painted
+in, and the pin on it (no pin for a comment on the whole screen). They can hide more areas of the
+screenshot, or turn it off and send text only: then no screenshot, pin, anchor, drawn marks or
+screenshot details are sent (images they attached themselves still are).
+
+**A comment on the whole screen** has no pin and no anchor: nothing says which element or spot it
+is about, only `target: screen`.
 
 ### What is never sent
 
@@ -865,12 +903,17 @@ The user can hide more areas of the screenshot before sending, or remove it and 
   it) and its listeners for its own randomly named events. It stores nothing and sends nothing: the boxes are used on the device to paint the masks. `webViewCoveredWhole`
   counts carry a reason only (below).
 - Text from a view a cross-platform package answers for. pintiv's Capacitor plugin answers for
-  its app's web view, which the SDK's own view walk can't see into: before each screenshot, the SDK
-  asks it, through a hook that isn't public API, and it gives the SDK only boxes and keys. Masks:
-  boxes to cover, as password, one-time-code and card fields (covered at every Screenshot privacy
-  level) or as what the app marked private (covered at Hide sensitive fields). Anchors: what a pin
-  can point at, an element's key or identifier and its route (a route template such as
-  `/users/:id`), with its box. Never text, a field's value or a URL. The SDK waits 150 ms at most,
+  its app's web view, and pintiv's Flutter package for its Flutter views, which the SDK's own view
+  walk can't see into: before each screenshot, the SDK asks it, through a hook that isn't public
+  API, and it gives the SDK only boxes, keys and, for an element in a list that scrolls, that
+  list's scroll offset. Masks: boxes to cover, as password and one-time-code fields (covered at
+  every Screenshot privacy level), as card fields (covered at every level but Hide nothing; the
+  Capacitor plugin sends them as password fields, so in its web view they stay covered at Hide
+  nothing too) or as what the app marked private (covered at Hide sensitive fields). Anchors: what
+  a pin can point at, an element's key or identifier and its route (a route template such as
+  `/users/:id`), with its box. Never text, a field's value or a URL. Under the Flutter package, the
+  intro tour also asks it for the box of a tip's anchor while one is on screen (waiting 0.25 s at
+  most before each look): that box only places the tip and is never sent. The SDK waits 150 ms at most,
   with the main thread free, and covers the whole view when there's no usable answer: none in time,
   one that is stale, incomplete, still settling or from a newer protocol, a size that isn't the
   view's, a box that isn't a number, more than 500 masks, or a view still moving. A web view's
@@ -878,7 +921,10 @@ The user can hide more areas of the screenshot before sending, or remove it and 
   the rest of the page shows in the screenshot, as Masking says ("In an app built with pintiv's
   Capacitor plugin"). Answers are kept in memory only (the last one for each view, at most 20,
   replaced the next time that view is asked; one may stay until the app ends); only the anchor of
-  the spot a person pins leaves the device, with their feedback (see "What is sent").
+  the spot a person pins (with its list's scroll offset, when it has one) leaves the device, with
+  their feedback (see "What is sent").
+- What is typed in the emoji picker's search: it stays on the device, never kept (the counts carry
+  only how many emoji it found). The picker's emoji are built into the SDK: it downloads nothing.
 - Sample feedback. With a sandbox key (`pk_test_`), the sample pins, their threads, the 🔥 and the
   sample reply after Send are drawn on the device from text in the SDK (and the app's name): on
   screen only, never saved or sent. The feedback the person sends meanwhile goes as any other
@@ -905,7 +951,11 @@ in the next batch), and no counts at all are sent while `isEnabled` is false.
   shown, Send tapped, sent, cancelled, feedback saved offline, a tour tip shown, feedback edited,
   archived, restored or deleted, a web view covered whole, Sample feedback shown or opened and its
   reply shown, and in tester builds App Review's screen saved or skipped, a review pin's thread
-  opened and the open-a-screen tip shown or dismissed, …), each with the
+  opened and the open-a-screen tip shown or dismissed, a kept comment offered, continued or
+  discarded, the pin nudged, Upvote instead and its Undo, the reply dot shown and a new reply
+  opened, a fixed pin opened, the update nudge shown, a bubble of pins spread, What's sent opened,
+  a comment on the whole screen started and sent, a reaction added or removed, the emoji picker
+  opened or searched, …), each with the
   time it happened. While feedback is open, each also says how many milliseconds since it opened,
   how it was opened (`button`, `placement` for a button named with `placement:` (never its name),
   `shake`, `pin_here`, `point_out` or `other`) and whether it has a
@@ -922,7 +972,11 @@ in the next batch), and no counts at all are sent while `isEnabled` is false.
   view was covered whole (`timeout`, `script_error`, `js_off`, `loading`, `zoom`, `frame`,
   `closed_root` or `no_root_watch`; never a URL or anything from the page); why App Review skipped
   a screen (`lowData`, `excludedScreen`, `captureFailed`, `screenChanged`, `limit` or `refused`;
-  never the screen's name); the reaction (one of five emoji); on a sent comment, its length as a
+  never the screen's name); the reaction (its key for the five older ones, else the one emoji
+  picked, skin tone included) and where it was picked (`long_press`, `frequent`, `search` or
+  `picker`); how many pins a spread bubble held; where a comment on the whole screen started
+  (`pill` or `voiceover`), where the screenshot was turned off (`preview`) and how many emoji an
+  emoji picker search found (never what was typed); on a sent comment, its length as a
   range (such as `20-49`), whether it kept its screenshot, how many images it had and whether it
   had drawing and updates; the
   similar feedback found; the drawing tool; the side "Go to the screen"'s pin moved to, and how many
@@ -1038,8 +1092,9 @@ screenshot, screen recording, video, text, tap position or user ID.**
 
 ### What the SDK keeps on the device
 
-The SDK writes files only for feedback saved offline, for "Where users may get stuck"'s counts not
-yet sent and, in tester builds with App Review on, for its screens that couldn't be sent yet.
+The SDK writes files only for feedback saved offline, for a comment kept for "Continue your
+comment?", for "Where users may get stuck"'s counts not yet sent and, in tester builds with App
+Review on, for its screens that couldn't be sent yet.
 
 - **Feedback saved offline** (`Application Support/pintiv/outbox` in your app's container), after a
   send that found no connection or that the server couldn't take yet, and, while a send is under
@@ -1049,13 +1104,15 @@ yet sent and, in tester builds with App Review on, for its screens that couldn't
   key, the API host, the install ID it was saved under, the screenshot's size, a random mark of
   the app launch that saved it, one-way hashes (HMAC-SHA256 with the key
   below) of the identified user's ID, of the sign-in session and of the signed-in person (from
-  their email address), a format version, how many sends failed, whether a send is under way, and
+  their email address), a format version, how many sends failed, how many times its project key
+  was refused, whether a send is under way, and
   when it may be tried again after a failed send. Never a token, and never an
   unmasked screenshot. At most 10 items or 50 MB (past that the oldest goes), each for 7 days at
   most. Excluded from backups, with your app's default data protection (its Data Protection
   entitlement, or iOS's default, until the device is first unlocked; with a stricter default, saved
   feedback can't be read while the device is locked and waits until it is unlocked), written and read
-  off the main thread. Each item is deleted when it is sent, when the server refuses it for good,
+  off the main thread. Each item is deleted when it is sent, when the server refuses it for good
+  or refuses its project key 4 times,
   on Discard, after 7 days, when the app sends to another host, when it can't be read (a damaged
   file, or its screenshot or an attached image missing or the wrong size). `reset()` doesn't delete it: each item still
   sends as its sender (see "Identify the user, and reset").
@@ -1083,7 +1140,8 @@ yet sent and, in tester builds with App Review on, for its screens that couldn't
   person's email address (the address itself isn't kept), so saved feedback goes only with that
   person's session. `reset()` deletes them all; pintiv's server is asked
   to end only the one for the project and host in use. Before feedback is first written to the outbox
-  (at Send, which keeps it there while it uploads, or saved offline) or at the
+  (at Send, which keeps it there while it uploads, or saved offline), before an identified person's
+  comment is first kept for "Continue your comment?", or at the
   first pintiv sign-in (for the hash of the signed-in person), a random key for their one-way hashes (so a hash can't be matched against guessed user IDs off the
   device); `reset()` keeps it, for the saved feedback.
 - **UserDefaults:**
@@ -1098,10 +1156,29 @@ yet sent and, in tester builds with App Review on, for its screens that couldn't
     excluded screens and a one-way hash of the project key and host (never the key itself);
   - one yes/no: whether nothing was set and no feedback was sent or saved since the last
     `reset()` (so a `reset()` with nothing to forget does nothing);
-  - in tester builds, App Review's dismissed tips (above).
-- **In memory only:** the screenshot, the unsent draft (until it is sent, discarded or 24 hours
-  old; a send that finds no connection moves it to the feedback saved offline), the identity token,
+  - in tester builds, App Review's dismissed tips (above);
+  - the emoji picker's last picks (at most 16 emoji, for Frequently used) and its skin tone (0 to
+    5), written once the picker is used and read only when it opens. `reset()` removes both.
+- **Application Support/pintiv/draft:** one comment closed before Send (or whose send failed
+  without being saved offline), for "Continue your comment?": its text, its masked screenshot
+  (masks painted in; never an unmasked image), its images, the pin and what it points at (or that
+  it is on the whole screen), the drawing's marks, the feedback type, the screenshot's size,
+  orientation, scale, safe areas, whether the keyboard was up and the Screenshot privacy level it
+  was masked at, the screen's name, the updates choice, its idempotency key and times (and whether
+  a send of it was tried), the project and host it belongs to, and a one-way hash of
+  whose it is (as the saved feedback's). One at most, for
+  24 hours from its last change. Excluded from backup, with the app's default data protection,
+  written and read off the main thread. Deleted when sent, on Discard, after 24 hours (even if
+  feedback never opens again), on `reset()`, on a project switch, when `identify(token:)` leaves
+  an identified person, and when read by another project, host or person. After a switch to
+  another host it stays on disk, offered only on the host it was written for, until it is read
+  there or elsewhere, or its 24 hours are up.
+- **In memory only:** the screenshot, the unsent draft while it is written (until it is sent,
+  discarded or 24 hours old; one closed before Send is also kept on disk, above; a send that finds no
+  connection moves it to the feedback saved offline), the identity token,
   the context, the cached project settings, the pin filters chosen, the similar feedback found,
+  the pins shown on the screen and their threads (replies, reactions, the reply dot and "Fixed
+  in"),
   the My feedback list and its thumbnails (at most 60), the images on the person's own comments and replies shown in a thread (at most 60), App Review's review pins and their threads,
   Sample feedback (and whether feedback was sent with the sandbox key in this launch, after which
   the samples don't show again), the web fields' boxes for a screenshot, a cross-platform package's
@@ -1123,7 +1200,9 @@ which Xcode adds to your app's privacy report:
   attaches to a comment or a reply, up to 3, picked in the system's photo picker),
   email address and name (only after the user signs in, or from your identity token), user ID
   (only when your app passes an identity token), product
-  interaction (the screen name, the pin's position and what it points at, upvotes and filters) and
+  interaction (the screen name, the pin's position and what it points at, or that a comment is on
+  the whole screen, upvotes, reactions (any one emoji, on feedback, replies and review pins) and
+  filters) and
   other diagnostic data (device model, OS version, locale, app and SDK version, build kind);
 - collected, linked to the user, for App Functionality and Analytics, never for tracking: device
   ID (the random install ID, sent with feedback and, as `X-Install-Id`, with the usage counts);
@@ -1135,7 +1214,7 @@ which Xcode adds to your app's privacy report:
   `diagnostics: false`);
 - two required-reason APIs: UserDefaults, reason `CA92.1` (the SDK's own keys in your app's
   defaults: the install ID per host, the kept Appearance and branding, the kept `stuckSignals`, the tour state,
-  the pin's side and height, the reset marker and App Review's dismissed tips), and the system boot time, reason `35F9.1` (`CACurrentMediaTime`, to time
+  the pin's side and height, the emoji picker's last picks and skin tone, the reset marker and App Review's dismissed tips), and the system boot time, reason `35F9.1` (`CACurrentMediaTime`, to time
   durations on the device; only durations leave it).
 
 How you answer Apple's App Privacy questions is your call; the facts above are what the SDK

@@ -138,6 +138,32 @@ struct DrawingModel: Equatable {
     /// The mark under the finger, until it lifts.
     private(set) var current: DrawMark?
 
+    /// A kept draft's marks, drawn again (Continue): each in its server color's
+    /// RGB (the real color isn't kept), at most `maxMarks`. Its hidden areas are in its pixels.
+    @_optimize(size)
+    init(annotations: [DrawAnnotation]) {
+        marks = annotations.prefix(Self.maxMarks).compactMap { annotation in
+            let tool: DrawTool
+            switch annotation.kind {
+            case .arrow: tool = .arrow
+            case .box: tool = .box
+            case .pen: tool = .pen
+            case .highlight: tool = .highlight
+            }
+            let color = Self.wireColor(annotation.color)
+            let points = annotation.points.map { CGPoint(x: $0.x, y: $0.y) }
+            guard !points.isEmpty else { return nil }
+            return DrawMark(tool: tool, color: color, points: points)
+        }
+    }
+
+    init() {}
+
+    @_optimize(size)
+    private static func wireColor(_ color: DrawAnnotation.Color) -> DrawColor {
+        DrawColor.wireColors.first { $0.0 == color }?.1 ?? .red
+    }
+
     var hasMarks: Bool { !marks.isEmpty }
     var markCount: Int { marks.filter { $0.tool != .hide }.count }
     var hideCount: Int { marks.filter { $0.tool == .hide }.count }

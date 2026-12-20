@@ -35,8 +35,8 @@ enum Haptics {
 
     // MARK: The moments
 
-    /// A pin drops: a tap in pin mode, or the pin moved with the sheet lowered.
-    static func pinDropped() { play(.impact(.medium)) }
+    /// A pin drops: a tap in pin mode, or the pin moved with the sheet lowered. A light tap.
+    static func pinDropped() { play(.impact(.light)) }
     /// A drag starts on a pin (the person's own) or on the pintiv pin.
     static func dragStarted() { play(.impact(.light)) }
     /// The pintiv pin snaps to its side on release.
@@ -53,8 +53,8 @@ enum Haptics {
     static func sendFailed() { play(.notification(.error)) }
     /// A drawing tool was chosen.
     static func toolChosen() { play(.selection) }
-    /// The last drawing mark was undone.
-    static func undone() { play(.impact(.light)) }
+    /// The last drawing mark was undone: nothing plays (no haptic on Undo).
+    static func undone() {}
     /// A similar item was upvoted.
     static func similarUpvoted() { play(.impact(.light)) }
     /// A long press removed the pin.
@@ -65,15 +65,15 @@ enum Haptics {
     // MARK: Preparing
 
     /// A finger came down where a pin may drop (pin mode's screenshot, or the lowered sheet's).
-    static func prepareForPinDrop() { prepare(.impact(.medium)) }
+    static func prepareForPinDrop() { prepare(.impact(.light)) }
     /// A finger came down on a pin or on the pintiv pin: a drag may start.
     static func prepareForDrag() { prepare(.impact(.light)) }
     /// A selection may follow (‹ ›, an edge marker, a drawing tool).
     static func prepareForSelection() { prepare(.selection) }
     /// The pintiv pin is being dragged: the snap on release follows.
     static func prepareForSnap() { prepare(.impact(.rigid)) }
-    /// A finger came down on Undo.
-    static func prepareForUndo() { prepare(.impact(.light)) }
+    /// A finger came down on Undo: nothing to wake (Undo plays nothing).
+    static func prepareForUndo() {}
 
     // MARK: Playing
 

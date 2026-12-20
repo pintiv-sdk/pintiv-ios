@@ -7,7 +7,8 @@ import Foundation
 /// `async` members run off the main thread (they are never main-actor isolated), and so do the
 /// Keychain reads. Nothing here throws into the host app: every failure is a value.
 package final class PintivNetwork: @unchecked Sendable {
-    package static let shared = PintivNetwork(outboxDirectory: OutboxStore.defaultDirectory())
+    package static let shared = PintivNetwork(outboxDirectory: OutboxStore.defaultDirectory(),
+                                              draftDirectory: DraftFile.defaultDirectory())
 
     /// How long `open()` waits for a first config before it opens with the app's own settings.
     package static let firstConfigWait: TimeInterval = 3
@@ -100,6 +101,7 @@ package final class PintivNetwork: @unchecked Sendable {
                  deviceInfo: @escaping @Sendable () -> DeviceInfo = { DeviceInfo.current() },
                  appURLSchemes: @escaping @Sendable () -> Set<String> = { PintivNetwork.registeredURLSchemes() },
                  outboxDirectory: URL? = nil,
+                 draftDirectory: URL? = nil,
                  keepsBranding: Bool = true) {
         self.clock = clock
         outbox = outboxDirectory.map { OutboxStore(directory: $0, clock: clock) }
@@ -119,7 +121,7 @@ package final class PintivNetwork: @unchecked Sendable {
             configObservers.notify(config, scope: scope)
         }
         configStore = ConfigStore(clock: clock, onFetched: onFetched)
-        drafts = DraftStore(clock: clock)
+        drafts = DraftStore(clock: clock, file: draftDirectory.map { DraftFile(directory: $0, clock: clock) })
         identity = IdentityStore()
         sessions = SessionStore(secureStore: secureStore)
         self.secureStore = secureStore
@@ -152,7 +154,7 @@ package final class PintivNetwork: @unchecked Sendable {
     }
 
     /// What `X-Pintiv-Build` says (`.store` until set). Called for every request (the header goes on
-    /// the in-app features' routes only), from any
+    /// the in-app features' routes, the config, App Review's and submissions only), from any
     /// thread: it must be cheap and never block.
     package func setBuildKindProvider(_ provider: @escaping @Sendable () -> BuildKind) {
         lock.lock()
@@ -222,7 +224,9 @@ package final class PintivNetwork: @unchecked Sendable {
         // marks of a reset still deleting the Keychain items (emptying it could bring a reset
         // user's session back).
         configStore.clear()
-        drafts.discard()
+        // In memory only: `configure` sets the host at every launch (staging too), and the kept
+        // draft on disk carries its own host, checked before it is ever offered.
+        drafts.forgetMemory()
         // The saved reports of the old host aren't listed or sent here, and the next flush (once
         // the app has been active 3 s or feedback opens, never at `configure` itself) deletes them
         // (`savedReportExpired`, `hostChange`).
@@ -430,7 +434,10 @@ package final class PintivNetwork: @unchecked Sendable {
     /// last person's updates are forgotten. Returns whether the person changed.
     @discardableResult
     package func identify(token: String?) -> Bool {
+        let previous = identity.identityToken
         let changed = identity.setIdentityToken(token)
+        // Signed out, or someone else: the person's unsent draft is never offered to the next.
+        if changed, previous != nil { drafts.discard() }
         if identity.identityToken != nil { resetMarker.markSet() }
         if changed { configStore.forgetAppUpdates() }
         return changed
@@ -541,6 +548,45 @@ package final class PintivNetwork: @unchecked Sendable {
             return nil
         }
         return draft
+    }
+
+    /// The draft to offer back when feedback opens: the live one, else the one kept on disk from an
+    /// earlier launch, if it was written for this project on this API (another
+    /// project's or API's is deleted). Reads the disk: call it off the main thread.
+    package func keptDraft() -> Draft? {
+        guard let draft = drafts.restoreKept() else { return nil }
+        // Read back from disk: only for the person it was written by (another, or none known,
+        // deletes it).
+        if let sender = draft.sender, sender != draftSender() {
+            drafts.remove(id: draft.id)
+            return nil
+        }
+        return liveDraft()
+    }
+
+    /// Whose a draft written now is (`OutboxIdentity.who`): `anon` without an identity token, else
+    /// the outbox's keyed one-way hash; nil when the hashing key can't be had. Reads the Keychain:
+    /// off the main thread only (the draft's file queue, or `keptDraft`).
+    package func draftSender() -> String? {
+        let token = identity.identityToken
+        guard token != nil else { return OutboxIdentity.anonymous }
+        guard let key = outboxKey(create: true) else { return nil }
+        return OutboxIdentity.who(projectKey: projectKey ?? "", identityToken: token, key: key)
+    }
+
+    /// Deletes the kept draft on disk once it is 24 hours old (queued, off the main thread).
+    package func pruneExpiredDraft() {
+        drafts.pruneExpired()
+    }
+
+    /// Drops the draft, in memory and on disk (another project key was configured).
+    package func discardDraft() {
+        drafts.discard()
+    }
+
+    /// Waits for the kept draft's queued writes. For tests.
+    package func waitForDraftFile() {
+        drafts.waitForFile()
     }
 
     /// Sends the live draft `draftId`: up to 3 retries (network errors, `5xx`, `429`) with its own
@@ -1193,8 +1239,11 @@ package final class PintivNetwork: @unchecked Sendable {
     /// report waits while another user is signed in (its `who` must match now's, and one made in
     /// a session needs that session or a newer one of the same customer: `belongs`). Stops at no network, `429`, the project turned off, or files that can't be read
     /// yet (before the first unlock), to go on at the next trigger; goes past a `5xx`, `408` or
-    /// `401` (that report waits, backing off). A refusal deletes it. Reports of another host
-    /// (or from before a reset) are deleted unsent. One flush at a time: a call while one runs
+    /// `401` (that report waits, backing off). A refusal deletes it, as does its project key
+    /// refused `keyRefusalLimit` times (`401` `invalid_project_key`). A
+    /// report goes only where it was made: the configured project key and host must be the ones it
+    /// was saved with (its `scope`). Another key's reports wait (for that key and host again, at
+    /// most 7 days); the same key's reports for another host are deleted unsent. One flush at a time: a call while one runs
     /// joins it. Returns how many were sent.
     @discardableResult
     package func flushOutbox() async -> Int {
@@ -1347,6 +1396,7 @@ package final class PintivNetwork: @unchecked Sendable {
                     sent += 1
                     let waited = max(0, Int(clock.now().timeIntervalSince(item.createdAt).rounded()))
                     emitOutbox(.sent(waitSeconds: waited))
+                    if Self.isWholeScreen(meta: item.meta) { emitOutbox(.wholeScreenSent) }
                 }
                 continue
             default:
@@ -1359,6 +1409,14 @@ package final class PintivNetwork: @unchecked Sendable {
                 return sent
             case .failure(.invalidRequest):
                 if outbox.remove(id: item.id) != nil { emitOutbox(.expired(.refused, count: 1)) }
+            case .success(let response) where PintivNetwork.isKeyRefusal(response):
+                // The key it was made with is refused where it was made (revoked or rotated):
+                // never sent anywhere else, and not tried forever. The others
+                // carry the same key: the flush stops here (each is counted when its turn comes).
+                if keyRefused(item) {
+                    PintivNetLog.debug("outbox: a saved report's key was refused \(PintivNetwork.keyRefusalLimit) times: deleted")
+                }
+                return sent
             case .success(let response):
                 let failure = APIFailure.from(response, now: clock.now())
                 switch failure {
@@ -1402,6 +1460,41 @@ package final class PintivNetwork: @unchecked Sendable {
 
     /// The longest a saved report waits between tries.
     package static let maxBackoff: TimeInterval = 3600
+
+    /// How many times a saved report is tried while its project key is refused: once, then the
+    /// retries a send makes (`RetryPolicy.maxRetries`). At the last refusal it is deleted.
+    package static let keyRefusalLimit = 1 + RetryPolicy().maxRetries
+
+    /// Whether the server refused the project key itself: `401` `invalid_project_key` (revoked or
+    /// rotated). Not a `401` for an identity token or a session (that report waits for a newer one),
+    /// nor a `403` (`feedback_disabled`, `project_archived`): the team can turn feedback back on or
+    /// unarchive the app, so sending stops and the report is kept, as before.
+    static func isKeyRefusal(_ response: HTTPResponse) -> Bool {
+        response.status == 401 && response.errorCode == "invalid_project_key"
+    }
+
+    /// One more refusal of `item`'s key: below the limit it backs off as a `401` does; at the limit
+    /// it is deleted, and the SDK's own error (`submitFailed`) is told once, with
+    /// `savedReportExpired` (`refused`). Returns whether it was deleted.
+    @discardableResult
+    private func keyRefused(_ item: OutboxItem) -> Bool {
+        guard let outbox else { return false }
+        let refusals = min((item.keyRefusals ?? 0) + 1, PintivNetwork.keyRefusalLimit)
+        guard refusals < PintivNetwork.keyRefusalLimit else {
+            guard outbox.remove(id: item.id) != nil else { return false }
+            emit(.submitFailed)
+            emitOutbox(.expired(.refused, count: 1))
+            return true
+        }
+        var next = item
+        PintivNetwork.applyBackoff(&next, failure: .unauthorized(code: nil), now: clock.now())
+        outbox.update(id: item.id) {
+            $0.keyRefusals = refusals
+            $0.failures = next.failures
+            $0.notBefore = next.notBefore
+        }
+        return false
+    }
 
     /// The next try of a report that got a `5xx`, `408`, `401` or `429`: 30 s, doubling, at most 1
     /// hour; for a `429`, the server's `Retry-After` (at least 30 s, at most 1 hour) when it gave
@@ -1814,5 +1907,15 @@ private final class ConfigObserverBox: @unchecked Sendable {
     func notify(_ config: RemoteConfig, scope: String) {
         let observer = lock.pintivLocked { self.observer }
         observer?(config, scope)
+    }
+}
+
+extension PintivNetwork {
+    /// Whether a saved report's `meta` says it's about the whole screen (`target: screen`). Off the
+    /// main thread (the outbox's flush); a meta that can't be read says no.
+    static func isWholeScreen(meta: Data) -> Bool {
+        guard meta.count <= OutboxStore.maxMetaBytes,
+              let object = (try? JSONSerialization.jsonObject(with: meta)) as? [String: Any] else { return false }
+        return object["target"] as? String == "screen"
     }
 }

@@ -14,6 +14,9 @@ struct SheetRootView: View {
     var onImages: (() -> Void)? = nil
     /// The dock's Draw switch (nil: drawing is off).
     var onDraw: (() -> Void)? = nil
+    /// The height of the band on top of the dock ("Sounds like…"; 0: none): the grab handle goes
+    /// under it.
+    var onTopBand: (CGFloat) -> Void = { _ in }
 
     var body: some View {
         if model.screen == .signIn, let signIn = model.signIn {
@@ -25,6 +28,7 @@ struct SheetRootView: View {
                 })
                 .frame(maxHeight: .infinity, alignment: .top)
                 .onPreferenceChange(SheetHeightKey.self) { onHeightChange($0) }
+                .onPreferenceChange(DockTopBandHeightKey.self) { onTopBand($0) }
                 .foregroundColor(Color(theme.onSurface))
                 .ignoresSafeArea()
         }
@@ -33,6 +37,12 @@ struct SheetRootView: View {
 
 /// The natural height of what the bottom container shows (the dock or sign-in).
 struct SheetHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// The height of the band on top of the dock ("Sounds like…"); 0 without one.
+struct DockTopBandHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
@@ -82,6 +92,10 @@ final class SheetContainerView: UIView {
     var bottomInset: CGFloat = 0 {
         didSet { if bottomInset != oldValue { setNeedsLayout() } }
     }
+    /// Where the grab handle's top is: under the band on top of the dock ("Sounds like…"), if any.
+    var handleTop: CGFloat = 0 {
+        didSet { if handleTop != oldValue { setNeedsLayout() } }
+    }
 
     init(theme: PintivTheme) {
         super.init(frame: .zero)
@@ -129,7 +143,7 @@ final class SheetContainerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         host?.view.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - bottomInset))
-        handle.frame = CGRect(x: (bounds.width - DockHandleButton.size.width) / 2, y: 0,
+        handle.frame = CGRect(x: (bounds.width - DockHandleButton.size.width) / 2, y: max(0, handleTop),
                               width: DockHandleButton.size.width, height: DockHandleButton.size.height)
     }
 }

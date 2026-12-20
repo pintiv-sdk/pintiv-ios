@@ -295,6 +295,17 @@ final class TourUserDefaultsStore: TourStoring {
     }
 }
 
+/// Wrapper SDKs only (SPI, not public API): a tour anchor standing in for a box the wrapper draws
+/// itself (Flutter's `PintivTourAnchor`, a view over the widget's box), measured again before each
+/// look at its frame, so the tip follows it while the screen scrolls. Main thread.
+@_spi(PintivWrapper)
+@MainActor
+public protocol PintivTourAnchorRefreshing: AnyObject {
+    /// Moves the view to where its box is now, then calls `done` (on the main thread). The tour waits
+    /// for `done` at most `TourCoordinator.anchorRefreshWait`, then looks at the frame as it is.
+    func pintivRefreshTourAnchor(done: @escaping @MainActor () -> Void)
+}
+
 /// Shows the where-to-find tips over the app. The live one is a pass-through window; tests give a
 /// fake.
 @MainActor
@@ -769,8 +780,17 @@ final class TourCoordinator {
         check = nil
     }
 
-    /// One check: shows the tip when its moment is right, else looks again in a second.
+    /// One check: shows the tip when its moment is right, else looks again in a second. A wrapper's
+    /// anchor is measured again first.
     func tick() {
+        guard let state, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive(),
+              TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) == .whereToFind,
+              anchorView is PintivTourAnchorRefreshing else { return look() }
+        afterAnchorRefresh { [weak self] in self?.look() }
+    }
+
+    /// The check itself, on the anchor's frame as it is now.
+    private func look() {
         guard let state, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive(),
               let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else { return }
         // The unanchored tip never before its 5 seconds in the foreground.
@@ -884,12 +904,30 @@ final class TourCoordinator {
             guard let self else { return }
             self.check = nil
             guard self.showingTip == .whereToFind else { return }
-            guard !self.isPintivUIShowing(), !self.keyboardShowing, let found = self.anchorSpotlightIfVisible() else {
-                self.hideWhereToFind()
-                return
+            self.afterAnchorRefresh { [weak self] in
+                guard let self, self.showingTip == .whereToFind, self.check == nil else { return }
+                guard !self.isPintivUIShowing(), !self.keyboardShowing, let found = self.anchorSpotlightIfVisible() else {
+                    self.hideWhereToFind()
+                    return
+                }
+                self.presenter?.retarget(found)
+                self.followAnchor()
             }
-            self.presenter?.retarget(found)
-            self.followAnchor()
+        }
+    }
+
+    /// The longest wait for a wrapper's anchor to be measured again (`PintivTourAnchorRefreshing`).
+    static let anchorRefreshWait: TimeInterval = 0.25
+
+    /// Runs `body` once a wrapper's anchor is measured again: when it says it's done, or after
+    /// `anchorRefreshWait`, whichever comes first, once. At once for any other anchor.
+    private func afterAnchorRefresh(_ body: @escaping @MainActor () -> Void) {
+        guard let refreshing = anchorView as? PintivTourAnchorRefreshing else { return body() }
+        let once = TourOnce(body)
+        let wait = schedule(Self.anchorRefreshWait) { once.run() }
+        refreshing.pintivRefreshTourAnchor {
+            wait.cancel()
+            once.run()
         }
     }
 
@@ -1036,5 +1074,18 @@ public struct PintivTour: Sendable {
     private final class WeakAnchor: @unchecked Sendable {
         weak var view: UIView?
         init(_ view: UIView?) { self.view = view }
+    }
+}
+
+/// Runs its body once, however many times it's asked (the refresh's answer and its wait both ask).
+@MainActor
+private final class TourOnce {
+    private var body: (@MainActor () -> Void)?
+    init(_ body: @escaping @MainActor () -> Void) { self.body = body }
+
+    func run() {
+        let body = self.body
+        self.body = nil
+        body?()
     }
 }

@@ -135,18 +135,28 @@ package struct PinSummary: Sendable, Equatable, Identifiable {
     /// The start of the comment.
     package var preview: String
     package var anchor: PinAnchor?
-    /// The five reactions, in the spec's order (empty when the answer had none).
+    /// The five reactions in the spec's order, then any other emoji given (empty when the answer
+    /// had none).
     package var reactions: [PinReaction] = []
     /// When the author last edited the comment (nil: never).
     package var editedAt: Date?
     /// Who wrote it, as the server shows it (nil from an older server).
     package var byline: PinByline?
+    /// The team replied since this person last opened it (their own pins only).
+    package var newReply: Bool = false
+    /// The status people see is the project's fixed one: the pin shows a check.
+    package var fixed: Bool = false
+    /// The version the fix shipped in, while `fixed` (nil when the team set none).
+    package var fixedIn: String?
 
     package init(id: String, number: Int, x: Double, y: Double, statusId: String? = nil, type: FeedbackType? = nil,
                  version: String? = nil, upvotes: Int = 0, replies: Int = 0, mine: Bool = false, upvoted: Bool = false,
                  preview: String = "", anchor: PinAnchor? = nil, reactions: [PinReaction] = [], editedAt: Date? = nil,
-                 byline: PinByline? = nil) {
+                 byline: PinByline? = nil, newReply: Bool = false, fixed: Bool = false, fixedIn: String? = nil) {
         self.byline = byline
+        self.newReply = newReply
+        self.fixed = fixed
+        self.fixedIn = fixedIn
         self.reactions = reactions
         self.editedAt = editedAt
         self.id = id
@@ -248,12 +258,21 @@ package struct PinReply: Sendable, Equatable, Identifiable {
     /// The reply's reactions, all five in the spec's order (empty when the answer had none). 👍
     /// here is an ordinary reaction, not an upvote.
     package var reactions: [PinReaction] = []
+    /// A team reply that came after this person last opened their own feedback (the thread
+    /// answer's `isNew`): marked New.
+    package var isNew: Bool = false
+    /// Only on the team's reply on a review pin (`GET /v1/sdk/review-build/pins`): the member who
+    /// sent it, as the pin's own byline shows them (their name and initials, or "The team" and
+    /// "T"). Nil everywhere else.
+    package var teamByline: ReviewPinByline?
 
     package init(id: String, author: PinAuthor, text: String, createdAt: Date? = nil, images: [PinImage] = [],
                  imagesRefused: String? = nil, editedAt: Date? = nil, byline: PinByline? = nil,
-                 reactions: [PinReaction] = []) {
+                 reactions: [PinReaction] = [], isNew: Bool = false, teamByline: ReviewPinByline? = nil) {
         self.byline = byline
+        self.isNew = isNew
         self.reactions = reactions
+        self.teamByline = teamByline
         self.images = images
         self.imagesRefused = imagesRefused
         self.editedAt = editedAt
@@ -283,6 +302,10 @@ package struct PinThread: Sendable, Equatable {
     /// The comment's images (only when `author` is `you`).
     package var images: [PinImage] = []
     package var editedAt: Date?
+    /// The status people see is the project's fixed one.
+    package var fixed: Bool = false
+    /// The version the fix shipped in, while `fixed` (nil when the team set none).
+    package var fixedIn: String?
 
     package static let maxReplies = 100
     package static let maxReplyLength = 2000
@@ -292,8 +315,10 @@ package struct PinThread: Sendable, Equatable {
     package init(id: String, author: PinAuthor, comment: String, statusId: String? = nil, type: FeedbackType? = nil,
                  version: String? = nil, createdAt: Date? = nil, upvotes: Int = 0, upvoted: Bool = false,
                  replies: [PinReply] = [], reactions: [PinReaction] = [], images: [PinImage] = [],
-                 editedAt: Date? = nil, byline: PinByline? = nil) {
+                 editedAt: Date? = nil, byline: PinByline? = nil, fixed: Bool = false, fixedIn: String? = nil) {
         self.byline = byline
+        self.fixed = fixed
+        self.fixedIn = fixedIn
         self.reactions = reactions
         self.images = images
         self.editedAt = editedAt
@@ -337,32 +362,88 @@ package struct PinsSetup: Sendable, Equatable {
 
 // MARK: Reactions and images
 
-/// The five reactions (`SdkReactionState`), in the spec's order. `thumbsUp` is the upvote.
-package enum PinReactionKey: String, Sendable, Equatable, CaseIterable {
-    case thumbsUp = "thumbs_up"
-    case eyes
-    case heart
-    case tada
-    case joy
+/// A reaction: any one emoji (`ReactionEmoji`). The older five (`SdkReactionState`'s old keys,
+/// `allCases`, in the spec's order) keep their keys; on the feedback `thumbsUp` is the upvote.
+package struct PinReactionKey: Sendable, Hashable {
+    /// The emoji, as the server stores it (a lone emoji that has an emoji form with U+FE0F, such
+    /// as ❤, with it).
+    package let emoji: String
 
-    /// The emoji the server pairs with each (also what the SDK shows when an answer lacks one).
-    package var emoji: String {
-        switch self {
-        case .thumbsUp: return "\u{1F44D}"
-        case .eyes: return "\u{1F440}"
-        case .heart: return "\u{2764}\u{FE0F}"
-        case .tada: return "\u{1F389}"
-        case .joy: return "\u{1F602}"
+    package static let thumbsUp = PinReactionKey(known: "\u{1F44D}")
+    package static let eyes = PinReactionKey(known: "\u{1F440}")
+    package static let heart = PinReactionKey(known: "\u{2764}\u{FE0F}")
+    package static let tada = PinReactionKey(known: "\u{1F389}")
+    package static let joy = PinReactionKey(known: "\u{1F602}")
+
+    /// the older five, in the spec's order.
+    package static let allCases: [PinReactionKey] = [.thumbsUp, .eyes, .heart, .tada, .joy]
+
+    /// The spec's limit on one emoji, in UTF-8 bytes.
+    package static let maxEmojiBytes = 32
+
+    private static let legacyKeys: [String: String] = [
+        "\u{1F44D}": "thumbs_up", "\u{1F440}": "eyes", "\u{2764}\u{FE0F}": "heart", "\u{1F389}": "tada", "\u{1F602}": "joy",
+    ]
+
+    private init(known emoji: String) {
+        self.emoji = emoji
+    }
+
+    /// The old key of one of the five (`thumbs_up`, …); nil for any other emoji.
+    package var legacyKey: String? { Self.legacyKeys[emoji] }
+
+    /// One of the older five.
+    package var isLegacy: Bool { legacyKey != nil }
+
+    /// What the SDK names it by (events, identifiers, the feedback's route): the old key for the
+    /// five, the emoji itself for any other.
+    package var rawValue: String { legacyKey ?? emoji }
+
+    /// An old key (`thumbs_up`, …) or one emoji (`init(emoji:)`); nil for anything else.
+    package init?(rawValue: String) {
+        if let key = Self.allCases.first(where: { $0.legacyKey == rawValue }) {
+            self = key
+        } else {
+            self.init(emoji: rawValue)
         }
     }
 
-    /// The key of one of the five emoji (❤ with or without U+FE0F, as the server takes both);
-    /// nil for any other.
+    /// One of the five's old keys only; nil for anything else.
+    package static func legacy(key: String) -> PinReactionKey? {
+        allCases.first { $0.legacyKey == key }
+    }
+
+    /// The reaction for `emoji` when it is exactly one emoji of at most 32 UTF-8 bytes
+    /// (`validEmoji`); one of the five's emoji (❤ with or without U+FE0F, as the server takes
+    /// both) is that key. Nil for text, several emoji or anything longer.
     package init?(emoji: String) {
-        let plain = emoji.replacingOccurrences(of: "\u{FE0F}", with: "")
-        guard let key = Self.allCases.first(where: { $0.emoji.replacingOccurrences(of: "\u{FE0F}", with: "") == plain })
+        guard let valid = Self.validEmoji(emoji) else { return nil }
+        let plain = valid.replacingOccurrences(of: "\u{FE0F}", with: "")
+        if let key = Self.allCases.first(where: { $0.emoji.replacingOccurrences(of: "\u{FE0F}", with: "") == plain }) {
+            self = key
+        } else {
+            self.emoji = valid
+        }
+    }
+
+    /// `text` as a reaction's emoji, or nil: one grapheme, at most 32 UTF-8 bytes, no control
+    /// characters or spaces, and an emoji (an emoji-presentation scalar, a keycap, U+FE0F after an
+    /// emoji, or a non-ASCII emoji with a text default, which then gets U+FE0F as the server does).
+    package static func validEmoji(_ text: String) -> String? {
+        guard !text.isEmpty, text.utf8.count <= maxEmojiBytes, text.count == 1,
+              let first = text.unicodeScalars.first else { return nil }
+        let scalars = text.unicodeScalars
+        guard !scalars.contains(where: { $0.properties.generalCategory == .control || $0.properties.isWhitespace })
         else { return nil }
-        self = key
+        let presentation = scalars.contains { $0.properties.isEmojiPresentation }
+        let selected = first.properties.isEmoji && scalars.contains { $0 == "\u{FE0F}" || $0 == "\u{20E3}" }
+        let textDefault = first.properties.isEmoji && first.value > 0x7F
+        guard presentation || selected || textDefault else { return nil }
+        if scalars.count == 1, !first.properties.isEmojiPresentation {
+            let selectedForm = text + "\u{FE0F}"
+            return selectedForm.utf8.count <= maxEmojiBytes ? selectedForm : nil
+        }
+        return text
     }
 }
 
