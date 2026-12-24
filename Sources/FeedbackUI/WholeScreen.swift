@@ -24,7 +24,7 @@ final class WholeScreenPillView: UIControl {
     static let padding = UIEdgeInsets(top: 12, left: 18, bottom: 12, right: 18)
     static let gap: CGFloat = 6
     static let iconSide: CGFloat = 11
-    /// The design's navy (`#040838`) and white; in dark mode (Flow 17b) `#2C2C2E`, white text and a
+    /// The design's navy (`#040838`) and white; in dark mode `#2C2C2E`, white text and a
     /// 1 pt edge of 14% white, so it stays apart from a dark app.
     static let fill = PintivTheme.dynamic(light: 0x040838, dark: 0x2C2C2E)
     static let text = PintivTheme.dynamic(light: 0xFFFFFF, dark: 0xFFFFFF)
@@ -117,7 +117,7 @@ final class WholeScreenOutlineView: UIView {
     static let dashes: [NSNumber] = [6, 4]
 
     private let line = CAShapeLayer()
-    private let color: UIColor
+    private var color: UIColor
     /// The screen's corner radii (the overlay's border has them).
     var cornerRadii = CornerRadii(0) {
         didSet { if cornerRadii != oldValue { setNeedsLayout() } }
@@ -149,6 +149,12 @@ final class WholeScreenOutlineView: UIView {
         CATransaction.commit()
     }
 
+    /// A new brand color (a fresh config's Branding).
+    func setColor(_ color: UIColor) {
+        self.color = color
+        line.strokeColor = color.resolvedColor(with: traitCollection).cgColor
+    }
+
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         setNeedsLayout()
@@ -177,10 +183,10 @@ final class WholeScreenOutlineView: UIView {
 }
 
 /// "Whole screen" at the top center: a light capsule with a brand edge and brand text; in dark mode
-/// (Flow 17b) a `#2A2456` capsule with a dashed `#9588FF` edge and `#BDB4FF` text.
+/// a `#2A2456` capsule with a dashed `#9588FF` edge and `#BDB4FF` text.
 final class WholeScreenChipView: UIView {
     let label = UILabel()
-    private let theme: PintivTheme
+    private var theme: PintivTheme
     /// The dark mode's dashed edge (hidden in light mode, where the layer's own border draws it).
     let dashedEdge = CAShapeLayer()
     /// The design: 10 pt sides, 5 pt top and bottom, a 1 pt edge.
@@ -239,6 +245,12 @@ final class WholeScreenChipView: UIView {
         super.traitCollectionDidChange(previousTraitCollection)
         applyColors()
         superview?.setNeedsLayout()
+    }
+
+    /// A fresh config's Branding.
+    func apply(theme: PintivTheme) {
+        self.theme = theme
+        applyColors()
     }
 
     private func applyColors() {

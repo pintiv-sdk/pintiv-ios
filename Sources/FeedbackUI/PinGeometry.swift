@@ -166,6 +166,8 @@ enum FloatingButtonGeometry {
     /// The button's side (the design's FAB: a 56 pt rounded square).
     static let size: CGFloat = 56
     static let cornerRadius: CGFloat = 16
+    /// The ring in the edge color, inside the button's edge.
+    static let ringWidth: CGFloat = 2
     /// The pin mark inside it.
     static let markSize = CGSize(width: 20, height: 20 * PintivPinPath.designSize.height / PintivPinPath.designSize.width)
     static let margin: CGFloat = 8

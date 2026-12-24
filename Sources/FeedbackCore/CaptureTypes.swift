@@ -3,23 +3,31 @@ import Foundation
 
 /// How a window is drawn into the screenshot.
 package enum PintivCaptureMode: String, CaseIterable, Sendable {
-    /// (a) `drawHierarchy(in:afterScreenUpdates: false)`: draws the last committed frame.
+    /// (a) `drawHierarchy(in:afterScreenUpdates: false)`: draws the last frame on screen. Not used
+    /// by any capture of pintiv's: while the screen moves, that frame can be older than the geometry
+    /// the masks come from, so the edge of a private view could show beside its mask (a mid-scroll
+    /// and mid-animation capture test found it). Kept only for the capture bench
+    /// (`PintivCaptureBench`), which asks for it with fallback off to show the difference; no
+    /// fallback order holds it. No capture of pintiv's may set it as its mode with
+    /// `allowsFallback: false`: that is the one way left to it.
     case drawHierarchy
     /// (b) `drawHierarchy(in:afterScreenUpdates: true)`: commits pending changes first, then draws.
     case drawHierarchyAfterUpdates
     /// (c) `layer.render(in:)`: renders the layer tree on the CPU.
     case layerRender
 
-    /// The modes in the order capture prefers them: (b), then (a), then (c). (b) never produced a
-    /// blank or black capture in our measurements; (a) looks as good but has a crash report on recent
-    /// iOS and drew a web view blank once; (c) misses most of what the system draws (blur, glass
-    /// bars, video, maps), so it comes last.
-    package static let preferenceOrder: [PintivCaptureMode] = [.drawHierarchyAfterUpdates, .drawHierarchy, .layerRender]
+    /// The modes capture tries, in the order it prefers them: (b), then (c). (b) never produced a
+    /// blank or black capture in our measurements and never showed a private view mid-scroll or
+    /// mid-animation; (c) misses most of what the system draws (blur, glass bars, video, maps), so
+    /// it comes last. (a) isn't here (see `drawHierarchy`).
+    package static let preferenceOrder: [PintivCaptureMode] = [.drawHierarchyAfterUpdates, .layerRender]
 
-    /// The order modes are tried in when `mode` fails: `mode` first, then the others in
-    /// `preferenceOrder`. With the default mode (b) that is (b) → (a) → (c).
+    /// The order modes are tried in when fallback is on: `mode` first when it's in `preferenceOrder`,
+    /// then the others in `preferenceOrder`. From the default mode (b) that is (b) → (c); (a) is
+    /// never tried, even when asked for: (b) → (c) then.
     package var fallbackOrder: [PintivCaptureMode] {
-        [self] + PintivCaptureMode.preferenceOrder.filter { $0 != self }
+        let order = PintivCaptureMode.preferenceOrder
+        return order.contains(self) ? [self] + order.filter { $0 != self } : order
     }
 }
 

@@ -63,9 +63,14 @@ protocol FeaturesClient: AnyObject, Sendable {
     func keptBranding() -> BrandingConfig?
     /// `GET /v1/sdk/me/feedback?archived=true`: what the person archived.
     func myArchivedFeedback() async -> Result<[MyFeedbackItem], APIFailure>
+    /// Whether the config in use turned feedback off. Memory only.
+    var isRemotelyDisabled: Bool { get }
 }
 
 extension FeaturesClient {
+    /// Fakes: from their setup.
+    var isRemotelyDisabled: Bool { featuresSetup().remoteOff }
+
     /// Fakes: nothing kept.
     func keptBranding() -> BrandingConfig? { nil }
 

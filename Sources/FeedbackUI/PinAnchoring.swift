@@ -13,11 +13,17 @@ enum PinAnchorCapture {
     /// the nearest scroll view. Nil when nothing is there. Main thread, under 5 ms; never text,
     /// labels or values; at most 1 KB and 24 levels.
     ///
+    /// Every anchor passes the spec's `PinAnchor` rules (the server's `anchorSchema`), as the
+    /// Android SDK's do: each path level an `AnchorPath` segment (`PinViewTree.path`), an
+    /// identifier only when `id:<identifier>` is one (`PinViewTree.anchorIdentifier`), the scroll
+    /// offset at least 0 and no `scroll` for a scroll view whose content has no size
+    /// (`PinAnchor.sendableScroll`).
+    ///
     /// An identifier above the nearest scroll view isn't used (it would pin to the scroll view's
     /// frame, not its content): the path is. Inside table and collection views, a cell is recorded
-    /// by its index path (`<CellClass>@<section>,<row>`), so the row can be found again after
+    /// by its index path (`<CellClass>:s<section>[<row>]`), so the row can be found again after
     /// reuse, even off screen; an identifier inside a cell (rows often share one) goes after the
-    /// cell's path as `#<identifier>`. A point on the scroll view itself (a gap, empty space)
+    /// cell's path as `id:<identifier>`. A point on the scroll view itself (a gap, empty space)
     /// targets the scroll view, the same as its scroll container: placement then goes by the
     /// scroll offset (step 3). pintiv's own windows give nil.
     @MainActor
@@ -37,20 +43,40 @@ enum PinAnchorCapture {
             // A gap between cells, or empty space: the target is the scroll view (its scroll
             // container), so the pin moves with its content by the scroll offset (never a view
             // above it, fixed on screen).
-            found = PinViewTree.identity(of: scrollView, in: window).map { (scrollView, $0) }
+            found = PinViewTree.identity(of: scrollView, in: window)
         } else {
             found = PinViewTree.target(for: deepest, boundary: scrollView, in: window,
                                        point: point,
                                        siblingsBehind: PintivWrapper.current?.platform == PinViewTree.flatteningWrapper)
         }
-        guard let (targetView, target) = found.map({ ($0.view, $0.target) }) else { return nil }
+        guard var (targetView, target) = found.map({ ($0.view, $0.target) }) else { return nil }
+        // A path cut back (past 24 levels or 512 characters) to the nearest scroll view or a view
+        // above it would pin to something that doesn't scroll with that content. Still inside an
+        // outer scroll view's content (a carousel's row of a feed), it keeps its path, in that one.
+        // Otherwise the pin targets the scroll view as its scroll container, as in a gap (placed by
+        // the scroll offset); nil when the scroll view itself can't be named (the pin keeps its x
+        // and y).
+        var holder = scrollView
+        if let scrollView, targetView === scrollView || !targetView.isDescendant(of: scrollView) {
+            if targetView !== scrollView, let outer = PinViewTree.nearestScrollView(from: targetView) {
+                holder = outer
+            } else {
+                guard let named = PinViewTree.exactIdentity(of: scrollView, in: window) else { return nil }
+                (targetView, target) = (scrollView, named)
+            }
+        }
+        // The container names the scroll view itself (never an ancestor its path stopped at).
+        let container = holder.flatMap { PinViewTree.exactIdentity(of: $0, in: window) }
+        // A scroll view as the target goes by its container's name (a gap's anchor).
+        if let holder, let container, targetView === holder { target = container }
         let offset = PinAnchorMath.offset(of: point, in: PinViewTree.anchorFrame(of: targetView, in: window))
         var scroll: PinAnchor.Scroll?
-        if let scrollView, let container = PinViewTree.identity(of: scrollView, in: window) {
-            scroll = PinAnchor.Scroll(container: container,
-                                      offsetX: Double(scrollView.contentOffset.x), offsetY: Double(scrollView.contentOffset.y),
-                                      contentWidth: Double(scrollView.contentSize.width),
-                                      contentHeight: Double(scrollView.contentSize.height))
+        if let holder, let container {
+            scroll = PinAnchor.sendableScroll(PinAnchor.Scroll(container: container,
+                                                               offsetX: Double(PinViewTree.scrollOffset(of: holder).x),
+                                                               offsetY: Double(PinViewTree.scrollOffset(of: holder).y),
+                                                               contentWidth: Double(holder.contentSize.width),
+                                                               contentHeight: Double(holder.contentSize.height)))
         }
         return PinAnchorMath.fitted(PinAnchor(target: target, offsetX: offset.x, offsetY: offset.y, scroll: scroll))
     }
@@ -67,6 +93,9 @@ enum PinPlacementKind: Equatable {
     case byScroll
     /// 4. The screenshot's x and y.
     case byScreen
+    /// Not shown: a sheet is on top and neither the pin's target nor its scroll container is on it
+    /// (the pin belongs to the screen under it, or to another screen).
+    case notHere
 }
 
 struct PinPlacement: Equatable {
@@ -85,15 +114,19 @@ enum PinPlacer {
     /// container found (a scroll view, or a wrapper's `content:` one): the screenshot position moved
     /// by how far it scrolled since (an edge marker when that is off screen); (4) the screenshot
     /// position. The window's views are indexed once per call, so 200 pins cost one walk.
+    ///
+    /// `scope`: the presented sheet on top (`ScreenName.topSheetView`). Targets and scroll
+    /// containers are then found in it alone, and a pin with an anchor found nowhere in it is
+    /// `notHere` (never shown or counted) instead of going by its screenshot position.
     @MainActor
-    static func place(_ pins: [PinSummary], in window: UIWindow?) -> [String: PinPlacement] {
+    static func place(_ pins: [PinSummary], in window: UIWindow?, scope: UIView? = nil) -> [String: PinPlacement] {
         var result: [String: PinPlacement] = [:]
         let usable: UIWindow? = window.flatMap { window in
             let bounds = window.bounds
             guard !(window is PintivOverlayWindow), bounds.width > 0, bounds.height > 0 else { return nil }
             return window
         }
-        let resolver = usable.map(PinTargetResolver.init(window:))
+        let resolver = usable.map { PinTargetResolver(window: $0, scope: scope?.window === $0 ? scope : nil) }
         for (index, pin) in pins.enumerated() {
             if let resolver, index < PinsPage.maxPins {
                 result[pin.id] = placement(for: pin, resolver: resolver)
@@ -114,37 +147,114 @@ enum PinPlacer {
         // itself (its target is its scroll container): its content position is step 3's, exact
         // even when the content grew, so step 1 is skipped.
         let isGap = anchor.scroll?.container == anchor.target
-        if !isGap, let location = resolver.locate(anchor.target) {
+        // The scroll container, found once: step 3 places by it, and step 1 asks where it says the
+        // pin's content is now (`near`), which picks the view an older SDK's path (one that counted
+        // UIKit's own views) named under a scroll view.
+        let recorded = CGPoint(x: screen.x * size.width, y: screen.y * size.height)
+        var now: (offset: CGPoint, visible: CGRect, view: UIView?)?
+        // A wrapper's scrolled content (`content:`) is looked up only when step 1 doesn't find the
+        // target. A scroll view is measured as recorded (`PinViewTree.scrollOffset`).
+        if let scroll = anchor.scroll, !scroll.container.hasPrefix(ContentAnchoring.prefix) {
+            now = resolver.scrollView(scroll.container).map {
+                (PinViewTree.scrollOffset(of: $0), resolver.visibleArea(from: $0), $0)
+            }
+        }
+        func scrolled(_ scroll: PinAnchor.Scroll, to offset: CGPoint) -> CGPoint {
+            PinAnchorMath.scrolled(recorded, recordedOffset: CGPoint(x: scroll.offsetX, y: scroll.offsetY),
+                                   currentOffset: offset)
+        }
+        // Only while the content is the size it was at the drop: content that grew or shrank moved
+        // under the pin, and then the view the path names as this SDK counts it is the one to follow.
+        let near = anchor.scroll.flatMap { scroll -> CGPoint? in
+            guard let now, let scrollView = now.view as? UIScrollView,
+                  abs(Double(scrollView.contentSize.width) - scroll.contentWidth) < 1,
+                  abs(Double(scrollView.contentSize.height) - scroll.contentHeight) < 1 else { return nil }
+            return scrolled(scroll, to: now.offset)
+        }
+        if !isGap, let location = resolver.locate(anchor.target, near: near) {
             let point = PinAnchorMath.point(in: location.frame, offsetX: anchor.offsetX, offsetY: anchor.offsetY)
-            return PinAnchorMath.classify(point, visible: location.visible, windowSize: size, onScreen: .anchored)
+            let placed = PinAnchorMath.classify(point, visible: location.visible, windowSize: size, onScreen: .anchored)
+            return reachable(placed, point: point, from: location.view, resolver: resolver, screen: screen)
         }
         // 3: the scroll container, by how far it scrolled since the drop: a scroll view, or a wrapper's
         // scrolled content (`content:`, from its last answer: a lazy list's row it let go).
-        if let scroll = anchor.scroll {
-            let now: (offset: CGPoint, visible: CGRect)?
-            if scroll.container.hasPrefix(ContentAnchoring.prefix) {
-                now = resolver.locateContentScroll(scroll.container, for: anchor.target)
-            } else {
-                now = resolver.scrollView(scroll.container).map { ($0.contentOffset, resolver.visibleArea(from: $0)) }
-            }
-            if let now {
-                let recorded = CGPoint(x: screen.x * size.width, y: screen.y * size.height)
-                let point = PinAnchorMath.scrolled(recorded,
-                                                   recordedOffset: CGPoint(x: scroll.offsetX, y: scroll.offsetY),
-                                                   currentOffset: now.offset)
-                return PinAnchorMath.classify(point, visible: now.visible, windowSize: size, onScreen: .byScroll)
-            }
+        if let scroll = anchor.scroll, scroll.container.hasPrefix(ContentAnchoring.prefix) {
+            now = resolver.locateContentScroll(scroll.container, for: anchor.target).map { ($0.offset, $0.visible, nil) }
         }
+        if let scroll = anchor.scroll, let now {
+            let point = scrolled(scroll, to: now.offset)
+            let placed = PinAnchorMath.classify(point, visible: now.visible, windowSize: size, onScreen: .byScroll)
+            return reachable(placed, point: point, from: now.view, resolver: resolver, screen: screen)
+        }
+        // Not on the sheet on top: never placed by its screenshot position there.
+        if resolver.scope != nil { return PinPlacement(kind: .notHere, normalized: screen) }
         // 4.
         return PinPlacement(kind: .byScreen, normalized: screen)
+    }
+
+    /// `placed` as is, unless it is an edge marker for a point the scroll views it is in can't bring
+    /// on screen (`canScroll`): then the pin's screenshot position (step 4), never a marker pointing
+    /// where the screen can't scroll. A `from` of nil (a wrapper's `content:` target) keeps the marker.
+    @MainActor
+    static func reachable(_ placed: PinPlacement, point: CGPoint, from view: UIView?, resolver: PinTargetResolver,
+                          screen: CGPoint) -> PinPlacement {
+        guard placed.kind == .offscreenAbove || placed.kind == .offscreenBelow, let view,
+              !canScroll(to: point, from: view, resolver: resolver) else { return placed }
+        return PinPlacement(kind: .byScreen, normalized: screen)
+    }
+
+    /// Whether `point` (window points, off screen) can be scrolled into view, along each axis it is
+    /// off on. From `view` up (itself included), each scroll view with a visible part (its bounds
+    /// cut to the window and every clipping view above, `visibleArea`) settles the axes the point is
+    /// off that part on and it can scroll along (an offset in its range, insets included, that
+    /// brings the point into the part); an axis it can't scroll along is left to the scroll views
+    /// above (a carousel inside a feed). False when an axis is left unsettled after a scroll view
+    /// had it: the point is past the content's top or bottom (outside its content, or the scroll
+    /// view already at that end). True when no scroll view has the point off its visible part (a
+    /// fixed view off the window keeps its marker, as before).
+    @MainActor
+    static func canScroll(to point: CGPoint, from view: UIView, resolver: PinTargetResolver) -> Bool {
+        let window = resolver.window
+        var open = (x: false, y: false)
+        var met = false
+        var current: UIView? = view
+        var steps = 0
+        while let candidate = current, candidate !== window, steps < PinViewTree.maxDepth {
+            if let scrollView = candidate as? UIScrollView, !(candidate is UITextView) {
+                let visible = scrollView.convert(resolver.visibleArea(from: scrollView), from: window)
+                if !visible.isNull, visible.width > 0, visible.height > 0 {
+                    let local = scrollView.convert(point, from: window)
+                    let inset = scrollView.adjustedContentInset
+                    let size = scrollView.contentSize
+                    let bounds = scrollView.bounds
+                    func settles(_ at: CGFloat, _ low: CGFloat, _ high: CGFloat, offset: CGFloat,
+                                 min: CGFloat, max: CGFloat) -> Bool? {
+                        if at >= low, at <= high { return nil }
+                        // The offset moves by d in [min - offset, max - offset]; the part then holds
+                        // the point for d in [at - high, at - low].
+                        let upper = Swift.max(min, max) - offset
+                        return Swift.max(min - offset, at - high) <= Swift.min(upper, at - low)
+                    }
+                    let alongX = settles(local.x, visible.minX, visible.maxX, offset: scrollView.contentOffset.x,
+                                         min: -inset.left, max: size.width + inset.right - bounds.width)
+                    let alongY = settles(local.y, visible.minY, visible.maxY, offset: scrollView.contentOffset.y,
+                                         min: -inset.top, max: size.height + inset.bottom - bounds.height)
+                    if alongX != nil || alongY != nil { met = true }
+                    // Off on an axis: settled here when this scroll view can get it there, else left open.
+                    if let alongX { open.x = !alongX }
+                    if let alongY { open.y = !alongY }
+                    if met, !open.x, !open.y { return true }
+                }
+            }
+            current = candidate.superview
+            steps += 1
+        }
+        return !met || (!open.x && !open.y)
     }
 }
 
 /// The placement and capture math, pure (no views): each placement step's numbers.
 enum PinAnchorMath {
-    /// The longest target (and scroll container) the spec takes, in code points.
-    static let maxTargetLength = 512
-
     /// The point within `frame`, 0 to 1 from its top-left corner (0.5 for an empty side).
     static func offset(of point: CGPoint, in frame: CGRect) -> (x: Double, y: Double) {
         func fraction(_ value: CGFloat, _ origin: CGFloat, _ length: CGFloat) -> Double {
@@ -190,54 +300,10 @@ enum PinAnchorMath {
         value.isFinite ? min(max(value, 0), 1) : 0.5
     }
 
-    /// The anchor's size as submit sends it (`{target, offset, scroll}` as JSON, slashes escaped,
-    /// the largest form).
-    static func encodedBytes(_ anchor: PinAnchor) -> Int {
-        var object: [String: Any] = ["target": anchor.target, "offset": ["x": anchor.offsetX, "y": anchor.offsetY]]
-        if let scroll = anchor.scroll {
-            object["scroll"] = ["container": scroll.container,
-                                "offset": ["x": scroll.offsetX, "y": scroll.offsetY],
-                                "contentSize": ["w": scroll.contentWidth, "h": scroll.contentHeight]]
-        }
-        guard JSONSerialization.isValidJSONObject(object),
-              let data = try? JSONSerialization.data(withJSONObject: object) else { return Int.max }
-        return data.count
-    }
-
-    /// The anchor within 1 KB: as is, else without its scroll, else with its path cut from the
-    /// top (the deepest levels kept, `*` marking the cut). Nil when nothing fits.
+    /// The anchor as submit sends it (`PinAnchor.sendable`): within the spec's rules and 1 KB,
+    /// without its scroll when only that is too much. Nil when its target can't be sent.
     static func fitted(_ anchor: PinAnchor) -> PinAnchor? {
-        guard anchor.offsetX.isFinite, anchor.offsetY.isFinite else { return nil }
-        var anchor = anchor
-        if let scroll = anchor.scroll, ![scroll.offsetX, scroll.offsetY, scroll.contentWidth, scroll.contentHeight]
-            .allSatisfy(\.isFinite) {
-            anchor.scroll = nil
-        }
-        func fits(_ anchor: PinAnchor) -> Bool {
-            encodedBytes(anchor) <= PinAnchor.maxEncodedBytes
-                && anchor.target.unicodeScalars.count <= maxTargetLength
-                && (anchor.scroll.map { $0.container.unicodeScalars.count <= maxTargetLength } ?? true)
-        }
-        if fits(anchor) { return anchor }
-        anchor.scroll = nil
-        while !fits(anchor) {
-            guard let shorter = shortened(anchor.target) else { return nil }
-            anchor.target = shorter
-        }
-        return anchor
-    }
-
-    /// A `path:` target with its top level under the view controller dropped (behind `*`).
-    static func shortened(_ target: String) -> String? {
-        guard target.hasPrefix(PinViewTree.pathPrefix) else { return nil }
-        var parts = target.dropFirst(PinViewTree.pathPrefix.count).split(separator: "/", omittingEmptySubsequences: false)
-            .map(String.init)
-        guard parts.count >= 2 else { return nil }
-        let root = parts.removeFirst()
-        if parts.first == PinViewTree.cutMarker { parts.removeFirst() }
-        guard parts.count >= 2 else { return nil }
-        parts.removeFirst()
-        return PinViewTree.pathPrefix + ([root, PinViewTree.cutMarker] + parts).joined(separator: "/")
+        anchor.sendable
     }
 }
 
@@ -245,8 +311,13 @@ enum PinAnchorMath {
 enum PinViewTree {
     static let idPrefix = "id:"
     static let pathPrefix = "path:"
-    /// Stands for the levels cut from the top of a path deeper than 24.
-    static let cutMarker = "*"
+    /// Between a cell's class and its index path (`<CellClass>:s<section>[<row>]`): a class's
+    /// segment never holds `:` (`segmentName`).
+    static let cellMarker = ":s"
+    /// The longest path a capture writes, in characters: the longest target this SDK reads back.
+    static let maxPathLength = 512
+    /// The largest index (a sibling's, a row's or a section's) an `AnchorPath` segment holds.
+    static let maxIndex = 9999
     static let maxDepth = 128
     static let maxClassNameLength = 64
     static let maxIdentifierLength = 256
@@ -348,16 +419,15 @@ enum PinViewTree {
         var steps = 0
         while let view = current, view !== window, steps < maxDepth {
             if view === boundary, view !== deepest { break }
-            if usableIdentifier(view) != nil, let target = identity(of: view, in: window) { return (view, target) }
+            if anchorIdentifier(view) != nil, let found = identity(of: view, in: window) { return found }
             if siblingsBehind, let point, let behind = identifiedSiblingBehind(view, at: point, in: window),
-               let target = identity(of: behind, in: window) {
-                return (behind, target)
+               let found = identity(of: behind, in: window) {
+                return found
             }
             current = view.superview
             steps += 1
         }
-        guard let path = path(to: deepest, in: window) else { return nil }
-        return (deepest, path)
+        return path(to: deepest, in: window)
     }
 
     /// The wrapper whose renderer flattens views (React Native's Fabric): only under it does a pin take
@@ -376,21 +446,30 @@ enum PinViewTree {
         for sibling in parent.subviews[..<index].reversed() {
             looked += 1
             if looked > 64 { break }
-            guard !sibling.isHidden, sibling.alpha > 0.01, usableIdentifier(sibling) != nil else { continue }
-            if sibling.convert(sibling.bounds, to: window).contains(point) { return sibling }
+            guard !sibling.isHidden, sibling.alpha > 0.01, usableIdentifier(sibling) != nil,
+                  sibling.convert(sibling.bounds, to: window).contains(point) else { continue }
+            // Its identifier checked against the spec's rules only once it holds the point.
+            if anchorIdentifier(sibling) != nil { return sibling }
         }
         return nil
     }
 
-    /// A view's own identity: `id:` with its identifier (inside a table or collection cell, where
-    /// rows often share identifiers: the cell's path then `#<identifier>`), else its path.
+    /// A view's own identity, with the view it names: `id:` with its identifier (inside a table or
+    /// collection cell, where rows often share identifiers: the cell's path then `id:<identifier>`),
+    /// else its path (which may name an ancestor: see `path`).
     @MainActor
-    static func identity(of view: UIView, in window: UIWindow) -> String? {
-        guard let identifier = usableIdentifier(view) else { return path(to: view, in: window) }
+    static func identity(of view: UIView, in window: UIWindow) -> (view: UIView, target: String)? {
+        guard let identifier = anchorIdentifier(view) else { return path(to: view, in: window) }
         if let cell = cell(containing: view) {
-            return path(to: cell, in: window, leaf: identifierComponent(identifier))
+            return path(to: cell, in: window, leaf: (view, idPrefix + identifier))
         }
-        return idPrefix + identifier
+        return (view, idPrefix + identifier)
+    }
+
+    /// `identity(of:in:)` when it names `view` itself (not an ancestor its path stopped at).
+    @MainActor
+    static func exactIdentity(of view: UIView, in window: UIWindow) -> String? {
+        identity(of: view, in: window).flatMap { $0.view === view ? $0.target : nil }
     }
 
     @MainActor
@@ -412,6 +491,18 @@ enum PinViewTree {
         return false
     }
 
+    /// How far `scrollView` has scrolled from its content's top-left corner, insets included (as
+    /// `anchorFrame` measures the content, and as Android's scroll offsets are): 0 at rest under a
+    /// navigation bar, where `contentOffset` is minus the bar's height; at least 0 (an overscroll as
+    /// 0), as the spec takes it. Capture and placement both measure it so, so the difference
+    /// between two is exact.
+    @MainActor
+    static func scrollOffset(of scrollView: UIScrollView) -> CGPoint {
+        let inset = scrollView.adjustedContentInset
+        let x = scrollView.contentOffset.x + inset.left, y = scrollView.contentOffset.y + inset.top
+        return CGPoint(x: x.isFinite ? max(0, x) : 0, y: y.isFinite ? max(0, y) : 0)
+    }
+
     /// The frame (window points) a target's offset is measured in: its bounds; for a scroll view,
     /// its whole scrollable content (insets included, at least its bounds' size), so the point
     /// moves with the content.
@@ -420,12 +511,18 @@ enum PinViewTree {
         guard let scrollView = view as? UIScrollView, !(view is UITextView) else {
             return view.convert(view.bounds, to: window)
         }
+        return scrollView.convert(contentRect(of: scrollView), to: window)
+    }
+
+    /// A scroll view's whole scrollable content in its own coordinates, insets included, at least
+    /// its bounds' size: every point it can scroll into view.
+    @MainActor
+    static func contentRect(of scrollView: UIScrollView) -> CGRect {
         let inset = scrollView.adjustedContentInset
         let size = scrollView.contentSize
-        let content = CGRect(x: -inset.left, y: -inset.top,
-                             width: max(size.width + inset.left + inset.right, scrollView.bounds.width),
-                             height: max(size.height + inset.top + inset.bottom, scrollView.bounds.height))
-        return scrollView.convert(content, to: window)
+        return CGRect(x: -inset.left, y: -inset.top,
+                      width: max(size.width + inset.left + inset.right, scrollView.bounds.width),
+                      height: max(size.height + inset.top + inset.bottom, scrollView.bounds.height))
     }
 
     /// The nearest table or collection cell holding `view` (itself included).
@@ -441,65 +538,146 @@ enum PinViewTree {
         return nil
     }
 
-    /// Marks a path's last component as an identifier within the view above it.
-    static let identifierMarker = "#"
-
-    /// `#<identifier>`, with `%` and `/` escaped.
-    static func identifierComponent(_ identifier: String) -> String {
-        identifierMarker + identifier.replacingOccurrences(of: "%", with: "%25").replacingOccurrences(of: "/", with: "%2F")
-    }
-
-    /// The identifier in a `#<identifier>` component.
-    static func identifier(inComponent component: String) -> String? {
-        guard component.hasPrefix(identifierMarker) else { return nil }
-        let escaped = String(component.dropFirst(identifierMarker.count))
-        guard let identifier = escaped.removingPercentEncoding, !identifier.isEmpty else { return nil }
-        return identifier
-    }
-
     /// `path:<ViewControllerClass>/<ViewClass>[<index>]/…` from the nearest view controller's
-    /// root view (exclusive) down to `view`, then `leaf` when given; a table or collection cell as
-    /// `<CellClass>@<section>,<row>`. At most 24 levels: deeper paths keep the deepest 24 behind
-    /// `*`. Nil when `view` isn't in `window`.
+    /// root view (exclusive) down to `view`, then `leaf` when given (an identified view in a cell,
+    /// as `id:<identifier>`); a table or collection cell as `<CellClass>:s<section>[<row>]`; with
+    /// the view it names. Every level is an `AnchorPath` segment (`segmentName`). A level that
+    /// can't be one (an index over 9,999), and every level past 24 in all or past 512 characters,
+    /// is left out with the levels under it: the path then names the deepest ancestor that fits,
+    /// never a cut one. Nil when `view` isn't in `window`.
     @MainActor
-    static func path(to view: UIView, in window: UIWindow, leaf: String? = nil) -> String? {
-        var components: [String] = leaf.map { [$0] } ?? []
+    static func path(to view: UIView, in window: UIWindow,
+                     leaf: (view: UIView, segment: String)? = nil) -> (view: UIView, target: String)? {
+        var levels: [(view: UIView, segment: String?)] = leaf.map { [($0.view, $0.segment)] } ?? []
         var current: UIView? = view
-        var rootName: String?
+        var root: (view: UIView, name: String)?
         var steps = 0
         while let candidate = current, steps < maxDepth {
             steps += 1
             if let controller = candidate.next as? UIViewController, controller.viewIfLoaded === candidate {
-                rootName = className(controller)
+                root = (candidate, className(controller))
                 break
             }
             if candidate === window {
-                rootName = className(window)
+                root = (candidate, className(window))
                 break
             }
             guard let superview = candidate.superview else { return nil }
             if let cell = candidate as? UITableViewCell, let table = ancestor(of: cell, as: UITableView.self),
                let indexPath = table.indexPath(for: cell) {
-                components.append("\(className(cell))@\(indexPath.section),\(indexPath.row)")
+                levels.append((cell, cellSegment(cell, section: indexPath.section, row: indexPath.row)))
                 current = table
                 continue
             }
             if let cell = candidate as? UICollectionViewCell, let collection = ancestor(of: cell, as: UICollectionView.self),
                let indexPath = collection.indexPath(for: cell) {
-                components.append("\(className(cell))@\(indexPath.section),\(indexPath.item)")
+                levels.append((cell, cellSegment(cell, section: indexPath.section, row: indexPath.item)))
                 current = collection
                 continue
             }
-            let index = superview.subviews.firstIndex { $0 === candidate } ?? 0
-            components.append("\(className(candidate))[\(index)]")
+            let segment = siblingIndex(of: candidate, in: superview).flatMap { index in
+                index <= maxIndex ? segmentName(className(candidate), max: 64) + "[\(index)]" : nil
+            }
+            levels.append((candidate, segment))
             current = superview
         }
-        guard let rootName else { return nil }
-        components.reverse()
-        if components.count > PinAnchor.maxLevels {
-            components = [cutMarker] + components.suffix(PinAnchor.maxLevels)
+        guard let root else { return nil }
+        var target = pathPrefix + rootSegment(root.name)
+        var named = root.view
+        var count = 1
+        for level in levels.reversed() {
+            guard let segment = level.segment, count < PinAnchor.maxLevels,
+                  target.utf8.count + 1 + segment.utf8.count <= maxPathLength else { break }
+            target += "/" + segment
+            named = level.view
+            count += 1
         }
-        return pathPrefix + ([rootName] + components).joined(separator: "/")
+        return (named, target)
+    }
+
+    /// `view`'s index among `parent`'s subviews, as a path level counts it:
+    /// under a scroll view, UIKit's own views there (`isScrollChrome`) aren't counted, as UIKit
+    /// adds, removes and moves them on its own (the scroll indicators go to the end on every
+    /// flash, after content added since). Nil for one of those views itself (no level names it),
+    /// or when `view` isn't in `parent`.
+    @MainActor
+    static func siblingIndex(of view: UIView, in parent: UIView) -> Int? {
+        guard let scrollView = parent as? UIScrollView else {
+            return parent.subviews.firstIndex { $0 === view }
+        }
+        var index = 0
+        for sibling in scrollView.subviews {
+            if isScrollChrome(sibling, in: scrollView) {
+                if sibling === view { return nil }
+                continue
+            }
+            if sibling === view { return index }
+            index += 1
+        }
+        return nil
+    }
+
+    /// `parent`'s subviews a path level counts (`siblingIndex`), in order.
+    @MainActor
+    static func countedSubviews(of parent: UIView) -> [UIView] {
+        guard let scrollView = parent as? UIScrollView else { return parent.subviews }
+        return scrollView.subviews.filter { !isScrollChrome($0, in: scrollView) }
+    }
+
+    /// Class name parts of the views UIKit itself adds under every scroll view (tables,
+    /// collections and text views included) and moves among its subviews on its own, never the
+    /// app's content: the scroll indicators (`_UIScrollViewScrollIndicator`, one per axis shown,
+    /// added when the scroll view joins a window, moved after the content on each flash or scroll,
+    /// removed when hidden) and iOS 26's scroll edge effect hosts (`_UITouchPassthroughView`, one
+    /// under the content and one over it, added at the first layout, holding `ScrollEdgeEffectView`).
+    static let scrollChromeNames = ["ScrollIndicator", "TouchPassthrough", "ScrollEdgeEffect"]
+    @MainActor private static var scrollChromeClasses: [ObjectIdentifier: Bool] = [:]
+
+    /// Whether `view`, a subview of `scrollView`, is one of UIKit's own (`scrollChromeNames`, from a
+    /// system framework) or the scroll view's refresh control (which UIKit puts first among the
+    /// subviews whenever the app sets it). Cached per class.
+    @MainActor
+    static func isScrollChrome(_ view: UIView, in scrollView: UIScrollView) -> Bool {
+        if let refresh = scrollView.refreshControl, refresh === view { return true }
+        return isSystemClass(of: view, named: scrollChromeNames, cache: &scrollChromeClasses)
+    }
+
+    /// A path's first level: `path:` and the root's class, as one segment.
+    static func rootSegment(_ name: String) -> String {
+        segmentName(name, max: 64 - pathPrefix.count)
+    }
+
+    /// A cell's level, `<CellClass>:s<section>[<row>]`; nil when the section or row is over 9,999.
+    @MainActor
+    static func cellSegment(_ cell: UIView, section: Int, row: Int) -> String? {
+        guard (0...maxIndex).contains(section), (0...maxIndex).contains(row) else { return nil }
+        let marker = cellMarker + String(section)
+        return segmentName(className(cell), max: 64 - marker.count) + marker + "[\(row)]"
+    }
+
+    /// `name` as the name part of an `AnchorPath` segment: every character but letters, digits,
+    /// `_`, `.` and `-` as `_` (`:` too, which marks a cell), a `_` first when it starts with
+    /// neither a letter nor `_`, a digit past 6 in a row left out, at most `max` characters.
+    static func segmentName(_ name: String, max: Int) -> String {
+        var out = String.UnicodeScalarView()
+        var digits = 0
+        for scalar in name.unicodeScalars {
+            var kept = scalar
+            switch scalar {
+            case "0"..."9":
+                digits += 1
+                if digits > 6 { continue }
+            case "a"..."z", "A"..."Z", "_", ".", "-":
+                digits = 0
+            default:
+                kept = "_"
+                digits = 0
+            }
+            if out.isEmpty, !("a"..."z").contains(kept), !("A"..."Z").contains(kept), kept != "_" { out.append("_") }
+            out.append(kept)
+        }
+        let named = String(String.UnicodeScalarView(out.prefix(max)))
+        return named.isEmpty ? "_" : named
     }
 
     /// A class's name without generic parameters, at most 64 characters.
@@ -519,6 +697,16 @@ enum PinViewTree {
         }
         guard let provider = wrapperIdentifier, let identifier = provider(view), !identifier.isEmpty,
               identifier.count <= maxIdentifierLength else { return nil }
+        return identifier
+    }
+
+    /// The view's identifier when `id:<identifier>` is an `AnchorPath` segment (the server refuses
+    /// an anchor with white space, `@`, 7 digits in a row, `/` or any other character in it): never
+    /// rewritten, so a view whose identifier doesn't fit is found by an ancestor's, or its path.
+    @MainActor
+    static func anchorIdentifier(_ view: UIView) -> String? {
+        guard let identifier = usableIdentifier(view), !identifier.contains("/"),
+              AnchorPathCheck.isValid(idPrefix + identifier) else { return nil }
         return identifier
     }
 
@@ -552,42 +740,75 @@ final class PinTargetResolver {
     struct Location: Equatable {
         var frame: CGRect
         var visible: CGRect
+        /// The view placement asks whether an off-screen point can be scrolled to
+        /// (`PinPlacer.canScroll`): the target, or its list for a row. Nil for a wrapper's
+        /// `content:` target (an edge marker then, as before).
+        var view: UIView?
     }
 
     let window: UIWindow
+    /// The view targets must be in (itself included): the presented sheet on top, so a pin whose
+    /// target is on the screen under it (or anywhere else off the sheet) is never placed. Nil: the
+    /// whole window.
+    let scope: UIView?
     static let maxIndexedViews = 8000
     static let maxIndexedControllers = 500
 
     private var identifiers: [String: [UIView]]?
     private var controllers: [String: [UIViewController]]?
-    private var descendants: [ObjectIdentifier: DescendantIndex] = [:]
     /// The wrappers' `content:` targets in this window, built on the first one asked for (`ContentAnchoring`).
     var contentTargets: [String: ContentAnchoring.Located]?
     /// The wrappers' `content:` scroll containers in this window, built on the first one asked for.
     var contentScrolls: [String: ContentAnchoring.ScrollLocated]?
 
-    init(window: UIWindow) {
+    init(window: UIWindow, scope: UIView? = nil) {
         self.window = window
+        self.scope = scope
+    }
+
+    /// Whether `view` is in `scope` (always, with no scope).
+    func inScope(_ view: UIView?) -> Bool {
+        guard let scope else { return true }
+        guard let view else { return false }
+        return view === scope || view.isDescendant(of: scope)
     }
 
     /// The target's location: its view (visible, in this window), or its row's when the row is
-    /// off screen. Nil when it can't be found.
-    func locate(_ target: String) -> Location? {
+    /// off screen. Nil when it can't be found. `near` (window points: where the pin's content is
+    /// now by its scroll offset, placement's step 3) picks between the views a path an older SDK
+    /// (0.7.0 and earlier) wrote can name under a scroll view: the visible one whose frame
+    /// holds it (`resolvePath`).
+    func locate(_ target: String, near expected: CGPoint? = nil) -> Location? {
         if target.hasPrefix(ContentAnchoring.prefix) {
             return ContentAnchoring.locate(target, in: window, resolver: self)
         }
         if target.hasPrefix(PinViewTree.idPrefix) {
-            guard let view = view(withIdentifier: String(target.dropFirst(PinViewTree.idPrefix.count))) else { return nil }
+            guard let view = view(withIdentifier: String(target.dropFirst(PinViewTree.idPrefix.count))),
+                  inScope(view) else { return nil }
             return location(of: view)
         }
-        guard let resolved = resolvePath(target) else { return nil }
+        let prefer = expected.map { point in
+            { [self] (resolved: Resolved) -> Bool in
+                if case let .view(view) = resolved, !isVisible(view) { return false }
+                return frame(of: resolved).insetBy(dx: -1, dy: -1).contains(point)
+            }
+        }
+        guard let resolved = resolvePath(target, prefer: prefer) else { return nil }
         switch resolved {
         case let .view(view):
-            guard isVisible(view) else { return nil }
+            guard isVisible(view), inScope(view) else { return nil }
             return location(of: view)
-        case let .row(container, rect):
-            let frame = container.convert(rect, to: window)
-            return Location(frame: frame, visible: visibleArea(from: container))
+        case let .row(container, _):
+            guard inScope(container) else { return nil }
+            return Location(frame: frame(of: resolved), visible: visibleArea(from: container), view: container)
+        }
+    }
+
+    /// A reading's frame in window points (a scroll view's: its whole content, `anchorFrame`).
+    private func frame(of resolved: Resolved) -> CGRect {
+        switch resolved {
+        case let .view(view): return location(of: view).frame
+        case let .row(container, rect): return container.convert(rect, to: window)
         }
     }
 
@@ -601,12 +822,15 @@ final class PinTargetResolver {
         let view: UIView?
         if container.hasPrefix(PinViewTree.idPrefix) {
             view = self.view(withIdentifier: String(container.dropFirst(PinViewTree.idPrefix.count)))
-        } else if case let .view(found)? = resolvePath(container) {
+        } else if case let .view(found)? = resolvePath(container, prefer: { [self] resolved in
+            if case let .view(view) = resolved { return view is UIScrollView && isVisible(view) }
+            return false
+        }) {
             view = found
         } else {
             view = nil
         }
-        guard let scrollView = view as? UIScrollView, isVisible(scrollView) else { return nil }
+        guard let scrollView = view as? UIScrollView, isVisible(scrollView), inScope(scrollView) else { return nil }
         return scrollView
     }
 
@@ -636,9 +860,9 @@ final class PinTargetResolver {
     private func location(of view: UIView) -> Location {
         // A scroll view as a target (a pin in a gap): its content, seen through itself.
         if view is UIScrollView, !(view is UITextView) {
-            return Location(frame: PinViewTree.anchorFrame(of: view, in: window), visible: visibleArea(from: view))
+            return Location(frame: PinViewTree.anchorFrame(of: view, in: window), visible: visibleArea(from: view), view: view)
         }
-        return Location(frame: view.convert(view.bounds, to: window), visible: visibleArea(from: view.superview))
+        return Location(frame: view.convert(view.bounds, to: window), visible: visibleArea(from: view.superview), view: view)
     }
 
     /// The one visible view with `identifier`; nil when none or several have it (which one was
@@ -649,105 +873,43 @@ final class PinTargetResolver {
         return views.first
     }
 
-    private func resolvePath(_ target: String) -> Resolved? {
+    /// The most ways one path is read (`resolvePath`), and the most levels walked in all.
+    static let maxReadings = 8
+    static let maxWalkSteps = 512
+    /// How many of UIKit's views under a scroll view a level an older SDK wrote may
+    /// have counted (`candidates`): two scroll indicators, two scroll edge effect hosts and a
+    /// refresh control.
+    static let maxChromeCounted = 5
+
+    /// What `target` names. A level under a scroll view can be read more than one way (a path
+    /// written by 0.7.0 and earlier counted UIKit's own views there, which move: `candidates`),
+    /// so the readings are walked in order, likeliest first: with `prefer`, the first reading it
+    /// takes (of at most `maxReadings`), else the first. Every reading's levels match by class.
+    private func resolvePath(_ target: String, prefer: ((Resolved) -> Bool)? = nil) -> Resolved? {
         guard target.hasPrefix(PinViewTree.pathPrefix) else { return nil }
         let parts = target.dropFirst(PinViewTree.pathPrefix.count).split(separator: "/", omittingEmptySubsequences: false)
-            .map(String.init)
-        guard let rootName = parts.first else { return nil }
-        var components = Array(parts.dropFirst())
-        let cut = components.first == PinViewTree.cutMarker
-        if cut { components.removeFirst() }
-        guard !components.contains(PinViewTree.cutMarker), components.count <= PinAnchor.maxLevels,
-              !(cut && components.isEmpty) else { return nil }
-        // An identifier component only last.
-        if let marked = components.firstIndex(where: { $0.hasPrefix(PinViewTree.identifierMarker) }),
-           marked != components.count - 1 { return nil }
-        for root in roots(named: rootName) {
-            let resolved = cut ? searchCut(components, under: root) : walk(components, from: root)
-            if let resolved { return resolved }
-        }
-        return nil
-    }
-
-    /// The most starting views a cut path is tried from (the first ones, breadth first).
-    static let maxCutCandidates = 50
-
-    /// A path cut at the top (`root/*/suffix`): the first view under `root` (breadth first) the
-    /// kept suffix walks from. Bounded: the per-root index, the candidates per (root, first
-    /// component) found once per resolver, at most `maxCutCandidates` of them tried.
-    private func searchCut(_ components: [String], under root: UIView) -> Resolved? {
-        guard let first = components.first else { return nil }
-        for candidate in cutCandidates(first, under: root) {
-            cutWalksForTests += 1
-            if let resolved = walk(components, from: candidate) { return resolved }
-        }
-        return nil
-    }
-
-    private struct CutKey: Hashable {
-        var root: ObjectIdentifier
-        var first: String
-    }
-
-    private var cutCandidateCache: [CutKey: [UIView]] = [:]
-
-    /// The views a cut path's first component can start from under `root`, cached.
-    private func cutCandidates(_ first: String, under root: UIView) -> [UIView] {
-        let key = CutKey(root: ObjectIdentifier(root), first: first)
-        if let cached = cutCandidateCache[key] { return cached }
-        let index = descendantIndex(of: root)
-        var candidates: [UIView]
-        if first.hasPrefix(PinViewTree.identifierMarker) {
-            candidates = [root]
-        } else if first.contains("@") {
-            candidates = index.lists
-        } else if first.hasSuffix("]"), let open = first.lastIndex(of: "["),
-                  let position = Int(first[first.index(after: open)..<first.index(before: first.endIndex)]),
-                  position >= 0 {
-            let name = String(first[..<open])
-            candidates = []
-            for view in index.byClass[name] ?? [] where candidates.count < Self.maxCutCandidates {
-                guard let parent = view.superview, parent !== root else { continue }
-                let siblings = parent.subviews
-                if position < siblings.count, siblings[position] === view { candidates.append(parent) }
+        guard let rootName = parts.first, parts.count <= PinAnchor.maxLevels else { return nil }
+        let components = parts.dropFirst()
+        // An identifier only last.
+        if let marked = components.firstIndex(where: { $0.hasPrefix(PinViewTree.idPrefix) }),
+           marked != components.endIndex - 1 { return nil }
+        var first: Resolved?
+        var chosen: Resolved?
+        var readings = 0
+        var steps = 0
+        for root in roots(named: String(rootName)) {
+            let stopped = walk(components, from: root, steps: &steps) { resolved in
+                readings += 1
+                if first == nil { first = resolved }
+                if let prefer, prefer(resolved) {
+                    chosen = resolved
+                    return true
+                }
+                return prefer == nil || readings >= Self.maxReadings
             }
-        } else {
-            candidates = []
+            if stopped || steps >= Self.maxWalkSteps { break }
         }
-        candidates = Array(candidates.prefix(Self.maxCutCandidates))
-        cutCandidateCache[key] = candidates
-        return candidates
-    }
-
-    /// How many cut-path walks were tried. For tests.
-    private(set) var cutWalksForTests = 0
-
-    /// How many (root, first component) candidate lists were built. For tests.
-    var cutCandidateListsBuiltForTests: Int { cutCandidateCache.count }
-
-    private struct DescendantIndex {
-        var byClass: [String: [UIView]] = [:]
-        var lists: [UIView] = []
-    }
-
-    /// `root`'s visible descendants by class name, and its tables and collections, breadth first,
-    /// at most `maxIndexedViews`; built once per root.
-    private func descendantIndex(of root: UIView) -> DescendantIndex {
-        let key = ObjectIdentifier(root)
-        if let built = descendants[key] { return built }
-        var index = DescendantIndex()
-        var queue: [UIView] = root.subviews
-        var head = 0
-        while head < queue.count, head < Self.maxIndexedViews {
-            let view = queue[head]
-            head += 1
-            guard !view.isHidden, view.alpha > 0.01 else { continue }
-            index.byClass[PinViewTree.className(view), default: []].append(view)
-            if view is UITableView || view is UICollectionView { index.lists.append(view) }
-            if queue.count < Self.maxIndexedViews { queue.append(contentsOf: view.subviews) }
-        }
-        descendants[key] = index
-        return index
+        return chosen ?? first
     }
 
     /// The visible view with `identifier` in `root`'s subtree (itself included), breadth first,
@@ -771,54 +933,81 @@ final class PinTargetResolver {
             guard let view = controller.viewIfLoaded, view.window === window else { return nil }
             return view
         }
-        if roots.isEmpty, PinViewTree.className(window) == name { roots = [window] }
+        if roots.isEmpty, PinViewTree.rootSegment(PinViewTree.className(window)) == name { roots = [window] }
         return roots
     }
 
-    private func walk(_ components: [String], from root: UIView) -> Resolved? {
-        var current = root
-        for component in components {
-            if component.hasPrefix(PinViewTree.identifierMarker) {
-                guard let identifier = PinViewTree.identifier(inComponent: component),
-                      let found = descendant(of: current, withIdentifier: identifier) else { return nil }
-                current = found
-                continue
-            }
-            if let at = component.firstIndex(of: "@") {
-                let numbers = component[component.index(after: at)...].split(separator: ",").compactMap { Int($0) }
-                guard numbers.count == 2, numbers[0] >= 0, numbers[1] >= 0 else { return nil }
-                let section = numbers[0], row = numbers[1]
-                if let table = current as? UITableView {
-                    guard section < table.numberOfSections, row < table.numberOfRows(inSection: section) else { return nil }
-                    let indexPath = IndexPath(row: row, section: section)
-                    if let cell = table.cellForRow(at: indexPath) {
-                        current = cell
-                        continue
-                    }
-                    return .row(table, table.rectForRow(at: indexPath))
-                }
-                if let collection = current as? UICollectionView {
-                    guard section < collection.numberOfSections,
-                          row < collection.numberOfItems(inSection: section) else { return nil }
-                    let indexPath = IndexPath(item: row, section: section)
-                    if let cell = collection.cellForItem(at: indexPath) {
-                        current = cell
-                        continue
-                    }
-                    guard let attributes = collection.layoutAttributesForItem(at: indexPath) else { return nil }
-                    return .row(collection, attributes.frame)
-                }
-                return nil
-            }
-            guard component.hasSuffix("]"), let open = component.lastIndex(of: "["),
-                  let index = Int(component[component.index(after: open)..<component.index(before: component.endIndex)]),
-                  index >= 0 else { return nil }
-            let name = String(component[..<open])
-            let subviews = current.subviews
-            guard index < subviews.count, PinViewTree.className(subviews[index]) == name else { return nil }
-            current = subviews[index]
+    /// Hands `found` each reading of `components` from `current`, in `candidates`' order, until it
+    /// returns true (then true). False when every reading was handed over; true too when the walk
+    /// ran out of steps (`maxWalkSteps`).
+    private func walk(_ components: ArraySlice<Substring>, from current: UIView, steps: inout Int,
+                      found: (Resolved) -> Bool) -> Bool {
+        steps += 1
+        guard steps <= Self.maxWalkSteps else { return true }
+        guard let component = components.first else { return found(.view(current)) }
+        let rest = components.dropFirst()
+        if component.hasPrefix(PinViewTree.idPrefix) {
+            let identifier = String(component.dropFirst(PinViewTree.idPrefix.count))
+            guard let next = descendant(of: current, withIdentifier: identifier) else { return false }
+            return walk(rest, from: next, steps: &steps, found: found)
         }
-        return .view(current)
+        guard component.hasSuffix("]"), let open = component.lastIndex(of: "["),
+              let index = Int(component[component.index(after: open)..<component.index(before: component.endIndex)]),
+              index >= 0 else { return false }
+        let name = component[..<open]
+        // A cell, by its index path: `<CellClass>:s<section>[<row>]`.
+        if let marker = name.range(of: PinViewTree.cellMarker, options: .backwards) {
+            guard let section = Int(name[marker.upperBound...]), section >= 0 else { return false }
+            let row = index
+            if let table = current as? UITableView {
+                guard section < table.numberOfSections, row < table.numberOfRows(inSection: section) else { return false }
+                let indexPath = IndexPath(row: row, section: section)
+                if let cell = table.cellForRow(at: indexPath) { return walk(rest, from: cell, steps: &steps, found: found) }
+                return found(.row(table, table.rectForRow(at: indexPath)))
+            }
+            if let collection = current as? UICollectionView {
+                guard section < collection.numberOfSections,
+                      row < collection.numberOfItems(inSection: section) else { return false }
+                let indexPath = IndexPath(item: row, section: section)
+                if let cell = collection.cellForItem(at: indexPath) {
+                    return walk(rest, from: cell, steps: &steps, found: found)
+                }
+                guard let attributes = collection.layoutAttributesForItem(at: indexPath) else { return false }
+                return found(.row(collection, attributes.frame))
+            }
+            return false
+        }
+        for candidate in candidates(named: name, index: index, in: current) {
+            if walk(rest, from: candidate, steps: &steps, found: found) { return true }
+        }
+        return false
+    }
+
+    /// The subviews of `parent` a level `<name>[<index>]` can name, of that class, likeliest first.
+    /// Outside a scroll view: the subview at `index`. Under one: (1) as this SDK
+    /// counts (`PinViewTree.siblingIndex`, UIKit's own views left out); (2) as iOS 0.7.0 and earlier
+    /// counted (every subview), with UIKit's views where they are now; (3) as those counted with up
+    /// to `maxChromeCounted` of UIKit's views ahead of it then that have moved since (the scroll
+    /// indicators after a flash): 1, 2, … fewer, as this SDK counts.
+    private func candidates(named name: Substring, index: Int, in parent: UIView) -> [UIView] {
+        func matches(_ view: UIView) -> Bool {
+            PinViewTree.segmentName(PinViewTree.className(view), max: 64) == name
+        }
+        let subviews = parent.subviews
+        guard let scrollView = parent as? UIScrollView else {
+            return index < subviews.count && matches(subviews[index]) ? [subviews[index]] : []
+        }
+        let counted = PinViewTree.countedSubviews(of: scrollView)
+        var found: [UIView] = []
+        func add(_ view: UIView) {
+            if matches(view), !found.contains(where: { $0 === view }) { found.append(view) }
+        }
+        if index < counted.count { add(counted[index]) }
+        if index < subviews.count, !PinViewTree.isScrollChrome(subviews[index], in: scrollView) { add(subviews[index]) }
+        for fewer in 1...Self.maxChromeCounted where index - fewer >= 0 && index - fewer < counted.count {
+            add(counted[index - fewer])
+        }
+        return found
     }
 
     private func isVisible(_ view: UIView) -> Bool {
@@ -838,7 +1027,7 @@ final class PinTargetResolver {
     /// Visible views by identifier, in front-to-back walk order (breadth first), bounded.
     private func buildIdentifierIndex() {
         var index: [String: [UIView]] = [:]
-        var queue: [UIView] = [window]
+        var queue: [UIView] = [scope ?? window]
         var head = 0
         while head < queue.count, head < Self.maxIndexedViews {
             let view = queue[head]
@@ -857,7 +1046,7 @@ final class PinTargetResolver {
         while head < queue.count, head < Self.maxIndexedControllers {
             let controller = queue[head]
             head += 1
-            index[PinViewTree.className(controller), default: []].append(controller)
+            index[PinViewTree.rootSegment(PinViewTree.className(controller)), default: []].append(controller)
             queue.append(contentsOf: controller.children)
             if let presented = controller.presentedViewController, presented.presentingViewController === controller {
                 queue.append(presented)

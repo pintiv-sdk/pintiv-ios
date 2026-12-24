@@ -108,9 +108,10 @@ final class PinCanvasView: UIScrollView, UIScrollViewDelegate {
     }
 }
 
-/// The pin (the design's "Feedback pin"): two layers, a white backing (the teardrop filled
-/// white, with a white edge outside it) under the teardrop with the speech bubble cut out of it,
-/// so the bubble shows white, not the screenshot, on any background. Its tip marks the tapped spot.
+/// The pin (the design's "Feedback pin"): two layers, a backing in the pin's edge color (the
+/// teardrop filled with it, with an edge of it outside) under the teardrop with the speech bubble
+/// cut out of it, so the bubble shows the edge color, not the screenshot, on any background. The
+/// edge color is white, or the dark ink on a light pin color (`PinEdge`). Its tip marks the tapped spot.
 final class PinView: UIView {
     /// The pin's drawn size (the design's 27 × 32 pt); the view is larger, for a 44 pt touch
     /// target and room for the white edge and the shadow.
@@ -121,8 +122,8 @@ final class PinView: UIView {
     static let edgeWidth: CGFloat = 2
 
     private var color: UIColor
-    /// The white backing: the outline filled white with the white edge around it. It fills the
-    /// bubble, so the bubble reads white on any screen.
+    /// The backing: the outline filled with the edge color, with an edge of it around. It fills the
+    /// bubble, so the bubble reads on any screen.
     private let edge = CAShapeLayer()
     /// The brand-colored pin, the bubble cut out (even-odd), on top of the backing.
     private let fill = CAShapeLayer()
@@ -131,8 +132,6 @@ final class PinView: UIView {
         self.color = color
         super.init(frame: CGRect(origin: .zero, size: Self.viewSize))
         backgroundColor = .clear
-        edge.fillColor = UIColor.white.cgColor
-        edge.strokeColor = UIColor.white.cgColor
         edge.lineWidth = Self.edgeWidth * 2
         edge.lineJoin = .round
         PintivPinPath.applyShadow(to: edge)
@@ -169,9 +168,24 @@ final class PinView: UIView {
                          y: point.y - Self.tipInView.y + bounds.height / 2)
     }
 
+    /// The pin's color and its edge color (white, or the ink on a light color), resolved for the
+    /// view's appearance.
     private func applyColor() {
-        fill.fillColor = color.resolvedColor(with: traitCollection).cgColor
+        let resolved = color.resolvedColor(with: traitCollection)
+        fill.fillColor = resolved.cgColor
+        let edgeColor = PinEdge.edge(PintivBranding.RGB(resolved, traits: traitCollection)).cgColor
+        edge.fillColor = edgeColor
+        edge.strokeColor = edgeColor
     }
+
+    /// A new brand color (a fresh config's Branding, while the pin shows).
+    func setColor(_ color: UIColor) {
+        self.color = color
+        applyColor()
+    }
+
+    /// The edge color as drawn (the backing's fill), for tests.
+    var edgeColor: CGColor? { edge.fillColor }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)

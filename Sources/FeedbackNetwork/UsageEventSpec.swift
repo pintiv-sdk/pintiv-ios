@@ -54,7 +54,8 @@ package enum UsageEventSpec {
     /// `from` on the reaction events: the web's four, and iOS's `long_press` (a long press's quick
     /// reactions).
     package static let reactionSources = ["chip", "picker", "frequent", "search", "long_press"]
-    /// `from` on `pinUpvoted` and `pinUnupvoted` (iOS sends `box` and `picker`).
+    /// `from` on `pinUpvoted` and `pinUnupvoted`, the spec's three (iOS sends `box` alone now;
+    /// `picker`, deprecated, is still the spec's for older builds).
     package static let upvoteSources = ["box", "picker", "similar"]
     /// The filters `pinsFiltersApplied` says differ from their defaults, each a yes or no.
     package static let filterNames = ["show", "appVersion", "when", "status", "type"]
@@ -62,6 +63,8 @@ package enum UsageEventSpec {
     package static let updatesVia = ["app", "pintiv"]
     /// `source` on `imageAttached` (iOS only ever sends `picker`).
     package static let imageSources = ["picker", "paste", "drop"]
+    /// `answer` on `reporterAskAnswered` ("Is this fixed for you?"; Not now is `reporterAskDismissed`).
+    package static let fixAskAnswers = ["fixed", "still_happening"]
 
     /// `reason` on `webViewCoveredWhole`: why a web view in a screenshot was covered whole instead
     /// of only its page's password and one-time-code fields.
@@ -102,7 +105,18 @@ package enum UsageEventSpec {
         "pickScreenCancelled": ["sent": count],
         "launcherMoved": ["side": Prop(.oneOf(["left", "right"]), required: true)],
         "pinModeLeftToScroll": [:],
-        "pinRedropped": ["via": Prop(.oneOf(["swipe_down"]), required: true)],
+        // The web's scroll under pin mode (sdk-web sends it); iOS doesn't.
+        "pinModeScrolled": ["axis": Prop(.oneOf(["x", "y"]), required: true)],
+        "pinRedropped": ["via": Prop(.oneOf(["swipe_down", "close_button"]), required: true)],
+        // The comment sheet's × or grabber, counted at the tap.
+        "commentSheetClosed": [
+            "via": Prop(.oneOf(["close_button", "swipe_down"]), required: true),
+            "kept": Prop(.bool, required: true),
+            "pinModeOn": Prop(.bool, required: true),
+        ],
+        // The comment sheet swiped down with something in it: "Discard your comment?" and its answer.
+        "discardPromptShown": [:],
+        "discardPromptAnswered": ["answer": Prop(.oneOf(["keep", "discard"]), required: true)],
         "pinPlaced": [:],
         "areaSelected": [:],
         "reviewOpened": [:],
@@ -173,6 +187,11 @@ package enum UsageEventSpec {
         "upvotedInsteadUndone": [:],
         "myFeedbackOpened": [:],
         "myFeedbackItemOpened": [:],
+        // "Is this fixed for you?" (the web, Android and iOS): the ask shown, answered (`answer`), or closed with
+        // Not now, ✕ or a tap outside. Never the comment, the answer's text, the report or the version.
+        "reporterAskShown": [:],
+        "reporterAskAnswered": ["answer": Prop(.oneOf(fixAskAnswers), required: true)],
+        "reporterAskDismissed": [:],
         "screenshotPromptShown": [:],
         "screenshotPromptAccepted": [:],
         "screenshotPromptDismissed": [:],

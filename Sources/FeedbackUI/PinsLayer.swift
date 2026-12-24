@@ -38,8 +38,9 @@ final class PinsLayerView: UIView {
     }
 }
 
-/// A numbered pin: a 28 pt white circle with a pintiv-blue 2 pt ring and number; the
-/// person's own pins are filled blue with a white ring and show "Y" instead of the number. A fixed
+/// A numbered pin: a 28 pt circle in the edge color (white, or the dark ink on a light accent) with
+/// an accent 2 pt ring and number; the person's own pins are filled with the accent, ringed in the
+/// edge color, and show "Y" in it instead of the number. A fixed
 /// pin (`PinSummary.fixed`) is a green circle with a white check instead; the person's own shows a
 /// red dot at its top right while the team's reply is new (`newReply`). Its touch target is 44 pt.
 final class NumberedPinView: UIControl {
@@ -60,7 +61,7 @@ final class NumberedPinView: UIControl {
     /// The red dot of a new team reply (the person's own pins only).
     let replyDot = UIView()
     /// The ring's color (the accent), resolved for the view's style.
-    private let ringColor: UIColor
+    private var ringColor: UIColor
     /// A soft disc behind the pin: the item just upvoted instead of a comment ("Sounds like…").
     private let halo = UIView()
     var showsHalo = false {
@@ -73,38 +74,35 @@ final class NumberedPinView: UIControl {
     /// The visible circle's diameter (the same for every style: someone's, the person's own, fixed).
     var circleDiameter: CGFloat { Self.diameter }
 
-    /// Someone's pin is a white disc with an accent ring and the number in the accent (made
-    /// readable on white); the person's own is filled with the accent, ringed in white, its "Y" in
-    /// `onPrimary` (white or near-black, whichever reads better on it), as a pin just sent. A fixed
-    /// one is green with a white check (ringed in white when it's the person's own).
+    /// Someone's pin is a disc in the accent's edge color (white, or the dark ink on a light accent:
+    /// `PinEdge`) with an accent ring and the number in the accent (made readable on white); the
+    /// person's own is filled with the accent, its ring and "Y" in the edge color, as a pin just
+    /// sent. A fixed one is green with a white check (ringed in white when it's the person's own).
     init(pin: PinSummary, theme: PintivTheme) {
         pinId = pin.id
         number = pin.number
         self.pin = pin
-        ringColor = pin.mine ? .white : pin.fixed ? Self.fixedColor : theme.primary
+        ringColor = Self.ringColor(pin, theme: theme)
         super.init(frame: CGRect(x: 0, y: 0, width: Self.touchSide, height: Self.touchSide))
         circle.isUserInteractionEnabled = false
         circle.layer.cornerRadius = Self.diameter / 2
         circle.layer.borderWidth = 2
-        circle.backgroundColor = pin.fixed ? Self.fixedColor : pin.mine ? theme.primary : .white
         circle.layer.shadowColor = UIColor.black.cgColor
         circle.layer.shadowOpacity = 0.18
         circle.layer.shadowRadius = 3
         circle.layer.shadowOffset = CGSize(width: 0, height: 1)
         halo.isUserInteractionEnabled = false
-        halo.backgroundColor = theme.primary.withAlphaComponent(0.18)
         halo.isHidden = true
         addSubview(halo)
         addSubview(circle)
         if pin.fixed {
             label.text = AnswersPinsStrings.fixedMark
             label.font = .systemFont(ofSize: 12, weight: .semibold)
-            label.textColor = .white
         } else {
             label.text = pin.mine ? PintivStrings.yourPinMark : "\(pin.number)"
             label.font = .systemFont(ofSize: !pin.mine && pin.number >= 100 ? 10 : 13, weight: .semibold)
-            label.textColor = pin.mine ? theme.onPrimary : theme.pinNumberOnWhite
         }
+        applyColors(theme)
         label.textAlignment = .center
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
@@ -126,6 +124,23 @@ final class NumberedPinView: UIControl {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    private static func ringColor(_ pin: PinSummary, theme: PintivTheme) -> UIColor {
+        pin.fixed ? (pin.mine ? .white : fixedColor) : pin.mine ? PinEdge.color(on: theme.primary) : theme.primary
+    }
+
+    /// The theme's colors (at creation, and for a fresh config's Branding).
+    func apply(theme: PintivTheme) {
+        ringColor = Self.ringColor(pin, theme: theme)
+        applyColors(theme)
+        applyRingColor()
+    }
+
+    private func applyColors(_ theme: PintivTheme) {
+        circle.backgroundColor = pin.fixed ? Self.fixedColor : pin.mine ? theme.primary : PinEdge.plainDisc(theme)
+        halo.backgroundColor = theme.primary.withAlphaComponent(0.18)
+        label.textColor = pin.fixed ? .white : pin.mine ? PinEdge.color(on: theme.primary) : PinEdge.numberOnPlainDisc(theme)
+    }
 
     /// The thread opened: the reply dot goes (the server marks the reply seen with that fetch).
     func clearReplyDot() {
@@ -176,26 +191,23 @@ final class PinsFilterButton: UIControl {
 
     init(theme: PintivTheme) {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
-        backgroundColor = theme.surface
         layer.shadowColor = UIColor(red: 0x04 / 255.0, green: 0x08 / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor
         layer.shadowOpacity = 0.2
         layer.shadowRadius = 4
         layer.shadowOffset = CGSize(width: 0, height: 2)
         let symbol = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
         icon.image = UIImage(systemName: "line.3.horizontal.decrease", withConfiguration: symbol)
-        icon.tintColor = theme.onSurface
         icon.contentMode = .center
         icon.isUserInteractionEnabled = false
         addSubview(icon)
         badge.font = .systemFont(ofSize: 10, weight: .bold)
-        badge.textColor = theme.onPrimary
-        badge.backgroundColor = theme.primary
         badge.textAlignment = .center
         badge.layer.cornerRadius = 7
         badge.clipsToBounds = true
         badge.isHidden = true
         badge.isUserInteractionEnabled = false
         addSubview(badge)
+        apply(theme: theme)
         isAccessibilityElement = true
         accessibilityTraits = .button
         accessibilityHint = PintivStrings.filtersHint
@@ -220,6 +232,14 @@ final class PinsFilterButton: UIControl {
     var tapFrame: CGRect {
         bounds.insetBy(dx: min(0, (bounds.width - TopStripGeometry.touchSide) / 2),
                        dy: min(0, (bounds.height - TopStripGeometry.touchSide) / 2))
+    }
+
+    /// The theme's colors (at creation, and for a fresh config's Branding).
+    func apply(theme: PintivTheme) {
+        backgroundColor = theme.surface
+        icon.tintColor = theme.onSurface
+        badge.textColor = theme.onPrimary
+        badge.backgroundColor = theme.primary
     }
 
     func setCount(_ value: Int) {
@@ -258,20 +278,17 @@ final class PinsStepperView: UIView {
 
     init(theme: PintivTheme) {
         super.init(frame: .zero)
-        backgroundColor = theme.inverseSurface
         let symbol = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         for (button, image, label, identifier) in [
             (previousButton, "chevron.left", PintivStrings.previousPin, "pintiv.stepper.previous"),
             (nextButton, "chevron.right", PintivStrings.nextPin, "pintiv.stepper.next"),
         ] {
             button.setImage(UIImage(systemName: image, withConfiguration: symbol), for: .normal)
-            button.tintColor = theme.onInverseSurface
             button.accessibilityLabel = label
             button.accessibilityIdentifier = identifier
             addSubview(button)
         }
         valueLabel.font = OverlayViewController.compactFont(compatibleWith: nil)
-        valueLabel.textColor = theme.onInverseSurface
         valueLabel.textAlignment = .center
         valueLabel.isAccessibilityElement = true
         valueLabel.accessibilityTraits = .adjustable
@@ -280,10 +297,19 @@ final class PinsStepperView: UIView {
         valueLabel.accessibilityIdentifier = "pintiv.stepper"
         addSubview(valueLabel)
         accessibilityIdentifier = "pintiv.stepper.bar"
+        apply(theme: theme)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    /// The theme's colors (at creation, and for a fresh config's Branding).
+    func apply(theme: PintivTheme) {
+        backgroundColor = theme.inverseSurface
+        previousButton.tintColor = theme.onInverseSurface
+        nextButton.tintColor = theme.onInverseSurface
+        valueLabel.textColor = theme.onInverseSurface
+    }
 
     func setValue(selected: Int?, total: Int) {
         valueLabel.text = selected.map { PintivStrings.stepperValue($0, of: total) } ?? PintivStrings.stepperNone(total)
@@ -307,16 +333,20 @@ final class PinsStepperView: UIView {
     }
 }
 
-/// An edge marker: a pintiv-blue pill, "↑ n above" or "↓ n below".
+/// An edge marker: an accent pill, "↑ n above" or "↓ n below", with a 2 pt ring and its text in
+/// the accent's edge color (white, or the dark ink on a light accent: `PinEdge`).
 final class PinsEdgeMarker: UIButton {
     static let height: CGFloat = 32
+    static let ringWidth: CGFloat = 2
     let isAbove: Bool
+    /// The ring's color, resolved for the view's appearance (a layer's border doesn't follow it).
+    private var edgeColor: UIColor
 
     init(above: Bool, theme: PintivTheme) {
         isAbove = above
+        edgeColor = PinEdge.color(on: theme.primary)
         super.init(frame: .zero)
-        backgroundColor = theme.primary
-        setTitleColor(theme.onPrimary, for: .normal)
+        apply(theme: theme)
         titleLabel?.font = OverlayViewController.compactFont(compatibleWith: nil)
         titleLabel?.textAlignment = .center
         accessibilityHint = PintivStrings.markerHint
@@ -325,6 +355,25 @@ final class PinsEdgeMarker: UIButton {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    /// The theme's colors (at creation, and for a fresh config's Branding): the accent fill and
+    /// the ring in its edge color (white, or the dark ink on a light accent).
+    func apply(theme: PintivTheme) {
+        edgeColor = PinEdge.color(on: theme.primary)
+        backgroundColor = theme.primary
+        setTitleColor(edgeColor, for: .normal)
+        layer.borderWidth = Self.ringWidth
+        applyRingColor()
+    }
+
+    private func applyRingColor() {
+        layer.borderColor = edgeColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyRingColor() }
+    }
 
     func setCount(_ count: Int) {
         setTitle(isAbove ? PintivStrings.markerAbove(count) : PintivStrings.markerBelow(count), for: .normal)
@@ -466,6 +515,10 @@ final class PinsModeController: NSObject {
         var setup: PinsSetup
         /// The screen's name (`Pintiv.screen`, else the top view controller's class name): none, no pins (and no fetch).
         var screen: String?
+        /// The key an unnamed sheet's pins were kept under before sheets were keyed by their content
+        /// (`ScreenName.sharedClassKey`; nil: none). Its pins show only where their anchor's
+        /// identifier is found on the sheet on top (`isOldKeyPinHere`), never anywhere else.
+        var sharedClassScreen: String? = nil
         var runningVersion: String?
         /// The app's window that was key before the overlay (never pintiv's).
         var appWindow: @MainActor () -> UIWindow?
@@ -492,16 +545,24 @@ final class PinsModeController: NSObject {
         case reviewPin(String)
     }
 
-    let context: Context
+    /// What pin mode started with; a fresh config's statuses replace its own (`apply(statuses:)`).
+    private(set) var context: Context
     let layer = PinsLayerView()
     private weak var overlay: OverlayViewController?
-    let theme: PintivTheme
+    /// The overlay's theme (a fresh config's Branding replaces it: `apply(theme:)`).
+    private(set) var theme: PintivTheme
     /// The bubbles of overlapping pins, the spread one and the reply dots reported
     /// (`PinClusters.swift`).
     let clusters = PinClusterState()
 
-    /// The pins, by number.
+    /// The pins, by number: those under the old shared key (`Context.sharedClassScreen`) after them.
     private(set) var pins: [PinSummary] = []
+    /// The pins that came under the old shared key.
+    private(set) var sharedClassPinIds: Set<String> = []
+    /// The loaded pins `dropPinsNotHere` took off the sheet on show, looked at again on every
+    /// placement (a layout change can bring their views back), and each pin's place in the list.
+    private var setAside: [PinSummary] = []
+    private var loadOrder: [String: Int] = [:]
     private(set) var placements: [String: PinPlacement] = [:]
     /// Every version seen on this screen (for the filters sheet).
     private(set) var versions: [String] = []
@@ -669,16 +730,25 @@ final class PinsModeController: NSObject {
         }
         let query = currentFilters.query(screen: screen, scope: PinsSessionState.shared.scope)
         queries.append(query)
+        let oldKey = context.sharedClassScreen.flatMap { $0.isEmpty || $0 == screen ? nil : $0 }
+        let oldQuery = oldKey.map { currentFilters.query(screen: $0, scope: PinsSessionState.shared.scope) }
+        if let oldQuery { queries.append(oldQuery) }
         if queries.count > 20 { queries.removeFirst(queries.count - 20) }
         let client = self.client
         loadTask = Task { @MainActor [weak self] in
-            // The client's call runs off the main thread; the result comes back here.
+            // The client's calls run off the main thread; the results come back here.
             let result = await client.pins(query)
+            // The old shared key's pins (an unnamed sheet only), once the sheet's own came back.
+            var oldResult: Result<PinsPage, APIFailure>?
+            if let oldQuery, case .success = result, !Task.isCancelled { oldResult = await client.pins(oldQuery) }
             guard !Task.isCancelled, let self, !self.isTornDown, self.generation == session else { return }
             self.loadTask = nil
             switch result {
             case .success(let page):
-                self.apply(page, emit: true)
+                // The old key's pins after the sheet's own (a failed fetch of them: none).
+                var oldPage = PinsPage(pins: [], versions: [])
+                if case .success(let found)? = oldResult { oldPage = found }
+                self.apply(page, sharedClassPage: oldPage, emit: true)
             case .failure:
                 PintivUILog.debug("pins load failed")
                 // After a new choice the old pins would show under it: cleared (the versions
@@ -689,11 +759,36 @@ final class PinsModeController: NSObject {
         }
     }
 
-    private func apply(_ page: PinsPage, emit: Bool) {
+    @_optimize(size)
+    private func apply(_ page: PinsPage, sharedClassPage: PinsPage? = nil, emit: Bool) {
+        let sharedClassPins = sharedClassPage?.pins ?? []
         // A review pin's thread isn't one of these pins: it stays open.
         if case .reviewPin = threadAnchor {} else { closeThread() }
-        pins = Array(page.pins.prefix(PinsPage.maxPins)).sorted { $0.number < $1.number }
-        versions = Array(page.versions.prefix(PinsPage.maxVersions))
+        let ownIds = Set(page.pins.prefix(PinsPage.maxPins).map(\.id))
+        let all = Array(page.pins.prefix(PinsPage.maxPins)) + sharedClassPins.filter { !ownIds.contains($0.id) }
+        // One sort: the sheet's own pins by number, then the old key's by number.
+        let sorted = all.sorted { a, b in
+            let (aOld, bOld) = (!ownIds.contains(a.id), !ownIds.contains(b.id))
+            return aOld == bOld ? a.number < b.number : !aOld
+        }
+        let own = sorted.filter { ownIds.contains($0.id) }
+        let old = sorted.filter { !ownIds.contains($0.id) }
+        // The old key's pins numbered after the sheet's own, so no two pins share a number here.
+        let firstOld = own.map(\.number).max() ?? 0
+        let renumbered = old.enumerated().map { index, pin -> PinSummary in
+            var pin = pin
+            pin.number = firstOld + index + 1
+            return pin
+        }
+        pins = Array((own + renumbered).prefix(PinsPage.maxPins))
+        sharedClassPinIds = Set(renumbered.map(\.id))
+        setAside = []
+        loadOrder = [:]
+        for (index, pin) in pins.enumerated() where loadOrder[pin.id] == nil { loadOrder[pin.id] = index }
+        // The old key's versions too (their pins can show here), each once.
+        var seen = Set<String>()
+        versions = Array((page.versions + (sharedClassPage?.versions ?? [])).filter { seen.insert($0).inserted }
+            .prefix(PinsPage.maxVersions))
         selectedIndex = nil
         // New pins: any spread bubble groups again.
         clusters.spread = nil
@@ -716,7 +811,28 @@ final class PinsModeController: NSObject {
         guard !isTornDown else { return }
         // Keyboard up at open: the window's layout changed since the screenshot; by position.
         let window = context.placeByScreen ? nil : context.appWindow()
-        placements = pins.isEmpty ? [:] : PinPlacer.place(pins, in: window)
+        // A sheet on top: only pins anchored on it show (`PinPlacementKind.notHere`).
+        let sheet = window.flatMap { ScreenName.topSheetView(appWindow: $0) }
+        if !setAside.isEmpty {
+            // Both lists are in load order: merged back into it.
+            var merged: [PinSummary] = []
+            var (shown, aside) = (pins[...], setAside[...])
+            while let next = shown.first ?? aside.first {
+                if let first = shown.first, let other = aside.first,
+                   (loadOrder[other.id] ?? Int.max) < (loadOrder[first.id] ?? Int.max) {
+                    merged.append(aside.removeFirst())
+                } else if shown.first != nil {
+                    merged.append(shown.removeFirst())
+                } else {
+                    merged.append(next)
+                    aside.removeFirst()
+                }
+            }
+            pins = merged
+            setAside = []
+        }
+        placements = pins.isEmpty ? [:] : PinPlacer.place(pins, in: window, scope: sheet)
+        dropPinsNotHere()
         pinViews.forEach { $0.removeFromSuperview() }
         pinViews = pins.compactMap { pin in
             guard let placement = placements[pin.id], !Self.isOffscreen(placement.kind) else { return nil }
@@ -735,6 +851,48 @@ final class PinsModeController: NSObject {
         if !inLayoutPass {
             layoutRequestsForTests += 1
             overlay?.view.setNeedsLayout()
+        }
+    }
+
+    /// Takes off the pins that aren't on the sheet on show: those whose anchor isn't on it, and those
+    /// under the old shared key that `isOldKeyPinHere` doesn't place on it. They're never drawn,
+    /// behind an edge marker or counted by the stepper.
+    @_optimize(size)
+    private func dropPinsNotHere() {
+        let gone = Set(pins.compactMap { pin -> String? in
+            let placement = placements[pin.id]
+            if placement?.kind == .notHere { return pin.id }
+            if sharedClassPinIds.contains(pin.id), !Self.isOldKeyPinHere(pin, placement: placement) { return pin.id }
+            return nil
+        })
+        guard !gone.isEmpty else { return }
+        if let open = threadModel?.pin.id, gone.contains(open) { closeThread() }
+        let selected = selectedIndex.flatMap { pins.indices.contains($0) ? pins[$0].id : nil }
+        setAside = pins.filter { gone.contains($0.id) }
+        pins.removeAll { gone.contains($0.id) }
+        for id in gone { placements[id] = nil }
+        selectedIndex = selected.flatMap { id in pins.firstIndex { $0.id == id } }
+    }
+
+    /// Whether a pin under the old shared key belongs on the sheet on show: placed by its target or
+    /// its scroll container found on it, and the one it was placed by found by an identifier (an `id:` or a wrapper's
+    /// `content:` one), never by a view path alone, which another sheet built the same way would
+    /// match too.
+    @_optimize(size)
+    static func isOldKeyPinHere(_ pin: PinSummary, placement: PinPlacement?) -> Bool {
+        guard let anchor = pin.anchor, let kind = placement?.kind else { return false }
+        func identified(_ target: String) -> Bool {
+            target.hasPrefix(PinViewTree.idPrefix) || target.hasPrefix(ContentAnchoring.prefix)
+        }
+        switch kind {
+        case .anchored, .offscreenAbove, .offscreenBelow:
+            // Placed by its target: that target must be the identified one (its scroll container's
+            // identifier wasn't looked up for this placement).
+            return identified(anchor.target)
+        case .byScroll:
+            return anchor.scroll.map { identified($0.container) } == true
+        case .byScreen, .notHere:
+            return false
         }
     }
 
@@ -809,8 +967,10 @@ final class PinsModeController: NSObject {
         // is being written.
         askCard?.isHidden = controlsHidden || isThreadOpen
         filterButton.isHidden = hidden || !context.numberedPins
-        filterButton.isEnabled = tappable
-        filterButton.accessibilityTraits = tappable ? .button : [.button, .notEnabled]
+        // Always live in pin mode, also while a comment is open or its pin waits: a disabled button
+        // let the tap through to the screen, which moved the waiting pin onto it.
+        filterButton.isEnabled = true
+        filterButton.accessibilityTraits = .button
         stepper.isHidden = controlsHidden || pins.isEmpty
         markerAbove.isHidden = controlsHidden || offscreenPins(above: true).isEmpty
         markerBelow.isHidden = controlsHidden || offscreenPins(above: false).isEmpty
@@ -897,6 +1057,10 @@ final class PinsModeController: NSObject {
                 : (stepper.isHidden ? stepperBottom - Self.edgeMargin : stepperFrame.minY - Self.edgeMargin) - PinsEdgeMarker.height
             let frame = CGRect(x: x.rounded(), y: y, width: width, height: PinsEdgeMarker.height)
             marker.frame = PinsWin.place([frame], avoiding: pinRects, within: band, axis: .horizontal).first ?? frame
+            if !marker.isAbove {
+                markerBelowBase = marker.frame
+                markerBelowFloor = max(stripBottom, safe.minY) + Self.edgeMargin
+            }
         }
         obstacleRects = pinRects + (stepper.isHidden ? [] : [stepperFrame]) + (askFrame.map { [$0] } ?? [])
         if let toast = archiveToast {
@@ -907,6 +1071,8 @@ final class PinsModeController: NSObject {
                                  width: size.width, height: size.height)
             layer.bringSubviewToFront(toast)
         }
+        // "↓ n below" over the toasts at the bottom (the archive toast's too): 8 pt above them.
+        liftMarkerBelow()
         layoutThread()
         return placedClose
     }
@@ -918,6 +1084,37 @@ final class PinsModeController: NSObject {
     func highlightPin(id: String?) {
         highlightedPinId = id
         for view in pinViews { view.showsHalo = id != nil && view.pinId == id }
+    }
+
+    /// "↓ n below" where the layout put it, before a toast or the saved pill lifted it, and the
+    /// highest it may go (under the top strip).
+    private var markerBelowBase: CGRect?
+    private var markerBelowFloor: CGFloat = 0
+    /// The toasts and pills at the bottom (the overlay's coordinates) that "↓ n below" keeps clear of.
+    private var bottomNotes: [CGRect] = []
+
+    /// A toast (the overlay's after Send) or the saved pill at the bottom: "↓ n below" sits 8 pt
+    /// above the highest one across its width, never on top of it. `notes` are in the
+    /// overlay view's coordinates.
+    @_optimize(size)
+    func keepMarkerClear(of notes: [CGRect]) {
+        bottomNotes = notes
+        liftMarkerBelow()
+    }
+
+    @_optimize(size)
+    private func liftMarkerBelow() {
+        guard let base = markerBelowBase, let view = layer.superview else { return }
+        var frame = base
+        var notes = bottomNotes.map { layer.convert($0, from: view) }
+        if let toast = archiveToast, !toast.isHidden, toast.superview === layer { notes.append(toast.frame) }
+        for rect in notes {
+            guard !rect.isEmpty, rect.maxX > frame.minX, rect.minX < frame.maxX,
+                  rect.maxY > layer.bounds.midY else { continue }
+            frame.origin.y = min(frame.origin.y, rect.minY - 8 - frame.height)
+        }
+        frame.origin.y = max(frame.origin.y, min(markerBelowFloor, base.origin.y)).rounded()
+        if markerBelow.frame != frame { markerBelow.frame = frame }
     }
 
     func relayout() {
@@ -1055,6 +1252,8 @@ final class PinsModeController: NSObject {
         model.onReplySent = { [weak self] in
             guard let self, !self.isTornDown else { return }
             PinsEventLog.emit(.replySent)
+            // A feature turned off while they wrote it goes now.
+            self.overlay?.onThreadChanged?()
         }
         model.onUpvoteToggled = { [weak self] on, from in
             guard let self, !self.isTornDown else { return }
@@ -1320,9 +1519,14 @@ final class PinsModeController: NSObject {
     static var filtersDetent: UISheetPresentationController.Detent.Identifier { .init("pintiv.filters") }
 
     func presentFilters() {
-        guard let overlay, !isTornDown, !isSuppressed, !isComposing, context.numberedPins,
+        guard let overlay, !isTornDown, !isSuppressed, context.numberedPins,
               overlay.presentedViewController == nil else { return }
         closeThread()
+        // A comment open (or its pin waiting): the keyboard goes down; the pin, the sheet and the
+        // text stay as they are while Filters is open and after it.
+        // Through the overlay, so a keyboard request still waiting for the field goes too (it never
+        // comes back up by itself when Filters closes).
+        if isComposing { overlay.dropKeyboard() }
         PinsEventLog.emit(.filtersOpened)
         let client = self.client
         let screen = context.screen
@@ -1433,6 +1637,38 @@ final class PinsModeController: NSObject {
     /// Whether the filters sheet is up.
     var isFiltersOpen: Bool { filtersHost != nil }
 
+    // MARK: A fresh config
+
+    /// A fresh config's Branding while pin mode shows: its controls, its pins and the open thread
+    /// take the new colors (the overlay crossfades them).
+    func apply(theme: PintivTheme) {
+        guard !isTornDown else { return }
+        self.theme = theme
+        filterButton.apply(theme: theme)
+        stepper.apply(theme: theme)
+        markerAbove.apply(theme: theme)
+        markerBelow.apply(theme: theme)
+        pinViews.forEach { $0.apply(theme: theme) }
+        clusters.bubbles.forEach { $0.apply(theme: theme) }
+        // The team's review pins are made again with the new colors, where they are.
+        if !reviewPins.isEmpty {
+            placeReviewPins()
+            overlay?.view.setNeedsLayout()
+        }
+        if let host = threadHost as? UIHostingController<PinThreadView> {
+            var root = host.rootView
+            root.theme = theme
+            host.rootView = root
+        }
+    }
+
+    /// A fresh config's statuses: the open thread's chip, the filters and the next threads.
+    func apply(statuses: [PinStatus]) {
+        guard !isTornDown, statuses != context.setup.statuses else { return }
+        context.setup.statuses = statuses
+        threadModel?.statuses = statuses
+    }
+
     // MARK: Feature off
 
     /// A pins call answered `403 feature_off`: pins are off for this install now. Pin mode goes
@@ -1542,6 +1778,10 @@ extension PinsModeController {
             self.reviewPinReacted(id: id, target: target, reactions: reactions)
             PinsEventLog.emit(.reacted(key, on: on))
         }
+        model.onRolledBack = { [weak self] target, reactions in
+            guard let self, !self.isTornDown else { return }
+            self.reviewPinReacted(id: id, target: target, reactions: reactions)
+        }
         let host = ReviewPinThreadViewController(model: model, theme: theme)
         host.onHeightChange = { [weak self] height in
             guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
@@ -1570,8 +1810,8 @@ extension PinsModeController {
         reviewPins[index] = pin
     }
 
-    /// The server took a reaction: the pin's copy keeps the message's reactions, so the thread
-    /// shows them when opened again.
+    /// The server took a reaction (or refused one, rolled back): the pin's copy keeps the
+    /// message's reactions, every emoji, so the thread shows them when opened again.
     private func reviewPinReacted(id: String, target: ReactionTarget, reactions: [PinReaction]) {
         guard !isTornDown, let index = reviewPins.firstIndex(where: { $0.id == id }) else { return }
         switch target {

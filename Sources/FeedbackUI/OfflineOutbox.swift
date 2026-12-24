@@ -309,6 +309,8 @@ final class OutboxCoordinator: ObservableObject {
     /// (a timer). Nothing looks at the outbox's folder or sends here.
     func start() {
         installTriggers()
+        // "Is this fixed for you?" follows the app's sessions (notifications only).
+        PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.start() }
         gate.armed()
         PintivUILog.debug("outbox: saved reports are looked for after \(Int(OutboxLaunchGate.activeSeconds)) s active, or when feedback opens")
     }
@@ -321,17 +323,25 @@ final class OutboxCoordinator: ObservableObject {
         observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                             object: nil, queue: .main) { _ in
             PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.gate.becameActive() }
+            PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.becameActive() }
         })
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
                                             object: nil, queue: .main) { _ in
             PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.gate.enteredBackground() }
+            PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.enteredBackground() }
         })
         // Gated in `flushIfWaiting`: before the first look, the network back sends nothing.
-        PintivReachability.shared.onBackOnline = { OutboxCoordinator.shared.flushIfWaiting() }
+        PintivReachability.shared.onBackOnline = {
+            OutboxCoordinator.shared.flushIfWaiting()
+            // The answers to "Is this fixed for you?" waiting on the device go too.
+            if OutboxCoordinator.shared.gate.isOpen { FixAskCoordinator.shared.flushAnswers() }
+        }
     }
 
     /// Feedback opened: the gate opens, and the saved reports get a try now (once configured).
     func feedbackOpened() {
+        // "Is this fixed for you?" never stays under (or over) feedback.
+        FixAskCoordinator.shared.feedbackOpening()
         gate.feedbackOpened()
     }
 
@@ -354,6 +364,8 @@ final class OutboxCoordinator: ObservableObject {
         Task.detached(priority: .utility) { network.pruneExpiredDraft() }
         // "Where people get stuck" starts (or sends its finished days) with the same look.
         PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.gateLooked() }
+        // "Is this fixed for you?": its saved answers go, and a due ask is looked for.
+        PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.gateLooked() }
         return true
     }
 
@@ -380,7 +392,7 @@ final class OutboxCoordinator: ObservableObject {
             let waiting = await Task.detached(priority: .utility) { hasWaiting() }.value
             guard let self else { return }
             if !waiting {
-                self.finishFlush(sent: 0, waiting: false)
+                self.finishFlush(sent: 0, shown: 0, waiting: false)
                 return
             }
             let network = self.network()
@@ -389,10 +401,12 @@ final class OutboxCoordinator: ObservableObject {
             // time (no host setup, no background session). When that time is up, the task ends
             // at once (iOS would end the app otherwise) and the flush stops after this report.
             self.beginBackgroundTask(network)
+            let quietBefore = network.quietReportsSent
             let sent = await Task.detached(priority: .utility) { await network.flushOutbox() }.value
+            let quiet = network.quietReportsSent - quietBefore
             let still = await Task.detached(priority: .utility) { network.hasSavedReports }.value
             self.endBackgroundTask()
-            self.finishFlush(sent: sent, waiting: still)
+            self.finishFlush(sent: sent, shown: max(0, sent - quiet), waiting: still)
         }
     }
 
@@ -412,12 +426,14 @@ final class OutboxCoordinator: ObservableObject {
         backgroundTasks.end(task)
     }
 
-    private func finishFlush(sent: Int, waiting: Bool) {
+    /// `shown`: of those, the ones the person was told were saved (the quiet ones, told "Sent" at
+    /// Send, went out of sight: no pill for them).
+    private func finishFlush(sent: Int, shown: Int, waiting: Bool) {
         flushing = nil
         if waiting { scheduleRetry() }
         if sent > 0 {
             revision += 1
-            if isAppActive() { showPill(.sent(count: sent)) }
+            if shown > 0, isAppActive() { showPill(.sent(count: shown)) }
         }
         if flushAgain {
             // Something was saved (or asked for) while it ran: look again.
@@ -426,15 +442,6 @@ final class OutboxCoordinator: ObservableObject {
         } else if !waiting {
             PintivReachability.shared.stop("outbox")
         }
-    }
-
-    /// Send saved the report: the "saved" pill, or, when the device was online but the server
-    /// couldn't take it now (`retryLater`), the "sends in a little while" one. (The saved event itself
-    /// watches the path.)
-    func reportSaved(retryLater: Bool = false) {
-        showPill(retryLater ? .savedRetryLater : .saved)
-        savedInBackground()
-        if retryLater { scheduleRetry() }
     }
 
     /// A flush when the soonest saved report's backoff is over (read off the main thread; at most
@@ -532,18 +539,26 @@ struct OutboxPill: View {
     enum Kind: Equatable {
         /// Saved: "Saved on your device. We'll send it when you're back online."
         case saved
-        /// Saved while online (the server couldn't take it now): "Saved. Sends in a little while."
+        /// An answer to "Is this fixed for you?" saved while online (the server couldn't take it
+        /// now): "Saved. Sends in a little while." A report never shows it: one sent while online
+        /// is retried out of sight.
         case savedRetryLater
         /// Sent: "2 saved reports sent".
         case sent(count: Int)
+        /// "Yes, it's fixed" (the thanks toast): "Thanks! The team will see that it's fixed.", 3 seconds.
+        case fixConfirmed
 
         var text: String {
             switch self {
             case .saved: return PintivStrings.savedOffline
             case .savedRetryLater: return PintivStrings.savedRetryLater
             case .sent(let count): return PintivStrings.savedReportsSent(count)
+            case .fixConfirmed: return FixAskStrings.thanks
             }
         }
+
+        /// How long it stays.
+        var duration: TimeInterval { self == .fixConfirmed ? FixAskCoordinator.toastDuration : OutboxPill.duration }
     }
 
     static let duration: TimeInterval = 4
@@ -567,20 +582,26 @@ struct OutboxPill: View {
                     .pinsFont(18, .regular, .subheadline)
                     .symbolRenderingMode(.palette)
                     .foregroundStyle(Color.white, Color(red: 0x16 / 255, green: 0xA3 / 255, blue: 0x4A / 255))
+            case .fixConfirmed:
+                Image(systemName: "smallcircle.filled.circle.fill")
+                    .pinsFont(18, .regular, .subheadline)
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(Color.white, Color(theme.primary))
             }
             Text(kind.text)
                 .pinsFont(14, .medium, .subheadline)
-                .foregroundColor(Color(theme.onInverseSurface))
+                .foregroundColor(Color(kind == .fixConfirmed ? FixAskInk.toastText(theme) : theme.onInverseSurface))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Capsule().fill(Color(theme.inverseSurface)))
+        .background(Capsule().fill(Color(kind == .fixConfirmed ? FixAskInk.toastFill(theme) : theme.inverseSurface)))
         .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 4)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind.text)
         .accessibilityIdentifier(kind == .saved ? "pintiv.outbox.savedPill"
-                                 : kind == .savedRetryLater ? "pintiv.outbox.savedLaterPill" : "pintiv.outbox.sentPill")
+                                 : kind == .savedRetryLater ? "pintiv.outbox.savedLaterPill"
+                                 : kind == .fixConfirmed ? "pintiv.fixAsk.toast" : "pintiv.outbox.sentPill")
     }
 }
 
@@ -629,13 +650,22 @@ final class OutboxPillPresenter {
                                                     safeBottom: shown.safeAreaInsets.bottom, chromeTop: chromeTop)
         let host = UIHostingController(rootView: OutboxPillContainer(kind: kind, theme: theme, bottomPadding: bottom))
         host.view.backgroundColor = .clear
+        // Where the pill shows (screen coordinates), for pintiv's "↓ n below" marker to keep clear of.
+        let width = max(0, shown.bounds.width - 48)
+        let fit = UIHostingController(rootView: OutboxPill(kind: kind, theme: theme))
+            .sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+        let size = CGSize(width: min(width, ceil(fit.width)), height: ceil(fit.height))
+        pillFrame = shown.convert(CGRect(x: (shown.bounds.midX - size.width / 2).rounded(),
+                                         y: shown.bounds.height - shown.safeAreaInsets.bottom - bottom - size.height,
+                                         width: size.width, height: size.height), to: nil)
+        relayoutOverlays(in: scene)
         window.rootViewController = host
         window.applyPintivAppearance(theme)
         window.isHidden = false
         self.window = window
         hideTask?.cancel()
         hideTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(OutboxPill.duration * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(kind.duration * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.hide()
         }
@@ -662,9 +692,24 @@ final class OutboxPillPresenter {
     func hide() {
         hideTask?.cancel()
         hideTask = nil
+        let scene = window?.windowScene
         window?.isHidden = true
         window?.rootViewController = nil
         window = nil
+        if pillFrame != nil {
+            pillFrame = nil
+            if let scene { relayoutOverlays(in: scene) }
+        }
+    }
+
+    /// The pill's frame while it shows (screen coordinates), else nil.
+    private(set) var pillFrame: CGRect?
+
+    /// pintiv's overlay lays out again (its "↓ n below" marker keeps clear of the pill).
+    private func relayoutOverlays(in scene: UIWindowScene) {
+        for window in scene.windows where window is PintivOverlayWindow && !window.isHidden {
+            window.rootViewController?.view.setNeedsLayout()
+        }
     }
 }
 
@@ -674,7 +719,7 @@ enum OutboxPillLayout {
     static let margin: CGFloat = 20
     static let gap: CGFloat = 12
     /// The accessibility identifiers of pintiv's bars at the bottom.
-    static let chromeIdentifiers: Set<String> = ["pintiv.toast"]
+    static let chromeIdentifiers: Set<String> = ["pintiv.toast", "pintiv.stepper.bar", "pintiv.wholeScreen.pill"]
 
     /// The pill's distance above the safe area's bottom, given the top (window coordinates) of
     /// pintiv's bar at the bottom, when one shows.
@@ -688,7 +733,8 @@ enum OutboxPillLayout {
     @MainActor
     static func chromeTop(in windows: [UIWindow]) -> CGFloat? {
         var top: CGFloat?
-        for window in windows where window is PintivOverlayWindow && !window.isHidden {
+        let sendToast = SendToastWindow.shared.visibleWindow
+        for window in windows where (window is PintivOverlayWindow || window === sendToast) && !window.isHidden {
             visit(window) { view in
                 guard let id = view.accessibilityIdentifier, chromeIdentifiers.contains(id),
                       !view.bounds.isEmpty, isShowing(view, in: window) else { return }

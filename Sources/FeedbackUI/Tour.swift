@@ -322,7 +322,14 @@ protocol TourPresenting: AnyObject {
               onTouchedOutside: @escaping @MainActor () -> Void) -> Bool
     /// Moves the anchored tip's spotlight (and its tip) to the anchor's frame now.
     func retarget(_ spotlight: TourSpotlight)
+    /// A fresh config's Branding while a tip shows: the tip takes it (crossfaded when `animated`).
+    func restyle(theme: PintivTheme, animated: Bool)
     func hide()
+}
+
+extension TourPresenting {
+    /// Fakes: nothing shows.
+    func restyle(theme: PintivTheme, animated: Bool) {}
 }
 
 /// The tour: counts visits, keeps the state, and decides when each tip shows. Main thread only.
@@ -935,6 +942,22 @@ final class TourCoordinator {
         guard showingTip == tip else { return }
         hideWhereToFind()
         TourEvents.emit(.done(tip))
+    }
+
+    /// A fresh config changed what shows: it is kept (as an open keeps it), the where-to-find tip
+    /// on show goes when the config turned it (or feedback) off, and otherwise takes its Branding.
+    func freshConfig(animated: Bool, tourChanged: Bool = true) {
+        // Kept only when its tour or off switch changed (a small save off the main thread).
+        if tourChanged { rememberConfig() }
+        guard showingTip != nil, let presenter else { return }
+        switch readConfig() {
+        case .off:
+            hideWhereToFind()
+        case .on(let tour, _) where !tour.whereToFind:
+            hideWhereToFind()
+        default:
+            presenter.restyle(theme: PintivBranding.current(), animated: animated)
+        }
     }
 
     private func hideWhereToFind() {

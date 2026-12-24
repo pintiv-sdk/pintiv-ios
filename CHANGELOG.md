@@ -3,6 +3,230 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.8.0] - 2026-12-24
+
+"Is this fixed for you?", the new comment sheet (images, and "Discard your comment?"), "Sent" with
+Undo from the moment of Send while the upload runs out of sight, changes made in pintiv's dashboard
+restyling an open app, threads steady from their first frame, pins that stay visible on any brand
+color, each sheet keeping its own pins, the full emoji picker on App Review's review pins, 👍 as an
+ordinary reaction, and pin anchors that pass pintiv's API rules. New public API: the `PintivEvent`
+cases `reporterAskShown`, `reporterAskAnswered`, `reporterAskDismissed`, `commentSheetClosed`,
+`discardPromptShown` and `discardPromptAnswered`, and `PintivEventProperties.answer`. New on the
+device: answers to "Is this fixed for you?" not sent yet (`Application Support/pintiv/fix-answers`)
+and one UserDefaults flag (`pintivSentFeedback`); the README's "Privacy" section lists both and what
+the ask reads and sends. No new permission, Info.plist key or background mode, and no change to the
+data types the privacy manifest declares (its note on the SDK's UserDefaults keys now names the
+flag); still iOS 15.1 or later.
+
+**"Is this fixed for you?":**
+
+- When the team fixed something the person reported and the app runs the version the fix shipped
+  in, a card asks "Is this fixed for you?" (once more after Not now, twice at most), with their own
+  comment, their screenshot's thumbnail and when they sent it, and "Yes, it's fixed", "Still
+  happening" and "Not now" (✕ or a tap outside is Not now). Never while pinning feedback, in a session's first
+  5 seconds or over another pintiv screen. The SDK asks the project settings for it in the
+  background (3 seconds after the app is active, at most every 15 minutes), only on an install that
+  sent feedback or where the app identified a person or a pintiv sign-in is kept, with the identity
+  token and the sign-in session.
+- "Yes" shows "Thanks! The team will see that it's fixed." for 3 seconds. "Still happening" turns
+  the card into a short reply: optional text, and "Attach this screen" on by default, masked in
+  memory at the project's Screenshot privacy before it is encoded (never on an excluded screen; a
+  screenshot over 2 MB is left out and the answer goes without it). The answer lands in the
+  feedback's thread.
+- An answer that can't go now (no connection, the server couldn't take it, or it refused the
+  identity token or sign-in with `401`) waits on the device and goes when the connection is back or
+  the app is next active: as the same person only, at most 10 answers or 50 MB, for 7 days or 8
+  tries. `reset()` deletes the answers and the `pintivSentFeedback` flag.
+- Usage counts: `reporterAskShown`, `reporterAskAnswered` (`answer`) and `reporterAskDismissed`;
+  counts only, never the comment, the text or the version.
+- The card reads the feedback's details from the ask (when it was sent, its app version and screen:
+  "You sent this Dec 14 · 3.2.1 · Checkout", and its thumbnail, loaded once with no credentials),
+  and My feedback only for what an older server leaves out.
+- Dark Mode: the ask, Still happening and the thanks toast take the approved dark colors whenever
+  the app's interface style is dark, and change with it while the card is open.
+
+**Sending:**
+
+- The send toast is drawn as the approved design (14 pt text, Undo as a small chip, no ×). Online
+  it says "Sent. Tap anywhere for another." with Undo from the moment of Send (feedback without a
+  screenshot and comments on the whole screen too, where it said "Sent"), and the upload and
+  its retries run out of sight: when the server can't take it now (`408`, `429`, `5xx`, no answer),
+  the feedback is kept and retried quietly, with no "Saved…" pill, now or when it goes. Offline at
+  Send and a refusal ("Couldn't send…") are as before.
+- Feedback without a screenshot closes when the upload starts, as before; its "Sent. Tap anywhere
+  for another." toast now stays 3 seconds in a window of its own that touches go through, and a
+  refusal is shown there.
+- "↓ n below" keeps 8 pt above the send toast, the archive toast and the saved pill, and the saved
+  pill keeps clear of the pins' stepper and "Comment on the whole screen".
+
+**The comment sheet:**
+
+- The box people type feedback into is now a sheet rounded at the top, its surface reaching behind
+  the keyboard so the keyboard shows the sheet (light or dark), never the app. The field is on top
+  (16 pt text); Screenshot, Images (its count in a badge), Draw and Updates sit under it as round
+  buttons, with × and Send on the right (Send dims until there's text). × closes the sheet and the
+  keyboard. While pinning feedback, a comment with something in it (text, an image or a drawing) is
+  kept: pinned feedback stays on and the next tap drops the pin again with it (`pinRedropped` with `via`:
+  `close_button`, a new value in the spec, as on Android); with nothing in it, the pin goes and pinned
+  feedback is as it opens. Without a screenshot, × closes feedback and keeps a comment with text for the
+  next time. The words while the pin waits to drop again are now "Your comment is kept. Tap where to
+  pin it." (they were "Tap where it's wrong. Your text is kept."), and the grabber's spoken hint
+  "Tap where to pin it again.". What's sent, the outbox, Undo and the "Sent" toast are unchanged.
+- The comment sheet's images: 56 pt thumbnails between the field and the buttons, each with its
+  remove × ("Remove image 1", its badge `#1C1C1E`, as designed); no "+" tile (the Images button adds
+  images). The sheet grows upward with them; on a short screen the thumbnails give way first, then
+  "Sounds like", and the field and buttons stay. On a short screen, "Sounds like" is counted as shown
+  (`similarShown`) only once it has room to show.
+- Swiping the comment sheet down with something in the comment asks "Discard your comment?" (the
+  comment quoted): Keep it does what × does; Discard drops the pin and the comment, and pinned feedback
+  is as it opens. With nothing in the comment, the swipe drops both at once.
+- New events, in pintiv's usage counts only: `commentSheetClosed`, when the comment sheet closes by
+  its × or a swipe down, defined as on Android (`via`: `close_button` or `swipe_down`, and `kept` and
+  `pinModeOn`, yes or no); `discardPromptShown`; and `discardPromptAnswered` (its answer, `keep` or
+  `discard`). New cases `PintivEvent.commentSheetClosed`, `.discardPromptShown` and
+  `.discardPromptAnswered`; `commentSheetClosed` gives your event handler only `via`, which
+  `PintivEventProperties` already has.
+- **Fixed:** while pinning feedback, the filter button stays live while a comment is open or its pin waits, and
+  a tap on × or the filter button never drops or moves a pin (it used to move the waiting pin onto
+  the filter button). Filters opens over a comment and keeps its pin, sheet and text.
+- **Fixed:** the keyboard comes up for the comment field even when the field can't take it at once
+  (on a busy or slow device, or while the sheet is still rising): the field asks again when it joins
+  its window, when it lays out and a few times in the first second, and stops once it has the
+  keyboard, the keyboard is sent down or another field starts editing. No public API change.
+
+**Pins and threads:**
+
+- **Fixed:** an opened pin's thread is complete and steady from its first frame. Its date shows at
+  once (from the pin list's `createdAt`), and until the full comment is in, a preview the server may
+  have cut ends at its last whole word with "…", never mid-word. The add-reaction button (or its
+  empty place, while the reactions row has it), the reactions the pin list gave, the upvote box and
+  the reply field are there from the first layout, so the text never re-wraps when the thread loads
+  or a reaction comes or goes; Send waits for the thread, and a failed load keeps the field. A
+  reaction or upvote given while the thread loads keeps the server's answer to it. The thread opened
+  from My feedback has the item's date and upvotes at once too. A comment's own images still come
+  with the thread (the pin list doesn't say whether a comment has any), fading in under the text.
+- **Fixed:** the upvote box's chevron and count read at 4.5:1 or better on its fill, upvoted or not,
+  in light and dark, with any accent. Upvoted in dark mode it is a white chevron and count on the
+  accent (darkened only as far as white needs, for a light accent), with an edge that shows on the
+  dark card. No public API change.
+- **Changed:** 👍 is an ordinary reaction on the feedback too, as on a reply. Picked in a pin's
+  thread (the quick reactions, the full emoji picker or its chip) it goes to the reactions route,
+  shows as a 👍 chip counted apart from the upvotes, and sends `reactionAdded` or `reactionRemoved`;
+  it never upvotes. Only the upvote box upvotes: `pinUpvoted` and `pinUnupvoted` carry `from` `box`
+  alone, never `picker`. 👍 given on the web or by the team shows as a chip. No public API change.
+- **Fixed:** pins no longer disappear when the brand color is white or very light. A pin color with
+  under 3:1 contrast with white (WCAG 2.2's non-text contrast) now draws in dark ink `#040838`
+  everything that was white on a pin: the dropped pin's border and the hole in it (on the screen and
+  on the review's screenshot), the ring and number or initials on your pins, sent pins, avatar pins,
+  sample pins and clusters, and the above and below markers' text, which also get a 2 pt ring in
+  it. Other colors keep white. The pin's color and its edge are then always opposites, so one of
+  them stands out on any screen. Each appearance follows its own accent (Appearance and branding's
+  light and dark colors). Pins and markers no longer draw in the theme's `onPrimary`.
+- **Changed:** the floating pintiv button (and the pin while you choose a screen) has a 2 pt ring,
+  inside its 56 pt, and its mark in the pin's edge color, in every color: white on a dark or strong
+  color (pintiv's blue included), dark ink on a light one. The outline around the element under a
+  new pin is the accent's dashed line between two 2 pt rings in the edge color. The tour's outline
+  and the magnifier's ring get a thin line in the edge color beside the accent, and others' pins
+  turn the rule around on a light color (a dark disc with the color as its ring and number). No
+  public API change.
+- **Fixed:** while pinning feedback on a sheet, the "↑ above" and "↓ below" markers and the pin count no longer
+  include pins from the screen under the sheet or from other sheets: only pins anchored on the sheet
+  on top show there. An unnamed SwiftUI sheet or full-screen cover is now keyed by its content's
+  view type (`PresentationHostingController<ReviewsSheet>`), and an unnamed React Native `Modal` by
+  its content's outermost `testID`, instead of the class name every such sheet shared, so each
+  keeps its own pins with no app change. Pins left before under the shared key show only on a sheet
+  where their view, found by its accessibility identifier, is. A sheet named with `Pintiv.screen`
+  keeps its name. No public API change.
+- **Fixed:** pinned feedback's "When" filter asked for pins with `since=7d`, `30d` or `all`, which
+  pintiv's API refused before its fix for them, so pinned feedback could show no pins. It now sends
+  `since` as an ISO 8601 date-time in UTC, to the millisecond (now minus 7 or 30 days, by the SDK's
+  network clock), as the spec describes and the Android SDK does, and leaves it out for all time. No public API change.
+- **Fixed:** a pin's anchor (what it points at in the app) now always passes pintiv's API rules, as
+  Android's does, so pins on table, collection and SwiftUI List rows keep their anchor. A row is
+  recorded as `<CellClass>:s<section>[<row>]`; an identifier inside a row as `id:<identifier>`
+  after the row's path; an accessibility identifier (or React Native `testID`) with white space,
+  `@`, 7 or more digits in a row or other characters isn't used (an ancestor's, or the view's path,
+  is); a path deeper than 24 levels names the deepest ancestor that fits instead of being cut with
+  `*`; a scroll offset under 0 (at rest under a navigation bar) is sent as 0; and a scroll view with
+  no content size sends no scroll data. How pins look is unchanged.
+- **Fixed:** a pin deep in a scrolling list whose path would be cut back to the list or above it now
+  anchors to the list itself (when it can be named) and keeps moving with its content. A pin whose
+  spot the screen can't scroll to (its scroll view already at its top or bottom, or the spot outside
+  its content) shows where it was dropped instead of an edge marker pointing nowhere.
+- **Fixed:** a pin dropped inside a plain scroll view (not a table or collection) now finds the view
+  it was dropped on after the screen scrolls. UIKit adds views of its own under every scroll view
+  (the scroll indicators, and on iOS 26 and later the scroll edge effect) and moves them when the
+  screen scrolls, and a pin's path counted them. Paths now count the app's own views only. Pins left
+  with 0.7.0 and earlier still find their view: each way of reading the old path is tried, by class,
+  and while the content keeps its size the one under the pin's scroll position wins.
+
+**Changes made in pintiv's dashboard:**
+
+- **Changed:** a change made in pintiv's dashboard shows in an open app the next time the SDK asks
+  for the project's settings (below), with no relaunch. When the project's settings change anything
+  pintiv shows (the theme and accent colors, "Powered by pintiv", the buttons' settings, statuses,
+  the tour, features), the floating button, its tip and anything of pintiv's that's open (pinned
+  feedback, its pins and threads, the comment sheet) take it then, colors in a 0.2 s crossfade (none with
+  Reduce Motion). A feature turned off closes cleanly, never while someone is writing: it waits
+  until they send or close. The settings are asked for when the floating button first shows in a
+  launch (after it shows the last theme kept), on every return to the foreground after an open or
+  with the floating button on (no longer only for a copy a minute old), and at each open, whatever
+  their `cacheSeconds`: one request at a time, at least 5 seconds apart (30 for the background
+  fetches), 60 an hour at most. A server that sends an `ETag` gets `If-None-Match`, and its `304`
+  keeps the copy. The theme kept for the next launch is always the newest answer. No public API
+  change.
+- A brand color that arrives while pintiv shows recolors the pins and their edges together: the
+  dropped pin and the magnifier, your pins and others', clusters, sent pins, the above and below
+  markers, the outline around the element under a new pin and the floating button, as well as the
+  comment sheet's surface behind the keyboard and "Discard your comment?"'s Keep it. No public API
+  change.
+
+**App Review and Sample feedback:**
+
+- App Review's review pins take any emoji, as pinned feedback's other threads do. The smiley on a review
+  pin and on each reply opens the quick reactions (👍 ❤️ 😂 🎉 🔥 👏) and +, which opens the full
+  emoji picker (search, Frequently used, every emoji by group, the skin tone, light and dark).
+  Reactions other than the five it offered before, given on the web or by the team, now show as
+  chips and can be taken back, and a refused one goes back as it was. Opening the full picker sends
+  `emojiPickerOpened`; `reactionAdded` and `reactionRemoved` are as before. No public API change.
+- **Fixed:** in dark mode, the Team label on a review pin's comment and on the team's replies is
+  readable: light purple `#BDB4FF` on `#2A2456` (7.5:1), as the "Whole screen" chip, instead of the
+  light-mode accent on its dark tint. Light mode is unchanged. No public API change.
+- Sample feedback: the team's avatar on the third sample's reply and on the sample reply is the
+  app's initial in white on green (`#2F6B5A`) in light and dark, as on Android, instead of the
+  accent. While a comment is written, the sample pins stay where they are instead of hiding, but
+  take no taps and VoiceOver skips them; an open sample card closes, the "Samples · sandbox key
+  only" label hides, and a sample pin under the person's own pin steps aside until the pin moves
+  off it. Still drawn on the device only. No public API change.
+
+**Cross-platform packages and error reports:**
+
+- The bridge pintiv's Kotlin Multiplatform SDK (`com.pintiv:pintiv-kmp`) calls through: internal,
+  with no new public API. It names that SDK in every request (`pintiv-kmp/<version>
+  pintiv-ios/<version>`) and has Compose Multiplatform views painted over in screenshots until the
+  Kotlin SDK says what's inside them. A native app's behavior is unchanged.
+- Error reports (`POST /v1/sdk/diagnostics`) say whether each was a `crash` or a `warning`
+  (`severity`), so App Review's "SDK errors in this build" counts them apart. Every error pintiv's
+  guard catches turns feedback off for the launch and is a `crash`; the SDK sends no warnings yet.
+- Under pintiv's React Native, Flutter, Capacitor or Kotlin Multiplatform SDK, an error report names
+  that SDK and its version (`platform`, `sdkVersion`) instead of `ios` and this SDK's, as the API
+  asks.
+- A wrapper SDK's version is taken only when pintiv's events route takes it (the API's
+  `SdkEventsVersion`: up to four dotted numbers, then an optional `-` or `+` suffix; 32 characters
+  at most), as on Android. Any other is dropped and the requests keep this SDK's own version, so no
+  events batch is refused for it. Internal, with no new public API.
+
+**Capture and docs:**
+
+- **Fixed:** when the first way of drawing the screen failed, the SDK's backup could show a frame
+  older than its masks while the screen moved (mid-scroll or mid-animation), so the edge of private
+  content could show beside its gray box. Capture no longer uses that backup (`drawHierarchy`
+  without screen updates): it now falls back straight to the next one (`layer.render`), which draws
+  what the masks describe.
+- Docs: the kept draft's screenshot follows the app's Screenshot privacy setting (at "Hide nothing",
+  only password and one-time-code fields are masked in it); the guide no longer says it is never
+  unmasked. No behavior change.
+
 ## [0.7.0] - 2026-12-19
 
 Answers and trust while pinning feedback (the reply dot, fixed pins, pin bubbles, What's sent,

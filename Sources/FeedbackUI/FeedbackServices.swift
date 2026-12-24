@@ -33,6 +33,9 @@ protocol FeedbackSending: AnyObject, Sendable {
     /// The draft is held for Undo's seconds (`held`), or not any more: a reset in those seconds
     /// keeps it for its sender. Memory only.
     func setHeld(draftId: UUID, held: Bool)
+    /// Whether the person was told "Sent" (online at Send): if the send ends saved for later, its
+    /// report is quiet (sent later out of sight, no pill). False clears an earlier mark.
+    func setQuiet(draftId: UUID, _ quiet: Bool)
 }
 
 /// What the sign-in sheet needs from the network. In the app it is `PintivNetwork`.
@@ -63,6 +66,7 @@ extension SignInClient {
 extension FeedbackSending {
     /// Fakes: nothing to keep at a reset.
     func setHeld(draftId: UUID, held: Bool) {}
+    func setQuiet(draftId: UUID, _ quiet: Bool) {}
 
     /// Fakes: the send starts in a task (they read their drafts as they like).
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> {

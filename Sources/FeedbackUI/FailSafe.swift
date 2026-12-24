@@ -14,9 +14,11 @@ import UIKit
 ///   button hides, shake and the screenshot banner stop, and `feedback(from:)`, `open()`,
 ///   `pointOut(from:)` and `pinHere(from:)` do nothing (debug builds log why);
 /// - unless the app passed `diagnostics: false`, pintiv is told (`DiagnosticsReporter`): the SDK
-///   and iOS versions, the error's type, the SDK part and pintiv's frame where it was caught, once
-///   per fingerprint per launch, in the background. Never the error's message or the exception's
-///   reason (they can hold the app's or the person's text).
+///   and iOS versions (under a wrapper SDK, the wrapper's key and version instead of `ios` and this
+///   SDK's), the error's type, the SDK part, pintiv's frame where it was caught and `severity`
+///   `crash` (feedback is off for the launch: what pintiv was doing failed), once per fingerprint
+///   per launch, in the background. Never the error's message or the exception's reason (they can
+///   hold the app's or the person's text).
 ///
 /// Settings calls (`configure`, `screen`, `identify`, `reset`, …) keep storing what they are
 /// given after that, so `reset()` still forgets the user.
@@ -82,6 +84,10 @@ enum PintivFailSafe {
 
     // MARK: A caught error
 
+    /// Every error the fail-safe catches is reported as a `crash`: feedback turns off for the rest
+    /// of the launch, so what pintiv was doing failed.
+    static let caughtSeverity: DiagnosticsSeverity = .crash
+
     /// An error of pintiv's own was caught: reported (unless off), and feedback turns off for this
     /// launch. Never throws; an error while doing it is dropped.
     static func caught(_ part: DiagnosticsPart, kind: String, file: String, function: String, line: Int) {
@@ -96,7 +102,8 @@ enum PintivFailSafe {
         // was caught on.
         _ = PNTVPerformGuarded {
             let report = DiagnosticsReport(kind: kind, part: part,
-                                           frame: DiagnosticsFrame(function: function, file: file, line: line))
+                                           frame: DiagnosticsFrame(function: function, file: file, line: line),
+                                           severity: Self.caughtSeverity)
             reporter()?.record(report)
         }
         // The first one shuts pintiv's UI down, once: an error inside the shutdown only adds a
@@ -115,7 +122,10 @@ enum PintivFailSafe {
             { FloatingButtonController.shared.refresh() },
             { TourCoordinator.shared.failSafeTripped() },
             { OutboxPillPresenter.shared.hide() },
+            { SendToastWindow.shared.hide() },
             { StuckSignalsCoordinator.shared.stop(dropping: false) },
+            // "Is this fixed for you?": the card and a held ask go.
+            { FixAskCoordinator.shared.forget() },
         ]
         for step in steps {
             _ = PNTVPerformGuarded { MainActor.assumeIsolated { step() } }

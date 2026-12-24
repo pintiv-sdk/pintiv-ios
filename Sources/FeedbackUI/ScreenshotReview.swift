@@ -755,8 +755,8 @@ final class ReviewMaskView: UIView {
     }
 }
 
-/// The pin on the review's screenshot: brand fill with the speech bubble cut out, on a white
-/// backing with a white edge (the bubble shows white), soft shadow; its tip on the bottom
+/// The pin on the review's screenshot: brand fill with the speech bubble cut out, on a backing with
+/// an edge in its edge color (white, or the dark ink on a light color: `PinEdge`), soft shadow; its tip on the bottom
 /// center. Decorative.
 final class ReviewPinView: UIView {
     var color: UIColor = PintivTheme.defaultPrimary {
@@ -771,9 +771,8 @@ final class ReviewPinView: UIView {
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         accessibilityElementsHidden = true
-        // The dropped pin's white backing: the outline filled white, with the white edge outside
-        // it, so the bubble shows white, not the screenshot.
-        edge.fillColor = UIColor.white.cgColor
+        // The dropped pin's backing: the outline filled with the edge color, with an edge of it
+        // outside, so the bubble shows it, not the screenshot (colored in `layoutSubviews`).
         edge.lineWidth = Self.edgeWidth * 2
         edge.lineJoin = .round
         fill.fillRule = .evenOdd
@@ -801,10 +800,13 @@ final class ReviewPinView: UIView {
         super.layoutSubviews()
         edge.frame = bounds
         fill.frame = bounds
-        edge.strokeColor = UIColor.white.cgColor
+        let resolved = color.resolvedColor(with: traitCollection)
+        let edgeColor = PinEdge.edge(PintivBranding.RGB(resolved, traits: traitCollection)).cgColor
+        edge.fillColor = edgeColor
+        edge.strokeColor = edgeColor
         edge.path = PintivPinPath.outline(in: bounds)
         edge.shadowPath = PintivPinPath.backingShadowPath(in: bounds, edgeWidth: Self.edgeWidth)
-        fill.fillColor = color.resolvedColor(with: traitCollection).cgColor
+        fill.fillColor = resolved.cgColor
         fill.path = PintivPinPath.path(in: bounds)
         fill.shadowPath = PintivPinPath.shadowPath(in: bounds)
     }

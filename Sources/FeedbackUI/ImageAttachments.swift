@@ -257,43 +257,67 @@ final class ImagePickerPresenter: NSObject, PHPickerViewControllerDelegate {
     }
 }
 
-/// The attached images under the comment: 56 pt rounded thumbnails, each with a
-/// remove badge, and a dashed add tile while another image fits.
+/// The attached images in the comment sheet, between the field and the buttons, as the approved
+/// design draws them: 56 pt thumbnails, corner 12, a 1 pt border, 10 apart, each with a remove ×
+/// on its top-right corner (a 22 pt dark circle, a white × and a 2 pt white ring, in a 44 pt
+/// target), 6 pt above them for the badges. No add tile: the Images button adds images.
 struct ImageThumbnailStrip: View {
     let images: [UIImage]
-    let canAdd: Bool
     let onRemove: (Int) -> Void
-    let onAdd: () -> Void
     let theme: PintivTheme
 
     /// A thumbnail's side, in points.
     static let side: CGFloat = 56
     static let cornerRadius: CGFloat = 12
+    static let spacing: CGFloat = 10
+    /// How far the remove badge reaches past the thumbnail's top and right edges.
+    static let badgeOverhang: CGFloat = 6
+    /// The strip's height at the default text size: the badges' room, then the thumbnails.
+    static let height: CGFloat = badgeOverhang + side
+    /// The badge's dark circle, #1C1C1E in light and dark (the white ring sets it apart).
+    static let badgeFill = PintivTheme.rgb(0x1C1C1E)
+    /// The badge's ×: its two strokes span 5.66 pt (an 8 pt cross) at 1.8 pt, at the 22 pt badge.
+    static let crossSpan: CGFloat = 5.66
+    static let crossLineWidth: CGFloat = 1.8
 
     @ScaledMetric(relativeTo: .body) private var scaledBadgeSide: CGFloat = 22
     /// The badge grows with Dynamic Type, up to 32 pt.
     private var badgeSide: CGFloat { min(32, scaledBadgeSide) }
     /// The badge's touch target.
     private var hitSide: CGFloat { max(44, badgeSide) }
+    /// The badge's center sits this far inside the thumbnail's top-right corner (6 pt overhang at 22 pt).
+    private var badgeInset: CGFloat { badgeSide / 2 - Self.badgeOverhang }
+    private var targetReach: CGFloat { Self.reach(badgeSide: badgeSide).target }
+    private var drawnReach: CGFloat { Self.reach(badgeSide: badgeSide).drawn }
+
+    /// How far a `badgeSide` badge reaches past the thumbnail's top and right edges: its 44 pt
+    /// target and its 2 pt ring (`target`, the room the scroll view keeps), and its circle (`drawn`,
+    /// what the sheet's layout takes: 6 pt).
+    static func reach(badgeSide: CGFloat) -> (target: CGFloat, drawn: CGFloat) {
+        let inset = badgeSide / 2 - badgeOverhang
+        return (max(max(44, badgeSide) / 2, badgeSide / 2 + 1) - inset, badgeSide / 2 - inset)
+    }
 
     var body: some View {
+        let palette = DockPalette(theme: theme)
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            HStack(spacing: Self.spacing) {
                 ForEach(Array(images.enumerated()), id: \.offset) { index, image in
-                    thumbnail(image, index: index)
-                }
-                if canAdd {
-                    addTile
+                    thumbnail(image, index: index, border: palette.ring)
                 }
             }
-            // Room for the badges, which overhang the thumbnails' corners.
-            .padding(.top, badgeSide / 2 + 4)
-            .padding(.trailing, badgeSide / 2 + 4)
+            // Room inside the scroll view for the badges' whole 44 pt targets (it clips touches and
+            // drawing to its bounds)...
+            .padding(.top, targetReach)
+            .padding(.trailing, targetReach)
         }
+        // ...while the strip takes the badges' 6 pt overhang alone in the sheet's layout.
+        .padding(.top, -(targetReach - drawnReach))
+        .padding(.trailing, -(targetReach - drawnReach))
         .accessibilityIdentifier("pintiv.images")
     }
 
-    private func thumbnail(_ image: UIImage, index: Int) -> some View {
+    private func thumbnail(_ image: UIImage, index: Int, border: UIColor) -> some View {
         ZStack(alignment: .topTrailing) {
             Image(uiImage: image)
                 .resizable()
@@ -301,56 +325,36 @@ struct ImageThumbnailStrip: View {
                 .frame(width: Self.side, height: Self.side)
                 .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                    .stroke(Color(theme.outlineVariant), lineWidth: 1))
+                    .strokeBorder(Color(border), lineWidth: 1))
                 .accessibilityElement()
                 .accessibilityLabel(ImageAttachmentStrings.imageLabel(index: index, count: images.count))
                 .accessibilityAddTraits(.isImage)
                 .accessibilityIdentifier("pintiv.images.thumbnail")
             Button(action: { remove(at: index) }) {
-                Image(systemName: "xmark")
-                    .font(.system(size: badgeSide * 0.45, weight: .bold))
-                    .foregroundColor(Color(theme.onInverseSurface))
+                // The close glyph's strokes span 71.4% of its box.
+                DockGlyphShape(glyph: .close)
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: Self.crossLineWidth * badgeSide / 22, lineCap: .round))
+                    .frame(width: Self.crossSpan / 0.7142 * badgeSide / 22, height: Self.crossSpan / 0.7142 * badgeSide / 22)
                     .frame(width: badgeSide, height: badgeSide)
-                    .background(Circle().fill(Color(theme.inverseSurface)))
-                    .overlay(Circle().stroke(Color(theme.surface), lineWidth: 2))
+                    .background(Circle().fill(Color(Self.badgeFill)))
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
                     // A 44 pt target around the small badge.
                     .frame(width: hitSide, height: hitSide)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             // The badge's center sits just inside the thumbnail's top-right corner.
-            .offset(x: hitSide / 2 - 4, y: -(hitSide / 2 - 4))
+            .offset(x: hitSide / 2 - badgeInset, y: -(hitSide / 2 - badgeInset))
             .accessibilityLabel(ImageAttachmentStrings.removeLabel(index: index))
             .accessibilityIdentifier("pintiv.images.remove")
         }
         .frame(width: Self.side, height: Self.side)
     }
 
-    private var addTile: some View {
-        Button(action: add) {
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(Color(theme.outline), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                .frame(width: Self.side, height: Self.side)
-                .overlay(Image(systemName: "plus")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundColor(Color(theme.onSurfaceVariant)))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(ImageAttachmentStrings.add)
-        .accessibilityIdentifier("pintiv.images.add")
-    }
-
     /// The remove badge of image `index`: calls `onRemove` for an image that is there.
     func remove(at index: Int) {
         guard images.indices.contains(index) else { return }
         onRemove(index)
-    }
-
-    /// The add tile: calls `onAdd` while another image fits.
-    func add() {
-        guard canAdd else { return }
-        onAdd()
     }
 
     /// A thumbnail for display: `data` decoded off the main thread with its long side at most

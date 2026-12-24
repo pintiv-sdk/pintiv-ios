@@ -202,6 +202,7 @@ final class FeedbackSession {
         guard pinsActive || review != nil else { return }
         let context = PinsModeController.Context(
             client: client, setup: pinsSetup, screen: screen,
+            sharedClassScreen: ScreenName.sharedClassKey(named: PintivStore.shared.read(\.screen), appWindow: appWindow()),
             runningVersion: Self.runningVersion,
             appWindow: { [weak self] in self?.appWindow() },
             placeByScreen: pinsKeyboardAtOpen, review: review, reviewClient: review == nil ? nil : services.reviewPins,
@@ -535,6 +536,8 @@ final class FeedbackSession {
         captureHiding = Self.hiding(services.features?.featuresSetup())
         phase = .capturing
         startObservingScene(scene)
+        // A text-only send's toast from the last session makes way for this one's overlay.
+        SendToastWindow.shared.hide()
 
         let window = PintivOverlayWindow(scene: scene)
         // The project's Branding (theme and accent colors), from this open's config.
@@ -894,6 +897,9 @@ final class FeedbackSession {
     /// Closes the session: the overlay goes, the screenshot is freed, and the draft is dropped or
     /// kept as `kind` says. Back to where the person was (the app's key window and keyboard).
     func close(_ kind: CloseKind) {
+        // A drop (`reset()`, a host switch, `isEnabled = false`, the fail-safe): a text-only send's
+        // toast goes too, open session or not.
+        if kind == .dropped { SendToastWindow.shared.hide() }
         guard phase != .idle else {
             // Nothing on screen, but an open may be waiting for its config: a drop (`reset()`, a
             // host switch) drops it too, so it never opens afterwards.
@@ -1052,6 +1058,7 @@ final class FeedbackSession {
     /// Closes any open session and drops the test seams. For tests.
     func resetForTests() {
         if isOpen { cancel() }
+        SendToastWindow.shared.hide()
         lastOpenToVisibleMilliseconds = nil
         keptScreenshot = nil
         lastCloseKind = nil
@@ -1129,6 +1136,62 @@ final class FeedbackSession {
         guard isOpen else { return }
         PintivUILog.debug("scene left the foreground; closing")
         close(.appLeft)
+    }
+
+    // MARK: A fresh config, while feedback is open
+
+    /// A fetched config changed what shows (`LiveConfig`): the overlay takes its Branding and
+    /// `display` now. Feedback turned off, or pins, closes (or leaves pin mode) only once nobody
+    /// is typing: until then it waits, and is looked at again when they send or close a thread
+    /// (closing the overlay needs nothing more).
+    func freshConfig(animated: Bool) {
+        guard isOpen, let controller = overlayController else { return }
+        let services = servicesProvider()
+        let setup = services.features?.featuresSetup()
+        let theme = PintivBranding.apply(setup?.branding ?? .none, to: PintivStore.shared.read(\.theme))
+        var display = controller.display
+        if case .open(_, _, let fresh, _) = immediateDecision() { display = fresh }
+        controller.restyle(theme: theme, display: display, animated: animated)
+        if let setup { composer?.apply(statuses: setup.statuses) }
+        if let pins = services.pins?.pinsSetup() { controller.pinsMode?.apply(statuses: pins.statuses) }
+        // On the main queue's next turn: never inside the thread's own close.
+        controller.onThreadChanged = {
+            DispatchQueue.main.async { PintivFailSafe.onMain(.config) { FeedbackSession.shared.applyFeaturesTurnedOff() } }
+        }
+        applyFeaturesTurnedOff()
+    }
+
+    /// Whether the person is writing something now: a comment or images in the dock, or a reply
+    /// or an edit in a pin's thread.
+    var isTyping: Bool {
+        if let composer, !composer.trimmedComment.isEmpty || !composer.images.isEmpty { return true }
+        if let thread = overlayController?.pinsMode?.threadModel {
+            if !thread.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !thread.replyImages.isEmpty {
+                return true
+            }
+            if thread.editState == .editing || thread.editState == .saving || thread.replyState == .sending { return true }
+        }
+        // App Review's thread: a reply being written.
+        if let review = overlayController?.pinsMode?.reviewThreadModel,
+           !review.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Feedback or pins turned off by the config in use: done now unless someone is typing.
+    func applyFeaturesTurnedOff() {
+        guard isOpen, let controller = overlayController, !isTyping else { return }
+        let services = servicesProvider()
+        if services.features?.featuresSetup().remoteOff == true {
+            PintivUILog.debug("feedback turned off while open; closing")
+            close(.cancelled)
+            return
+        }
+        if pinsActive, !pinsAvailable(services) {
+            PintivUILog.debug("pins turned off while open")
+            controller.pinsFeatureTurnedOff()
+        }
     }
 }
 
@@ -1302,9 +1365,10 @@ extension UIResponder {
 
 extension FeedbackSession: OverlaySentDelegate {
     /// The dock's Send: the keyboard drops, the pin becomes the person's own, and the toast says
-    /// "Sent" (or, offline, "Saved on your device. We'll send it when you're back online.") with
-    /// Undo for 5 seconds; the upload waits until then. With a screenshot, pin mode stays on for the
-    /// next comment.
+    /// "Sent. Tap anywhere for another." (or, offline, "Saved on your device. We'll send it when
+    /// you're back online.") with Undo for 5 seconds; the upload waits until then and runs out of
+    /// sight (retries and saving for later included). Only a refusal is said after the fact. With a
+    /// screenshot, pin mode stays on for the next comment.
     func dockSend(_ model: ComposerModel) {
         guard isOpen, let controller = overlayController else { return }
         heldSend?.commit()
@@ -1319,11 +1383,26 @@ extension FeedbackSession: OverlaySentDelegate {
             SandboxSamples.noteReportSent(projectKey: PintivStore.shared.read(\.projectKey))
             guard let self, let held, self.generation == session else { return }
             if self.heldSend === held {
-                self.overlayController?.hideUndoToast()
-                // Text only: nothing more to point at; feedback closes once it is on its way.
+                // Text only: nothing more to point at; feedback closes once it is on its way, and
+                // "Sent. Tap anywhere for another." stays a little longer in a window of its own
+                // (the app is usable under it). The upload runs out of sight.
                 if case .textOnly = self.phase {
+                    if held.toastGeneration != nil {
+                        held.toastGeneration = nil
+                        let window = SendToastWindow.shared.show(DockStrings.sentTapAgain, scene: self.overlay?.windowScene)
+                        held.windowToastGeneration = window
+                        let clock = held.model.services.clock
+                        Task {
+                            try? await clock.sleep(seconds: Self.sentToastSeconds)
+                            SendToastWindow.shared.hide(generation: window)
+                        }
+                    }
+                    self.overlayController?.hideUndoToast()
                     self.heldSend = nil
                     self.close(.sent)
+                } else {
+                    // The toast goes with the hold, as before: nothing changes when pintiv answers.
+                    self.overlayController?.hideUndoToast()
                 }
             }
         }
@@ -1338,45 +1417,53 @@ extension FeedbackSession: OverlaySentDelegate {
             sessionHiddenAreas = CustomerMaskPainter.capped(sessionHiddenAreas + hidden.filter { !sessionHiddenAreas.contains($0) })
         }
         composer = nil
-        // Pin mode stays on after Send: the toast says a tap comments again (there's no Done bar).
-        let sentText = controller.mode == .screenshot ? DockStrings.sentTapAgain : DockStrings.sent
+        // A feature the config turned off while they typed goes now (after this send).
+        defer { DispatchQueue.main.async { PintivFailSafe.onMain(.config) { FeedbackSession.shared.applyFeaturesTurnedOff() } } }
+        // "Sent. Tap anywhere for another." with Undo from the moment of Send (pin mode stays on;
+        // text only carries it on in a window of its own); the upload and its retries run out of
+        // sight, and nothing changes when pintiv answers. Offline, the saved line from the start.
         // Text only (What's sent turned the screenshot off) or about the whole screen: no spot,
         // so no "your comment" pin is left.
-        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : sentText,
+        let sent = controller.commentSent(toast: offline ? DockStrings.savedOffline : DockStrings.sentTapAgain,
+                                          style: offline ? .sent : .flow,
                                           leavesPin: !model.isScreenshotOff && !model.wholeScreen)
+        if !offline { held.toastGeneration = controller.toastGeneration }
+        // Told "Sent" (online): if pintiv can't take it now, it's kept quietly (no pill, now or
+        // later). Offline, told it's saved: an earlier Send's mark (before an Undo) goes.
+        model.services.sending.setQuiet(draftId: model.draftId, !offline)
         held.addedPin = sent.addedPin
         held.drawing = sent.drawing
         Haptics.feedbackSent()
         held.start()
     }
 
+    @_optimize(size)
     private func heldSendFinished(_ held: HeldSend, outcome: SubmitOutcome, session: Int) {
         if heldSend === held { heldSend = nil }
         held.model.invalidate()
+        // The toast this send put up, while it is still on show (only a refusal changes it).
+        let toast = generation == session && isOpen ? held.toastGeneration : nil
+        // Text only's "Sent" in its own window, once feedback closed.
+        let windowToast = held.windowToastGeneration
         switch outcome {
         case .sent:
-            // The server took a comment about the whole screen.
+            // The server took a comment about the whole screen. Nothing on screen: it said "Sent".
             if held.model.wholeScreen { AnswersEvents.wholeScreenSent() }
         case .saved:
-            // The toast said so already when the device was offline at Send.
-            if held.showedOffline {
-                OutboxCoordinator.shared.savedInBackground()
-            } else {
-                OutboxCoordinator.shared.reportSaved()
-            }
+            // Kept for later, out of sight: the person was told "Sent" (or, offline at Send, that
+            // it's saved); the outbox sends it when it can.
+            OutboxCoordinator.shared.savedInBackground()
         case .savedRetryLater:
-            // Online, but the server couldn't take it now: never "back online". (When the toast
-            // at Send already said it was saved, no second message.)
-            if held.showedOffline {
-                OutboxCoordinator.shared.savedInBackground()
-            } else {
-                OutboxCoordinator.shared.reportSaved(retryLater: true)
-            }
+            // Online, but the server couldn't take it now: retried quietly from the outbox.
+            OutboxCoordinator.shared.savedInBackground()
+            OutboxCoordinator.shared.scheduleRetry()
         case .failed(.cancelled):
             break
         case .failed:
-            // Kept (memory only, 24 hours) so the next open offers it back, unless a newer draft
-            // took its place: then it is only said that it didn't go.
+            // Refused for good: the only notice after the fact. Kept for 24 hours, in memory and
+            // written to disk (`keepDraft`, off the main thread), so the next open offers it back,
+            // even after the app was ended; unless a newer draft took its place: then it is only
+            // said that it didn't go.
             let sending = held.model.services.sending
             let kept = sending.liveDraft()?.id == held.draftId
             if kept { sending.keepDraft(id: held.draftId) }
@@ -1384,13 +1471,28 @@ extension FeedbackSession: OverlaySentDelegate {
             if generation == session, !held.showedOffline, deliveredCount > 0 { deliveredCount -= 1 }
             Haptics.sendFailed()
             let text = kept ? DockStrings.notSent : DockStrings.notSentGone
-            if generation == session, isOpen {
+            if let toast { overlayController?.hideSendToast(generation: toast) }
+            // A newer comment's toast is on show: the notice is only announced.
+            if generation == session, isOpen, overlayController?.showsOtherSendToast(than: toast) != true {
                 overlayController?.showNoticeToast(text)
+            } else if let windowToast,
+                      let notice = SendToastWindow.shared.update(generation: windowToast, text: text, announce: true) {
+                // Text only, feedback closed, its "Sent" still up: the window says it didn't go.
+                let clock = held.model.services.clock
+                Task {
+                    try? await clock.sleep(seconds: Self.notSentWindowSeconds)
+                    SendToastWindow.shared.hide(generation: notice)
+                }
             } else {
                 PintivAccessibility.announce(text)
             }
         }
     }
+
+    /// How long text only's "Sent. Tap anywhere for another." stays in its window once feedback closed.
+    static let sentToastSeconds: TimeInterval = 3
+    /// How long text only's window says a send didn't go (as the saved pill shows).
+    static let notSentWindowSeconds: TimeInterval = 4
 
     func overlayDidTapUndo() {
         if let held = heldUpvote {
@@ -1412,5 +1514,19 @@ extension FeedbackSession: OverlaySentDelegate {
         heldUpvote?.finish()
         heldSend?.commit()
         overlayController?.hideUndoToast()
+    }
+}
+
+// MARK: Discard from the comment sheet
+
+extension FeedbackSession: OverlayDiscardDelegate {
+    /// The sheet swiped down and Discard chosen (or nothing in the comment): the comment goes, its
+    /// draft too (on the device as well); pin mode stays on as it opens.
+    func overlayDidDiscardComment() {
+        guard let model = composer else { return }
+        composer = nil
+        model.services.sending.removeDraft(id: model.draftId)
+        model.invalidate()
+        updateAnchor(nil)
     }
 }

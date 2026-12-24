@@ -39,15 +39,28 @@ package struct DiagnosticsFrame: Sendable, Equatable, Hashable {
     }
 }
 
+/// A report's `severity` (the spec's `SdkDiagnosticsReport`): `crash` when what the SDK was doing
+/// failed (pintiv caught an error of its own, or a feature stopped for the session), `warning` when
+/// it went on (a retry that went, a fallback). The API counts a report without one as a crash; this
+/// SDK always sends it.
+package enum DiagnosticsSeverity: String, Sendable, CaseIterable {
+    case crash
+    case warning
+}
+
 /// One report, as `POST /v1/sdk/diagnostics` takes it (`SdkDiagnosticsReport` in the spec):
-/// the SDK (`ios`) and its version, the OS's name (`iOS`) and version, the error's type, the SDK
-/// part, the frame where pintiv caught it and how many times it happened. Never a message (an
-/// exception's reason or an error's description can hold the app's or the user's text), and
-/// nothing about the app, the device or the person.
+/// the SDK and its version (`ios` and this SDK's, or, under a wrapper SDK (`PintivWrapper`), the
+/// wrapper's key and version: the spec's "a wrapper's own, not its native SDK's"), the OS's name
+/// (`iOS`) and version, the error's type, the SDK part, the frame where pintiv caught it, how many
+/// times it happened and its severity. Never a message (an exception's reason or an error's
+/// description can hold the app's or the user's text), and nothing about the app, the device or
+/// the person.
 package struct DiagnosticsReport: Sendable, Equatable {
-    package static let platform = "ios"
+    /// This SDK's `platform`, in a native app.
+    package static let nativePlatform = "ios"
     package static let osName = "iOS"
     /// The API's patterns.
+    static let sdkVersionPattern = "^[0-9]{1,4}(\\.[0-9]{1,4}){0,3}([-+][A-Za-z0-9.-]{1,32})?$"
     static let kindPattern = "^[A-Za-z_][A-Za-z0-9_.$]{0,99}$"
     static let filePattern = "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"
     static let functionPattern = "^[A-Za-z0-9_$.<>()\\[\\]#:, -]{1,200}$"
@@ -55,20 +68,40 @@ package struct DiagnosticsReport: Sendable, Equatable {
     static let maxLine = 10_000_000
     package static let maxCount = 1_000_000
 
+    /// `ios`, or the wrapper's key (`react_native`, `flutter`, `capacitor`, `kmp`).
+    package var platform: String
+    /// This SDK's version, or the wrapper's.
     package var sdkVersion: String
     package var osVersion: String
     package var kind: String
     package var part: DiagnosticsPart
     package var frame: DiagnosticsFrame?
     package var count: Int
+    package var severity: DiagnosticsSeverity
 
-    package init(kind: String, part: DiagnosticsPart, frame: DiagnosticsFrame?, count: Int = 1,
-                 sdkVersion: String = PintivSDKInfo.version, osVersion: String = DiagnosticsReport.currentOSVersion) {
+    /// - Parameters:
+    ///   - severity: what the report counts as (no default: each place that reports says which).
+    ///   - sdkVersion: this SDK's version (tests pass their own).
+    ///   - wrapper: the wrapper SDK the app runs under (`PintivWrapper.current`, read when the
+    ///     report is made), or nil in a native app. Its key and version replace `ios` and
+    ///     `sdkVersion`; a wrapper version the API's `sdkVersion` pattern wouldn't take (so the
+    ///     report would be refused) leaves the native identity instead.
+    package init(kind: String, part: DiagnosticsPart, frame: DiagnosticsFrame?, severity: DiagnosticsSeverity,
+                 count: Int = 1, sdkVersion: String = PintivSDKInfo.version,
+                 osVersion: String = DiagnosticsReport.currentOSVersion,
+                 wrapper: PintivWrapper? = PintivWrapper.current) {
         self.kind = DiagnosticsReport.kind(kind)
         self.part = part
         self.frame = frame
+        self.severity = severity
         self.count = min(max(1, count), DiagnosticsReport.maxCount)
-        self.sdkVersion = sdkVersion
+        if let wrapper, DiagnosticsReport.matches(wrapper.version, DiagnosticsReport.sdkVersionPattern) {
+            self.platform = wrapper.platform
+            self.sdkVersion = wrapper.version
+        } else {
+            self.platform = DiagnosticsReport.nativePlatform
+            self.sdkVersion = sdkVersion
+        }
         self.osVersion = DiagnosticsReport.matches(osVersion, DiagnosticsReport.osVersionPattern) ? osVersion : "unknown"
     }
 
@@ -101,21 +134,22 @@ package struct DiagnosticsReport: Sendable, Equatable {
             && !value.contains(where: \.isNewline)
     }
 
-    /// The report's identity for "once per launch": its type, part and frame.
+    /// The report's identity for "once per launch": its severity, type, part and frame.
     package var fingerprint: String {
-        "\(kind)|\(part.rawValue)|\(frame?.file ?? ""):\(frame?.line ?? 0):\(frame?.function ?? "")"
+        "\(severity.rawValue)|\(kind)|\(part.rawValue)|\(frame?.file ?? ""):\(frame?.line ?? 0):\(frame?.function ?? "")"
     }
 
     /// The JSON body: exactly the spec's fields, nothing else.
     package func body() -> Data? {
         var object: [String: Any] = [
-            "platform": Self.platform,
+            "platform": platform,
             "sdkVersion": sdkVersion,
             "osName": Self.osName,
             "osVersion": osVersion,
             "kind": kind,
             "where": part.rawValue,
             "count": count,
+            "severity": severity.rawValue,
         ]
         if let frame {
             var item: [String: Any] = ["file": frame.file, "line": frame.line]
@@ -151,7 +185,7 @@ extension APIRequests {
 /// Sends pintiv's own errors to pintiv (`POST /v1/sdk/diagnostics`), so a bad SDK release shows
 /// before a customer reports it.
 ///
-/// - **Once per fingerprint per launch:** the first time an error (type, part, frame) happens, a
+/// - **Once per fingerprint per launch:** the first time an error (severity, type, part, frame) happens, a
 ///   report is scheduled `sendDelay` later, off the main thread; repeats before then add to its
 ///   `count`, and repeats after it are only counted (never sent again). At most
 ///   `maxReportsPerLaunch` fingerprints per launch: past them, nothing more is kept or sent.

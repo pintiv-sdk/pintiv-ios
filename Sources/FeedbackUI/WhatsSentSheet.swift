@@ -22,7 +22,8 @@ enum WhatsSentStrings {
 /// What's sent's state: the bytes it shows, the pin, the switch. Main thread only.
 @MainActor
 final class WhatsSentModel: ObservableObject {
-    /// The JPEG shown: the draft's bytes, as uploaded. Never an unmasked image.
+    /// The JPEG shown: the draft's bytes, as uploaded (masked as the app's Screenshot privacy
+    /// setting says; at "Nothing", only password and one-time-code fields).
     let jpeg: Data
     /// The pin, normalized to the image; nil: none (a whole-screen comment).
     let pin: CGPoint?

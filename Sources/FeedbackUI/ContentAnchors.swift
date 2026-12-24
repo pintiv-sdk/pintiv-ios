@@ -160,7 +160,7 @@ enum ContentAnchoring {
             resolver.contentScrolls = index
         }
         guard let found = index[container], found.stems.contains(stem(of: target)), let view = found.view,
-              view.window === window else { return nil }
+              view.window === window, resolver.inScope(view) else { return nil }
         let visible = resolver.visibleArea(from: view).intersection(view.convert(view.bounds, to: window))
         return (found.offset, visible.isNull ? .zero : visible)
     }
@@ -205,7 +205,9 @@ enum ContentAnchoring {
             index = targetIndex(in: window, answers: PintivContentHook.lastAnswers)
             resolver.contentTargets = index
         }
-        guard let found = index[target], let view = found.view, view.window === window else { return nil }
+        guard let found = index[target], let view = found.view, view.window === window, resolver.inScope(view) else {
+            return nil
+        }
         let viewFrame = view.convert(view.bounds, to: window)
         let visible = resolver.visibleArea(from: view).intersection(viewFrame)
         return PinTargetResolver.Location(frame: view.convert(found.rect, to: window), visible: visible.isNull ? .zero : visible)
@@ -299,40 +301,5 @@ enum ContentAnchoring {
         let room = maxSegment - prefix.count
         if out.unicodeScalars.count > room { out = String(String.UnicodeScalarView(out.unicodeScalars.prefix(room))) }
         return out.isEmpty ? "_" : out
-    }
-}
-
-/// The spec's `AnchorPath`: `/`-separated segments, at most 24; each starts with a letter or `_`,
-/// then up to 63 letters, digits, `_`, `.`, `:` or `-`, and may end in `[1234]`; never 7 digits in
-/// a row; at most 1,024 characters.
-enum AnchorPathCheck {
-    @_optimize(size)
-    static func isValid(_ value: String) -> Bool {
-        let scalars = Array(value.unicodeScalars)
-        guard !scalars.isEmpty, scalars.count <= 1024 else { return false }
-        var digitsInRow = 0
-        for scalar in scalars {
-            digitsInRow = ("0"..."9").contains(scalar) ? digitsInRow + 1 : 0
-            if digitsInRow >= 7 { return false }
-        }
-        let segments = value.split(separator: "/", omittingEmptySubsequences: false)
-        guard segments.count <= 24 else { return false }
-        return segments.allSatisfy { isSegment(Array($0.unicodeScalars)) }
-    }
-
-    @_optimize(size)
-    private static func isSegment(_ scalars: [Unicode.Scalar]) -> Bool {
-        var body = scalars[...]
-        if let open = scalars.lastIndex(of: "["), scalars.last == "]" {
-            let digits = scalars[(open + 1)..<(scalars.count - 1)]
-            guard (1...4).contains(digits.count), digits.allSatisfy({ ("0"..."9").contains($0) }) else { return false }
-            body = scalars[..<open]
-        }
-        guard let first = body.first, (1...64).contains(body.count),
-              ("a"..."z").contains(first) || ("A"..."Z").contains(first) || first == "_" else { return false }
-        return body.allSatisfy { scalar in
-            ("a"..."z").contains(scalar) || ("A"..."Z").contains(scalar) || ("0"..."9").contains(scalar) ||
-                scalar == "_" || scalar == "." || scalar == ":" || scalar == "-"
-        }
     }
 }

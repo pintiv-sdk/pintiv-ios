@@ -168,9 +168,9 @@ public enum PintivContentHook {
     /// At most this many views are registered: the oldest one goes first.
     nonisolated static let maxViews = 20
     /// At most this many anchors are kept from one answer (they aren't a privacy matter).
-    nonisolated static let maxAnchors = 200
+    package nonisolated static let maxAnchors = 200
     /// At most this many masks in one answer: more covers the view whole.
-    nonisolated static let maxMasks = 500
+    package nonisolated static let maxMasks = 500
     /// An answer older than this when the wait ends is stale: the view may have changed since.
     nonisolated static let maxAnswerAge: TimeInterval = 0.05
     /// Points added around each mask, so a field that moved a little since the answer stays covered.
@@ -183,6 +183,15 @@ public enum PintivContentHook {
         /// change (Flutter's engine gets its view controller after its plugins register): nil for a
         /// view registered as it is.
         var finder: (@MainActor () -> UIView?)?
+        /// Finds every view of the provider at each capture (Compose Multiplatform's views, as many as are on
+        /// screen): nil for the other kinds.
+        var viewsFinder: (@MainActor () -> [UIView])?
+        /// What `viewsFinder` found at the last capture, weakly held.
+        var found: [WeakFoundView] = []
+    }
+
+    struct WeakFoundView {
+        weak var view: UIView?
     }
 
     static var entries: [Entry] = []
@@ -191,7 +200,7 @@ public enum PintivContentHook {
     @_optimize(size)
     public static func register(_ provider: PintivContentProvider, for view: UIView) {
         PNTVPerformGuarded {
-            entries.removeAll { ($0.view == nil && $0.finder == nil) || $0.provider == nil || ($0.view === view && $0.finder == nil) }
+            entries.removeAll { ($0.view == nil && $0.finder == nil && $0.viewsFinder == nil) || $0.provider == nil || ($0.view === view && $0.finder == nil && $0.viewsFinder == nil) }
             entries.append(Entry(view: view, provider: provider))
             if entries.count > maxViews { entries.removeFirst(entries.count - maxViews) }
         }
@@ -204,16 +213,40 @@ public enum PintivContentHook {
     @_optimize(size)
     public static func register(_ provider: PintivContentProvider, finder: @escaping @MainActor () -> UIView?) {
         PNTVPerformGuarded {
-            entries.removeAll { $0.provider == nil || $0.provider === provider || ($0.view == nil && $0.finder == nil) }
+            entries.removeAll { $0.provider == nil || $0.provider === provider || ($0.view == nil && $0.finder == nil && $0.viewsFinder == nil) }
             entries.append(Entry(view: nil, provider: provider, finder: finder))
             if entries.count > maxViews { entries.removeFirst(entries.count - maxViews) }
         }
+    }
+
+    /// Registers `provider` for every view `finder` returns at each capture (each one asked on its own), replacing
+    /// any earlier registration of the same provider: for a wrapper with any number of views, none of which is ever
+    /// left out of the hook (and captured unmasked) for being one too many. Safe to call again.
+    @_optimize(size)
+    package static func register(_ provider: PintivContentProvider, viewsFinder: @escaping @MainActor () -> [UIView]) {
+        PNTVPerformGuarded {
+            entries.removeAll { $0.provider == nil || $0.provider === provider || ($0.view == nil && $0.finder == nil && $0.viewsFinder == nil) }
+            entries.append(Entry(view: nil, provider: provider, finder: nil, viewsFinder: viewsFinder))
+            if entries.count > maxViews { entries.removeFirst(entries.count - maxViews) }
+        }
+    }
+
+    /// The provider that answers for `view`: registered for it, found for it by a finder, or by a views finder.
+    @_optimize(size)
+    static func provider(for view: UIView) -> PintivContentProvider? {
+        entries.first(where: { $0.view === view || $0.found.contains { $0.view === view } })?.provider
     }
 
     /// Points each finder's entry at its view now (nil when there is none).
     @_optimize(size)
     static func refreshFinders() {
         for index in entries.indices {
+            if let viewsFinder = entries[index].viewsFinder {
+                var views: [UIView] = []
+                _ = PNTVPerformGuarded { views = viewsFinder() }
+                entries[index].found = views.map { WeakFoundView(view: $0) }
+                continue
+            }
             guard let finder = entries[index].finder else { continue }
             var found: UIView?
             _ = PNTVPerformGuarded { found = finder() }
@@ -225,7 +258,7 @@ public enum PintivContentHook {
     @_optimize(size)
     public static func unregister(_ view: UIView) {
         PNTVPerformGuarded {
-            entries.removeAll { ($0.view == nil && $0.finder == nil) || ($0.view === view && $0.finder == nil) }
+            entries.removeAll { ($0.view == nil && $0.finder == nil && $0.viewsFinder == nil) || ($0.view === view && $0.finder == nil && $0.viewsFinder == nil) }
         }
     }
 
@@ -240,7 +273,7 @@ public enum PintivContentHook {
     /// Whether `view` has a provider.
     @_optimize(size)
     static func isRegistered(_ view: UIView) -> Bool {
-        entries.contains { $0.view === view && $0.provider != nil }
+        entries.contains { ($0.view === view || $0.found.contains { $0.view === view }) && $0.provider != nil }
     }
 
     /// The registered views in `windows`, in registration order.
@@ -248,10 +281,12 @@ public enum PintivContentHook {
     static func registeredViews(in windows: [UIWindow]) -> [UIView] {
         refreshFinders()
         var views: [UIView] = []
-        for entry in entries {
-            guard let view = entry.view, entry.provider != nil, let window = view.window,
-                  windows.contains(where: { $0 === window }) else { continue }
-            views.append(view)
+        for entry in entries where entry.provider != nil {
+            for view in [entry.view].compactMap({ $0 }) + entry.found.compactMap(\.view) {
+                guard let window = view.window, windows.contains(where: { $0 === window }),
+                      !views.contains(where: { $0 === view }) else { continue }
+                views.append(view)
+            }
         }
         return views
     }
@@ -278,7 +313,7 @@ public enum PintivContentHook {
     private static func send(_ views: [UIView], reason: PintivContentReason, state: ContentAskState,
                              timeout: TimeInterval) {
         for (index, view) in views.enumerated() {
-            guard let provider = entries.first(where: { $0.view === view })?.provider else {
+            guard let provider = provider(for: view) else {
                 state.finish(index, nil)
                 continue
             }

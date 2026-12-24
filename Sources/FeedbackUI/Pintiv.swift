@@ -146,6 +146,8 @@ public enum Pintiv {
         }
         // Another project or host: the old one's thumbnails go, even with My feedback closed.
         if switched { PintivFailSafe.onMain(.start) { MyFeedbackThumbnails.shared.clear(); MyFeedbackThumbnails.pinImages.clear() } }
+        // And the last project's "Is this fixed for you?": never answered into another one.
+        if switched { PintivFailSafe.onMain(.start) { FixAskCoordinator.shared.forget() } }
         // The screenshot prompt and shake listen from here: one observer and a one-time hook,
         // which do nothing until a screenshot or a shake (see `FeedbackTriggers`).
         PintivFailSafe.onMain(.start) { FeedbackTriggers.shared.refresh() }
@@ -517,8 +519,10 @@ public enum Pintiv {
     /// request's `User-Agent` names it first (`pintiv-react-native/0.1.0 pintiv-ios/0.4.0`) and the
     /// config and events requests send its platform and version (the API's "Wrappers").
     /// `platform` is the spec's key (`react_native`, `flutter`, `capacitor` or `kmp`) and `version`
-    /// the wrapper's (1 to 32 of `A-Z a-z 0-9 . + -`); anything else is ignored. A native app never
-    /// calls it, and its requests are unchanged.
+    /// the wrapper's (a version the API's events route takes, the spec's `SdkEventsVersion`: `0.1.0`,
+    /// `1.2.0-beta.1`, at most 32 characters); anything else is ignored and leaves the wrapper as it
+    /// was (with none named, every request keeps this SDK's own version). A native app never calls
+    /// it, and its requests are unchanged.
     ///
     /// `ownsShake`: the wrapper's development build owns the shake gesture (React Native's dev menu),
     /// so pintiv's shake to report stays off while it's true. Only stores values (the shake flag on
@@ -614,6 +618,8 @@ public enum Pintiv {
             PintivFailSafe.onMain(.identity) {
                 NotificationCenter.default.post(name: ComposerModel.identityChanged, object: nil)
             }
+            // The last person's "Is this fixed for you?" is never shown to the next.
+            PintivFailSafe.onMain(.identity) { FixAskCoordinator.shared.forget() }
             // Reports this person saved earlier (for example in an earlier launch, before the app
             // identified them again) can go now, once the launch gate is open (before, its look
             // covers them).
@@ -629,7 +635,8 @@ public enum Pintiv {
     /// host's is forgotten too (a host used again gets a new one). Call it when the user signs out
     /// of the app.
     ///
-    /// It never deletes the reports saved to send later. Each keeps the identity and install ID
+    /// It deletes the answers to "Is this fixed for you?" still waiting to be sent, and never
+    /// deletes the reports saved to send later. Each keeps the identity and install ID
     /// it was saved under and still sends as its sender: an anonymous one anonymously, an
     /// identified one when that user is identified again (or it expires at 7 days with
     /// `userChanged`), a session one with that person's session or signed out of pintiv. None is
@@ -693,6 +700,9 @@ public enum Pintiv {
             MyFeedbackSessionState.shared.clear()
             MyFeedbackThumbnails.shared.clear()
             MyFeedbackThumbnails.pinImages.clear()
+            // "Is this fixed for you?": a held ask or a card on screen goes (its saved answers
+            // were deleted with the network's reset).
+            FixAskCoordinator.shared.forget()
             // A screenshot banner goes, and a decision still waiting for the config is dropped.
             FeedbackTriggers.shared.reset()
             // The intro tour starts over: no visits, no tips seen.
@@ -748,6 +758,7 @@ public enum Pintiv {
             let accepted = NetworkBridge.network.setBaseURL(url)
             if NetworkBridge.network.currentBase != before {
                 PintivFailSafe.onMain(.start) { MyFeedbackThumbnails.shared.clear(); MyFeedbackThumbnails.pinImages.clear() }
+                PintivFailSafe.onMain(.start) { FixAskCoordinator.shared.forget() }
             }
             return accepted
         }
@@ -770,11 +781,10 @@ enum NetworkBridge {
         network.setOutboxEventSink(OutboxEvents.sink)
         // Saved reports upload only while the app has pintiv on (`isEnabled`).
         network.setUploadsAllowedProvider { PintivStore.shared.read(\.isEnabled) }
-        // App Review: a config fetched in this launch saying so starts it (never at launch).
-        network.setConfigObserver { [weak network] config, scope in
-            guard let network else { return }
-            BuildReviewRecorder.configFetched(config, scope: scope, network: network, buildKind: network.buildKind)
-        }
+        // App Review: a config fetched in this launch saying so starts it (never at launch). And
+        // what shows takes each fetched config at once (`LiveConfig`), and an
+        // ask for "Is this fixed for you?" in any config fetched in this launch is held.
+        LiveConfig.observe(network)
         loadState.pintivLocked {
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
             loadState.isLoaded = true
@@ -841,9 +851,17 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// A pin was placed on the screenshot (moving it doesn't count again, nor does dropping it
     /// again after the field was swiped down: that's `pinRedropped`).
     case pinPlaced
-    /// The field was swiped down and the unsent pin dropped somewhere else, its text, images and
-    /// drawing kept (property: `via`: `swipe_down`).
+    /// The comment sheet was swiped down (or closed with its ×) and the unsent pin dropped somewhere
+    /// else, its text, images and drawing kept (property: `via`: `swipe_down` or `close_button`).
     case pinRedropped
+    /// The comment sheet was closed with its × or swiped down (property: `via`, `close_button` or
+    /// `swipe_down`). pintiv's usage counts also note whether the comment was kept and whether pin
+    /// mode stays on.
+    case commentSheetClosed
+    /// The comment sheet was swiped down with something in the comment: "Discard your comment?" asked.
+    case discardPromptShown
+    /// "Discard your comment?" was answered (pintiv's usage counts note the answer, `keep` or `discard`).
+    case discardPromptAnswered
     /// The user cancelled; the overlay closed and the screenshot was freed.
     case cancelled
     /// A submission reached pintiv (the server answered with success).
@@ -911,8 +929,8 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case pinOpened
     /// ‹ or › stepped to another pin.
     case pinsStepped
-    /// A pin was upvoted (property: `from`: `box`, the thread's upvote box, or `picker`, 👍 in
-    /// its reactions).
+    /// A pin was upvoted (property: `from`: `box`, the thread's upvote box, the only way to the
+    /// upvote; 👍 in its reactions is an ordinary reaction, `reactionAdded`).
     case pinUpvoted
     /// A pin's upvote was taken back (property: `from`, as `pinUpvoted`).
     case pinUnupvoted
@@ -1014,11 +1032,11 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// Archived). Also in pintiv's usage counts (`sdk_feedback_restored`, with `from` only).
     case feedbackRestored
     /// A reaction was added in a pin's thread, once the server took it (properties: `emoji` and
-    /// `target`: `feedback`, `reply` or `team_reply`). The feedback's upvote (its box, or 👍 in
-    /// its reactions) sends `pinUpvoted` instead; 👍 on a reply is an ordinary reaction.
+    /// `target`: `feedback`, `reply` or `team_reply`). 👍 is an ordinary reaction, on the feedback
+    /// too; the feedback's upvote box sends `pinUpvoted` instead.
     case reactionAdded
     /// A reaction was taken back in a pin's thread (properties: `emoji` and `target`, as
-    /// `reactionAdded`). Taking back the feedback's upvote sends `pinUnupvoted` instead.
+    /// `reactionAdded`). Taking back the upvote, in its box, sends `pinUnupvoted` instead.
     case reactionRemoved
     /// A pin's thread opened (property: `from`: `pin_mode`).
     case threadOpened
@@ -1100,6 +1118,14 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// A search in the full emoji picker settled (half a second without typing, or the picker
     /// closed) (property: `count`, the emoji it found). Never what was typed.
     case emojiSearched
+    /// "Is this fixed for you?" showed: the team fixed something the person reported, and the app
+    /// runs the version it shipped in. Never the comment, the report or the version.
+    case reporterAskShown
+    /// The person answered it (property: `answer`: `fixed`, or `still_happening` once their reply
+    /// was sent). Never what they typed or the screenshot.
+    case reporterAskAnswered
+    /// The person put it off: Not now, ✕ or a tap outside the card (sent to pintiv as Not now).
+    case reporterAskDismissed
 
     init?(_ event: NetworkEvent) {
         switch event {
@@ -1177,14 +1203,14 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// full emoji picker (the quick reactions' +), `frequent` (Frequently used), `search` (search
     /// results) or `picker` (a category).
     /// `threadOpened`: `pin_mode`. `feedbackArchived`: `menu`. `feedbackRestored`: `toast` or
-    /// `my_feedback`. `pinUpvoted` and `pinUnupvoted`: `box` (the thread's upvote box) or `picker`
-    /// (👍 in its reactions).
+    /// `my_feedback`. `pinUpvoted` and `pinUnupvoted`: `box` (the thread's upvote box; no longer `picker`:
+    /// 👍 in the reactions is an ordinary reaction).
     public let from: String?
     /// `imageAttached`: how the images came (`picker` on iOS).
     public let source: String?
     /// `screenshotRemoveCancelled`: `keep` or `hide_part`. `updatesToggled`: `app` (the app's
-    /// identity covers the person's updates) or `pintiv` (pintiv's own sign-in). `pinRedropped`:
-    /// `swipe_down`.
+    /// identity covers the person's updates) or `pintiv` (pintiv's own sign-in). `pinRedropped` and
+    /// `commentSheetClosed`: `swipe_down` or `close_button`.
     public let via: String?
     /// `pinsFiltersApplied`: the filters that differ from their defaults, by name, in this order:
     /// `show` (Mine), `appVersion`, `when`, `status`, `type`. Never a version, a status or text.
@@ -1202,6 +1228,9 @@ public struct PintivEventProperties: Sendable, Equatable {
     public let sample: Int?
     /// `clusterExpanded`: the pins in the bubble that spread out.
     public let size: Int?
+    /// `reporterAskAnswered`: the answer to "Is this fixed for you?" (`fixed` or
+    /// `still_happening`). Never what was typed.
+    public let answer: String?
 
     /// No properties.
     public static let none = PintivEventProperties()
@@ -1212,8 +1241,10 @@ public struct PintivEventProperties: Sendable, Equatable {
          reason: String? = nil, charsBucket: String? = nil, screenshot: String? = nil, imagesCount: Int? = nil,
          drew: Bool? = nil, updates: Bool? = nil, emoji: String? = nil, from: String? = nil,
          source: String? = nil, via: String? = nil, placementNamed: Bool? = nil, on: Bool? = nil,
-         filters: [String]? = nil, target: String? = nil, sample: Int? = nil, size: Int? = nil) {
+         filters: [String]? = nil, target: String? = nil, sample: Int? = nil, size: Int? = nil,
+         answer: String? = nil) {
         self.size = size
+        self.answer = answer
         self.target = target
         self.on = on
         self.filters = filters
@@ -1344,6 +1375,18 @@ final class PintivStore: @unchecked Sendable {
     /// `onEventWithProperties`'s with `properties`.
     @MainActor
     func emit(_ event: PintivEvent, properties: PintivEventProperties = .none) {
+        emitAll(event, properties: properties, usage: nil)
+    }
+
+    /// `event` with properties for pintiv's usage counts only, never the app's handlers (the comment
+    /// sheet's × says whether the comment was kept and pin mode stays on, with no new public API).
+    @MainActor
+    func emit(_ event: PintivEvent, properties: PintivEventProperties = .none, usage: [String: UsageValue]) {
+        emitAll(event, properties: properties, usage: usage)
+    }
+
+    @MainActor
+    private func emitAll(_ event: PintivEvent, properties: PintivEventProperties, usage: [String: UsageValue]?) {
         lock.lock()
         let handler = eventHandler
         let propertiesHandler = eventPropertiesHandler
@@ -1351,7 +1394,11 @@ final class PintivStore: @unchecked Sendable {
         PintivUILog.debug("event \(event.rawValue)")
         // Queued for pintiv's anonymous usage counts (unless the app opted out), before the app's
         // handlers run, so the flow's state is the event's.
-        UsageAnalytics.shared.record(event, properties)
+        if let usage {
+            UsageAnalytics.shared.record(event, properties, usage: usage)
+        } else {
+            UsageAnalytics.shared.record(event, properties)
+        }
         // The app's own code: an exception it raises is the app's, and passes through pintiv's
         // guards (`PintivFailSafe`) to the app, as it would without them.
         guard handler != nil || propertiesHandler != nil else { return }

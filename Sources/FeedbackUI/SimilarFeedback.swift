@@ -37,6 +37,13 @@ final class SimilarLookup {
     private var answerOrder: [String] = []
     /// The lists already counted by `similarShown` (their IDs, in order).
     private var shownLists: [[String]] = []
+    /// A list waiting to be counted as shown: the comment sheet has no room for "Sounds like" yet.
+    private var pendingShown: [String]?
+    /// Whether the comment sheet has room for "Sounds like" (on a short screen it gives way, and a
+    /// list isn't counted as shown until it shows).
+    var canShow = true {
+        didSet { if canShow != oldValue, canShow { countShown() } }
+    }
     private var isStopped = false
     /// The dock's comment was sent and is held for Undo: nothing is asked or shown until `resume`.
     private var isPaused = false
@@ -218,10 +225,18 @@ final class SimilarLookup {
         items = list
         onItems?(list)
         let ids = list.map(\.id)
-        guard !ids.isEmpty, !shownLists.contains(ids) else { return }
+        pendingShown = ids.isEmpty ? nil : ids
+        countShown()
+    }
+
+    /// Counts the list waiting (once per list), when the sheet can show it.
+    private func countShown() {
+        guard canShow, let ids = pendingShown else { return }
+        pendingShown = nil
+        guard !shownLists.contains(ids) else { return }
         shownLists.append(ids)
         if shownLists.count > Self.maxRemembered { shownLists.removeFirst() }
-        SimilarEvents.emit(.shown(count: list.count))
+        SimilarEvents.emit(.shown(count: ids.count))
     }
 }
 

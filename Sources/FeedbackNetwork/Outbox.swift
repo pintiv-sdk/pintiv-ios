@@ -56,6 +56,10 @@ package struct OutboxItem: Sendable, Equatable {
     /// key was revoked or rotated) (nil: none). At
     /// `PintivNetwork.keyRefusalLimit` it is deleted, never tried again.
     package var keyRefusals: Int? = nil
+    /// The person was told "Sent" (online at Send): when a flush sends it later, that's out of
+    /// sight, not counted for the "saved reports sent" pill (its events still go). Nil: told it
+    /// was saved.
+    package var quiet: Bool? = nil
 
     /// The version this SDK writes. 1: 0.4.0 and before (no `version` field). 2: `version`,
     /// `failures` and `notBefore`.
@@ -85,7 +89,7 @@ extension OutboxItem {
                   imageBytes: json.optionalIntArray("imageBytes"), customerHash: json.optionalString("customerHash"),
                   version: json.optionalInt("version"), failures: json.optionalInt("failures"),
                   notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"),
-                  keyRefusals: json.optionalInt("keyRefusals"))
+                  keyRefusals: json.optionalInt("keyRefusals"), quiet: json.optionalBool("quiet"))
         if json.failed { return nil }
     }
 
@@ -105,6 +109,7 @@ extension OutboxItem {
         if let notBefore { object["notBefore"] = try StoredJSONWriter.millisecondsDate(notBefore) }
         if let pending { object["pending"] = pending }
         if let keyRefusals { object["keyRefusals"] = keyRefusals }
+        if let quiet { object["quiet"] = quiet }
         return try StoredJSONWriter.data(object)
     }
 }

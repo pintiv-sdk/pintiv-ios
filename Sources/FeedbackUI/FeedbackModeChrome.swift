@@ -112,6 +112,12 @@ final class ScreenBorderView: UIView {
         glow.shadowColor = resolved
     }
 
+    /// A new brand color (a fresh config's Branding, while the border shows).
+    func setColor(_ color: UIColor) {
+        self.color = color
+        applyColors()
+    }
+
     /// The display's corner radii: the model's from `DisplayCornerGeometry`'s table, else its
     /// safe default.
     static func screenCornerRadii(model: String?, bounds: CGRect, safeAreaInsets: UIEdgeInsets, isPad: Bool,
@@ -157,12 +163,14 @@ enum MagnifierGeometry {
 
 /// The magnifier shown while the pin is dragged: a 104 pt circle with the screenshot
 /// (masks included: they are in the bitmap) and the pin at 1.6×, the tip at its center, a thin
-/// pintiv ring and a soft shadow.
+/// ring in the pin's color with a line in its edge color just inside it (white, or the dark ink on
+/// a light color: `PinEdge`), and a soft shadow.
 final class PinMagnifierView: UIView {
     private let clip = UIView()
     let imageView = UIImageView()
     private let pin: PinView
     private let ring = CAShapeLayer()
+    private let edgeRing = CAShapeLayer()
 
     init(color: UIColor) {
         pin = PinView(color: color)
@@ -192,8 +200,12 @@ final class PinMagnifierView: UIView {
         ring.path = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.75, dy: 0.75)).cgPath
         ring.fillColor = UIColor.clear.cgColor
         ring.lineWidth = 1.5
-        ring.strokeColor = color.cgColor
         layer.addSublayer(ring)
+        edgeRing.path = UIBezierPath(ovalIn: bounds.insetBy(dx: 2.25, dy: 2.25)).cgPath
+        edgeRing.fillColor = UIColor.clear.cgColor
+        edgeRing.lineWidth = 1.5
+        layer.addSublayer(edgeRing)
+        applyRingColors()
         isHidden = true
     }
 
@@ -204,7 +216,23 @@ final class PinMagnifierView: UIView {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        ring.strokeColor = ringColor.resolvedColor(with: traitCollection).cgColor
+        applyRingColors()
+    }
+
+    private func applyRingColors() {
+        let resolved = ringColor.resolvedColor(with: traitCollection)
+        ring.strokeColor = resolved.cgColor
+        edgeRing.strokeColor = PinEdge.edge(PintivBranding.RGB(resolved, traits: traitCollection)).cgColor
+    }
+
+    /// The edge line's color as drawn, for tests.
+    var edgeRingColor: CGColor? { edgeRing.strokeColor }
+
+    /// A new brand color for the ring and the pin inside (a fresh config's Branding).
+    func setColor(_ color: UIColor) {
+        ringColor = color
+        pin.setColor(color)
+        applyRingColors()
     }
 
     /// Shows `image` (displayed at `imageFrame` in the overlay) magnified around `tip`, with the

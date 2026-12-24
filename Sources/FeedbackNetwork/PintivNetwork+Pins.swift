@@ -92,9 +92,10 @@ extension PintivNetwork {
         }
     }
 
-    /// `GET /v1/sdk/pins`.
+    /// `GET /v1/sdk/pins`, its `since` by the network's clock.
     package func pins(_ query: PinsQuery) async -> Result<PinsPage, APIFailure> {
-        await sendPins({ APIRequests.pins($0, query: query) }, expecting: 200) { PinsPage.parse($0.body) }
+        let clock = clock
+        return await sendPins({ APIRequests.pins($0, query: query, now: clock.now()) }, expecting: 200) { PinsPage.parse($0.body) }
     }
 
     /// `GET /v1/sdk/feedback/{id}/thread`. Image links are kept only on the API's own host.
@@ -121,7 +122,8 @@ extension PintivNetwork {
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}`. `thumbsUp` is
-    /// the upvote: the answer's `upvotes` and `upvoted` say where it stands.
+    /// an ordinary reaction, never the upvote (that is `setUpvote`): the answer's
+    /// `upvotes` and `upvoted` are the upvotes alone.
     package func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool) async -> Result<ReactionState, APIFailure> {
         await setReaction(feedbackId: feedbackId, reaction: reaction, on: on, from: nil)
     }

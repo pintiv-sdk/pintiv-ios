@@ -60,6 +60,11 @@ final class UsageAnalytics {
     /// Queues `event` for pintiv (main thread, from `PintivStore.emit`). Cheap: a few lookups and a
     /// short lock; the JSON and the network run later, off the main thread.
     func record(_ event: PintivEvent, _ properties: PintivEventProperties) {
+        record(event, properties, usage: [:])
+    }
+
+    /// With properties for the usage counts only (`PintivStore.emit(_:usage:)`).
+    func record(_ event: PintivEvent, _ properties: PintivEventProperties, usage: [String: UsageValue]) {
         let settings = PintivStore.shared.snapshot
         guard settings.usageAnalytics, settings.isEnabled else { return }
         let time = now()
@@ -73,10 +78,9 @@ final class UsageAnalytics {
         if event == .opened { uploader.setHolding(true) }
         startObservingBackground()
         let state = flow == nil ? nil : flowState()
-        guard let usage = Self.usageEvent(event, properties, flow: flow, state: state, now: time, date: date()) else {
-            return
-        }
-        uploader.record(usage)
+        guard let event = Self.usageEvent(event, properties, flow: flow, state: state, now: time, date: date(), usage: usage)
+        else { return }
+        uploader.record(event)
     }
 
     /// Feedback closed (`FeedbackSession.close`, after its `cancelled`): the flow that was open
@@ -161,8 +165,9 @@ final class UsageAnalytics {
     /// list, or a required property missing).
     nonisolated static func usageEvent(_ event: PintivEvent, _ properties: PintivEventProperties,
                                        flow: (entry: String, openedAt: CFTimeInterval)?, state: UsageFlowState?,
-                                       now: CFTimeInterval, date: Date) -> UsageEvent? {
-        var candidates: [String: UsageValue] = [:]
+                                       now: CFTimeInterval, date: Date, usage: [String: UsageValue] = [:]) -> UsageEvent? {
+        // The usage counts' own properties first (the spec's table still keeps only its own).
+        var candidates: [String: UsageValue] = usage
         func put(_ name: String, _ value: Int?) { if let value { candidates[name] = .int(value) } }
         func put(_ name: String, _ value: String?) { if let value { candidates[name] = .string(value) } }
         put("count", properties.count)
@@ -186,6 +191,7 @@ final class UsageAnalytics {
         put("via", properties.via)
         put("sample", properties.sample)
         put("size", properties.size)
+        put("answer", properties.answer)
         if let haptics = properties.haptics { candidates["haptics"] = .bool(haptics) }
         if let drew = properties.drew { candidates["drew"] = .bool(drew) }
         if let updates = properties.updates { candidates["updates"] = .bool(updates) }

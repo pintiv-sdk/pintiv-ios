@@ -160,7 +160,7 @@
 		<!-- UserDefaults.standard, the app's own domain: the SDK reads and writes only its own keys
 		     (the random install ID, one per API host; the project's Branding kept for the next launch;
 		     the intro tour's state; the pin's side and height; the emoji picker's last picks and skin
-		     tone; whether anything was set since the last reset()). CA92.1: information only accessible to the app itself. -->
+		     tone; whether anything was set since the last reset(); whether this install has sent feedback). CA92.1: information only accessible to the app itself. -->
 		<dict>
 			<key>NSPrivacyAccessedAPIType</key>
 			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>

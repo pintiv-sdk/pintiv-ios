@@ -63,6 +63,12 @@ protocol OverlayViewControllerDelegate: AnyObject {
     func overlayDidStartWholeScreen()
 }
 
+/// The comment was discarded from the sheet (its swipe down): the session lets it go, its draft too.
+@MainActor
+protocol OverlayDiscardDelegate: AnyObject {
+    func overlayDidDiscardComment()
+}
+
 /// Feedback mode and the pin, and the text-only sheet.
 ///
 /// The screenshot canvas, the pin and the buttons are UIKit (precise gestures and hit-testing on
@@ -74,9 +80,14 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
 
     weak var delegate: OverlayViewControllerDelegate?
 
-    let theme: PintivTheme
+    /// A pin's thread opened or closed (the session looks again at a feature turned off while
+    /// someone typed).
+    var onThreadChanged: (() -> Void)?
+
+    /// The project's Branding on the app's theme; a fresh config's replaces it (`restyle`).
+    private(set) var theme: PintivTheme
     /// The config's `display` (tint and border); nil without one (the theme's dim, and the border).
-    let display: DisplayConfig?
+    private(set) var display: DisplayConfig?
     /// The orientation the screenshot was taken in; the overlay keeps it.
     let capturedOrientation: UIInterfaceOrientation
 
@@ -135,6 +146,8 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// The dock was swiped down (or its handle tapped): the unsent pin is lifted and the next tap
     /// drops it again, the comment kept. Nil otherwise.
     private(set) var pendingRedrop: PinRedropVia?
+    /// "Discard your comment?", while it asks (after a swipe down with something in the comment).
+    private(set) var discardPrompt: DiscardPromptView?
     /// The keyboard's height when the pin was lifted, so the dock and the screen's shift land in
     /// one motion when it drops again (`anticipatedKeyboard`).
     private var redropKeyboardHeight: CGFloat = 0
@@ -162,8 +175,11 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
 
     /// The pins of comments sent in this session (the person's own).
     private(set) var sentPins: [SentPinView] = []
-    /// "Sent" with Undo, for 5 seconds after Send.
+    /// After Send: "Sent. Tap anywhere for another." with Undo for 5 seconds (offline, the saved line with Undo and ×); also the notices.
     private(set) var undoToast: UndoToastView?
+    /// Counts the toasts shown (and hidden): a send's later answer changes the toast only while
+    /// it is still the one that send put up.
+    private(set) var toastGeneration = 0
     /// "Continue your comment?" while it is offered.
     var draftOffer: DraftOfferCard?
     /// The app's window the screenshot shows, for the element under the pin (its outline, and
@@ -171,7 +187,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     var elementsWindow: (() -> UIWindow?)?
     /// The element under the pin, normalized to the screenshot; nil: no outline.
     private(set) var outlineRect: CGRect?
-    private var elementOutline: ElementOutlineView?
+    private(set) var elementOutline: ElementOutlineView?
     /// "Move pin"'s elements (nearest the pin when it started) and the one it is on.
     private var moveCandidates: [CGRect] = []
     private var moveIndex = -1
@@ -469,8 +485,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             let image = UIImage(systemName: systemImage, withConfiguration: symbol)
             configuration.image = image
             configuration.cornerStyle = .capsule
-            configuration.baseBackgroundColor = theme.surface
-            configuration.baseForegroundColor = theme.onSurface
+            Self.applyCancelColors(&configuration, theme: theme)
             configuration.contentInsets = .zero
             button.layer.shadowColor = UIColor(red: 0x04 / 255.0, green: 0x08 / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor
             button.layer.shadowOpacity = 0.2
@@ -575,13 +590,15 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
 
         // The hint pill: centered horizontally, its center about two-thirds down the screen, kept
         // inside the safe area and below the buttons.
-        // Waiting for the re-drop, a little higher (above where the dock comes back).
-        let pillCenterFraction: CGFloat = pendingRedrop == nil ? 0.68 : 0.58
+        // Waiting for the re-drop (after the sheet's ×, its grabber or a swipe down), near the
+        // bottom, on the safe area's edge, as the comment sheet's approved design draws it.
         let pillSize = pill.sizeThatFits(CGSize(width: max(0, safe.width - 48), height: .greatestFiniteMagnitude))
         var pillTopLimit = cancelButton.frame.maxY + 16
         if let pinsMode { pillTopLimit = max(cancelButton.frame.maxY, pinsMode.filterButton.frame.maxY) + 16 }
-        let pillBottomLimit = safe.maxY - 16 - pillSize.height
-        let pillY = max(pillTopLimit, min(pillBottomLimit, (bounds.height * pillCenterFraction - pillSize.height / 2).rounded()))
+        let pillBottomLimit = pendingRedrop == nil ? safe.maxY - 16 - pillSize.height
+            : min(safe.maxY, bounds.maxY - 16) - pillSize.height
+        let pillWanted = pendingRedrop == nil ? (bounds.height * 0.68 - pillSize.height / 2).rounded() : pillBottomLimit
+        let pillY = max(pillTopLimit, min(pillBottomLimit, pillWanted))
         pill.frame = CGRect(x: (bounds.midX - pillSize.width / 2).rounded(), y: pillY,
                             width: pillSize.width, height: pillSize.height)
 
@@ -597,6 +614,8 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             updateShift(animated: false)
         }
         layoutPin()
+        // "Discard your comment?" stays over everything (a toast or card raised above meanwhile too).
+        if let discardPrompt { view.bringSubviewToFront(discardPrompt) }
     }
 
     private func buttonSize(_ button: UIButton, maxWidth: CGFloat, minHeight: CGFloat = 44) -> CGSize {
@@ -607,14 +626,16 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// The sheet's height: its content's, plus the bottom inset, at most what is left above the
     /// keyboard (below the safe area's top); the content scrolls beyond that.
     var sheetHeight: CGFloat {
-        let bounds = view.bounds
-        let safe = view.safeAreaInsets
         let content = sheetContentHeight > 0 ? sheetContentHeight : Self.defaultSheetHeight
         let wanted = content + sheetBottomInset
-        // With the keyboard up, a band stays above the sheet: a tap there puts the keyboard away.
+        return max(0, min(wanted, sheetRoomAvailable)).rounded()
+    }
+
+    /// The most the sheet can be: what is left above the keyboard (below the safe area's top). With
+    /// the keyboard up, a band stays above the sheet: a tap there puts the keyboard away.
+    private var sheetRoomAvailable: CGFloat {
         let keyboard = sheetKeyboard
-        let available = bounds.height - keyboard - safe.top - (keyboard > 0 ? 40 : 8)
-        return max(0, min(wanted, available)).rounded()
+        return view.bounds.height - keyboard - view.safeAreaInsets.top - (keyboard > 0 ? 40 : 8)
     }
 
     /// The keyboard the sheet sits on: the keyboard's, or the one a re-drop expects.
@@ -629,10 +650,17 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     private func layoutSheet() {
         let bounds = view.bounds
         let height = sheetHeight
+        // The room the sheet's content has above the keyboard: on a short screen the thumbnails,
+        // then "Sounds like", give way (published only when it changes).
+        let room = max(0, sheetRoomAvailable - sheetBottomInset).rounded()
+        if let composer, abs(composer.sheetRoom - room) > 0.5 { composer.sheetRoom = room }
         let width = min(bounds.width, Self.maxSheetWidth)
         let y = isSheetUp ? bounds.height - sheetKeyboard - height : bounds.height
         sheet.bottomInset = sheetBottomInset
         sheet.frame = CGRect(x: (bounds.width - width) / 2, y: y, width: width, height: height)
+        // The sheet's surface reaches on down to the bottom edge, behind the keyboard.
+        sheet.reachBelow = max(0, bounds.height - (y + height))
+        sheet.reachSideways = max(0, (bounds.width - width) / 2)
         layoutAdjustTip()
         layoutUpdatesPopover()
     }
@@ -714,12 +742,15 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         guard let position = pin.position, mode == .screenshot else {
             pinView.isHidden = true
             elementOutline?.isHidden = true
+            samples?.ownPinMoved(tip: nil)
             return
         }
         pinView.isHidden = false
         layoutElementOutline()
         let tip = geometry.overlayPoint(forNormalized: position)
         pinView.placeTip(at: tip)
+        // A sample pin over the person's own pin steps aside while the comment is written.
+        samples?.ownPinMoved(tip: tip)
         pinView.accessibilityValue = PintivStrings.pinValue(position)
         if !magnifier.isHidden { showMagnifier(tip: tip) }
         layoutAdjustTip()
@@ -740,7 +771,8 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         let topLeft = geometry.overlayPoint(forNormalized: CGPoint(x: rect.minX, y: rect.minY))
         let bottomRight = geometry.overlayPoint(forNormalized: CGPoint(x: rect.maxX, y: rect.maxY))
         outline.frame = CGRect(x: topLeft.x, y: topLeft.y, width: max(0, bottomRight.x - topLeft.x),
-                               height: max(0, bottomRight.y - topLeft.y)).insetBy(dx: -3, dy: -3)
+                               height: max(0, bottomRight.y - topLeft.y))
+            .insetBy(dx: -ElementOutlineView.outset, dy: -ElementOutlineView.outset)
         outline.isHidden = false
     }
 
@@ -905,6 +937,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         // The keyboard goes first, with nobody listening: no relayout of an overlay that's going
         // (each keyboard notification would lay the whole overlay out, animated).
         stopObservingKeyboard()
+        composer?.cancelFocus()
         if isViewLoaded { UIView.performWithoutAnimation { view.endEditing(true) } }
         endPinsMode()
         endSandboxSamples()
@@ -933,10 +966,22 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         guard recognizer.state == .ended, keyboardOverlap > 0 else { return }
         // The dock: a tap on the screenshot moves the pin and the keyboard stays.
         if composer != nil, mode == .screenshot { return }
-        view.endEditing(true)
+        dropKeyboard()
+    }
+
+    /// Whether `point` (overlay coordinates) is on × or the filter button, with an 8 pt margin.
+    func isOnTopControls(_ point: CGPoint) -> Bool {
+        var frames: [CGRect] = []
+        if !cancelButton.isHidden { frames.append(cancelButton.frame) }
+        if let filter = pinsMode?.filterButton, !filter.isHidden, let parent = filter.superview {
+            frames.append(parent.convert(filter.frame, to: view))
+        }
+        return frames.contains { $0.insetBy(dx: -8, dy: -8).contains(point) }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // "Discard your comment?" takes every touch until it is answered.
+        if let prompt = discardPrompt, touch.view?.isDescendant(of: prompt) == true { return false }
         if gestureRecognizer === touchDown {
             // Only a finger on the screenshot or the pin, never on a control or the sheet.
             guard mode == .screenshot, !(touch.view is UIControl) else { return false }
@@ -967,6 +1012,11 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// thread popover first; from sign-in to the composer, otherwise Cancel.
     override func accessibilityPerformEscape() -> Bool {
         PintivFailSafe.value(.sheet, fallback: false) {
+            // "Discard your comment?": escape keeps it.
+            if discardPrompt != nil {
+                discardPromptAnswered(keep: true)
+                return true
+            }
             if let pinsMode, pinsMode.handleEscape() { return true }
             if let drawing, drawing.handleEscape() { return true }
             if let composer, composer.screen == .signIn {
@@ -986,7 +1036,9 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// A tap on the screenshot at `point` (overlay coordinates). The tap recognizer's handler, and
     /// a seam for tests.
     func canvasTap(at point: CGPoint) {
-        guard mode == .screenshot else { return }
+        guard mode == .screenshot, discardPrompt == nil else { return }
+        // The top buttons (× and the filter button) are never a place to drop or move a pin.
+        if isOnTopControls(point) { return }
         // A tap on the sheet's area belongs to the sheet.
         if isSheetUp, point.y >= sheetTop { return }
         // pinHere: the prompt hides on the first tap (this tap drops the pin, as any other).
@@ -1004,6 +1056,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         guard mode == .screenshot else { return }
         moveCandidates = []
         moveIndex = -1
+        let wasSheetDown = !isSheetUp
         let isNew = pin.place(at: normalized)
         let animate = !UIAccessibility.isReduceMotionEnabled
         delegate?.overlayPinDidChange(pin.position)
@@ -1025,6 +1078,10 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
                 endRedrop()
                 composer?.requestFocus()
                 scheduleAnticipationEnd()
+            } else if wasSheetDown {
+                // The dock rises for a comment kept open (its pin was removed, then dropped again):
+                // the keyboard comes with it, as with a new comment's.
+                composer?.requestFocus()
             }
             layoutPin()
             if animate { pinView.pintivDrop() }
@@ -1051,7 +1108,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         guard pin.isPlaced, canMovePin else { return }
         pin.remove()
         delegate?.overlayPinDidChange(nil)
-        view.endEditing(true)
+        dropKeyboard()
         let animate = !UIAccessibility.isReduceMotionEnabled
         pinView.isHidden = true
         setSheet(up: false, animated: animate)
@@ -1137,9 +1194,10 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         // rather than opening a thread.
         pinsMode?.setSuppressed(mode != .screenshot)
         pinsMode?.setComposing(isComposingComment)
-        // The sandbox samples hide while a comment is being written, or its pin waits to drop
-        // again (they take no part in it).
-        samples?.setSuppressed(mode != .screenshot || isComposingComment)
+        // The sandbox samples stay, as the design draws them, while a comment is written or its pin
+        // waits to drop again, but take no part in it: no taps, the label behind the dock.
+        samples?.setSuppressed(mode != .screenshot)
+        samples?.setComposing(isComposingComment)
         drawing?.setSheetUp(mode != .screenshot || up)
         guard wasUp != up || sheet.frame.isEmpty else { return }
         if animated {
@@ -1158,7 +1216,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// A comment is open: the dock is up, the pin is lifted to drop again, or the dock's Draw has
     /// the drawing tools open for it. The other pins take no taps and the filter button waits.
     var isComposingComment: Bool {
-        isSheetUp || pendingRedrop != nil || (drawing?.isOpen == true && composer != nil)
+        isSheetUp || pendingRedrop != nil || discardPrompt != nil || (drawing?.isOpen == true && composer != nil)
     }
 
     fileprivate func setSheetUpForComposer() {
@@ -1190,6 +1248,11 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             self.layoutPin()
             // Feedback mode only, as in the layout pass (text-only lays × out without the pins).
             if self.mode == .screenshot { self.pinsMode?.relayout() }
+            // The sample pins stay while a comment is written: they move with the shift too.
+            if let samples = self.samples, self.mode == .screenshot {
+                let geometry = self.geometry
+                samples.follow { geometry.overlayPoint(forNormalized: $0) }
+            }
         }
         if animated {
             UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction],
@@ -1350,9 +1413,9 @@ extension OverlayViewController {
     /// pinHere's prompt has its place, a pin's thread (or App Review's tip) is open, a bubble of pins is spread out,
     /// or after a Send (the toast says a
     /// tap comments again), nor over the archive toast. While the pin waits to drop again it reads
-    /// "Tap where it's wrong.". With pins on it sits under their layer, so a pin is never hidden by it.
+    /// "Your comment is kept. Tap where to pin it.". With pins on it sits under their layer, so a pin is never hidden by it.
     func updatePillVisibility() {
-        pill.isHidden = !showsRedropPill && (mode != .screenshot || isSheetUp || drawing?.isOpen == true
+        pill.isHidden = !showsRedropPill && (mode != .screenshot || isSheetUp || discardPrompt != nil || drawing?.isOpen == true
             || tapTip != nil || sentInPinMode || pinsMode?.isThreadOpen == true || pinsMode?.archiveToast != nil
             || pinsMode?.askCard != nil || draftOffer != nil || pinsMode?.clusters.isSpread == true
             || !pinHerePrompt.isHidden || pinHereStage == .spreading || samples?.isCardOpen == true)
@@ -1364,6 +1427,7 @@ extension OverlayViewController {
     func pinsThreadDidChange() {
         updatePillVisibility()
         view.setNeedsLayout()
+        onThreadChanged?()
     }
 
     /// The pins' layout moved × (pins win) outside a full layout pass. The drawing's controls
@@ -1418,7 +1482,7 @@ extension OverlayViewController {
         samplesShownCounted = true
         samples = controller
         view.insertSubview(controller.layer, belowSubview: pinView)
-        controller.setSuppressed(isComposingComment)
+        controller.setComposing(isComposingComment)
         controller.setSteppedAside(drawing?.isOpen == true)
         controller.setControlsAlpha(areControlsFaded ? 0 : 1)
         updatePillVisibility()
@@ -1505,7 +1569,8 @@ extension OverlayViewController {
         pinsMode?.setSteppedAside(open)
         samples?.setSteppedAside(open)
         pinsMode?.setComposing(isComposingComment)
-        samples?.setSuppressed(mode != .screenshot || isComposingComment)
+        samples?.setSuppressed(mode != .screenshot)
+        samples?.setComposing(isComposingComment)
         updatePillVisibility()
         updateAccessibility()
         view.setNeedsLayout()
@@ -1543,10 +1608,11 @@ extension OverlayViewController {
 
 // MARK: Swiping the dock down: the pin lifts and drops again
 
-/// How the pin was lifted for a re-drop, for `pinRedropped`'s `via` (the spec has `swipe_down`
-/// only: the handle and VoiceOver's action do the same as the swipe and count as it).
+/// How the comment sheet closed, for `pinRedropped`'s and `commentSheetClosed`'s `via`, as on
+/// Android: `swipe_down` (the swipe, the grabber and VoiceOver's action) or `close_button` (its ×).
 enum PinRedropVia: String, Equatable, Sendable {
     case swipeDown = "swipe_down"
+    case close = "close_button"
 }
 
 extension OverlayViewController {
@@ -1563,7 +1629,7 @@ extension OverlayViewController {
         return true
     }
 
-    /// The pill reads "Tap where it's wrong. Your text is kept." while the pin waits to drop again
+    /// The pill reads "Your comment is kept. Tap where to pin it." while the pin waits to drop again
     /// (with pins on too).
     var showsRedropPill: Bool { pendingRedrop != nil && mode == .screenshot && !isSheetUp }
 
@@ -1573,6 +1639,12 @@ extension OverlayViewController {
     @discardableResult
     func liftPinForRedrop(via: PinRedropVia) -> Bool {
         guard canLiftForRedrop else { return false }
+        performLift(via: via)
+        return true
+    }
+
+    /// `liftPinForRedrop`'s work, also after "Discard your comment?" (the sheet is down already).
+    private func performLift(via: PinRedropVia) {
         pendingRedrop = via
         redropKeyboardHeight = keyboardOverlap > 0 ? keyboardOverlap : lastKeyboardOverlap
         anticipatedKeyboard = 0
@@ -1585,15 +1657,14 @@ extension OverlayViewController {
             delegate?.overlayPinDidChange(nil)
             pinView.isHidden = true
         }
-        view.endEditing(true)
-        pill.configure(text: PintivStrings.redropPill, theme: theme)
+        dropKeyboard()
+        pill.configure(text: PintivStrings.redropPill, theme: theme, style: .redrop)
         setSheet(up: false, animated: animate)
         sheetShift = 0
         applyShift(animated: animate)
         view.setNeedsLayout()
         updateAccessibility()
         PintivAccessibility.announce(PintivStrings.redropPill)
-        return true
     }
 
     /// The re-drop is over (the pin dropped, or the overlay changed): the pill's words go back.
@@ -1602,7 +1673,8 @@ extension OverlayViewController {
         pendingRedrop = nil
         pill.configure(text: PintivStrings.pill, theme: theme)
         pinsMode?.setComposing(isComposingComment)
-        samples?.setSuppressed(mode != .screenshot || isComposingComment)
+        samples?.setSuppressed(mode != .screenshot)
+        samples?.setComposing(isComposingComment)
         view.setNeedsLayout()
     }
 
@@ -1619,7 +1691,136 @@ extension OverlayViewController {
     }
 
     @objc fileprivate func dockHandleTapped() {
-        PintivFailSafe.run(.sheet) { liftPinForRedrop(via: .swipeDown) }
+        PintivFailSafe.run(.sheet) { sheetSwipedDown() }
+    }
+
+    /// Whether the comment holds something a discard would lose: text, an image or a drawn mark.
+    var commentHasContent: Bool {
+        guard let composer else { return false }
+        return !composer.trimmedComment.isEmpty || !composer.images.isEmpty || drawing?.model.hasMarks == true
+    }
+
+    /// The sheet swiped down (or its grabber tapped, or VoiceOver's action). With something in the
+    /// comment, the sheet and the keyboard go down, the pin stays, and "Discard your comment?"
+    /// asks: Keep it lifts the pin as × does, Discard drops the pin and the comment. With nothing
+    /// in it, both go at once and pin mode is as it opens. False when the sheet can't close now.
+    @discardableResult
+    func sheetSwipedDown() -> Bool {
+        guard canLiftForRedrop else { return false }
+        guard commentHasContent else {
+            CommentEvents.commentSheetClosed(via: .swipeDown, kept: false, pinModeOn: true)
+            discardComment()
+            return true
+        }
+        showDiscardPrompt()
+        return true
+    }
+
+    private func showDiscardPrompt() {
+        guard discardPrompt == nil else { return }
+        removeAdjustTip()
+        composer?.hideUpdatesPopover()
+        removeUpdatesPopover()
+        dropKeyboard()
+        let prompt = DiscardPromptView(theme: theme, comment: composer?.trimmedComment ?? "")
+        prompt.onKeep = { [weak self] in PintivFailSafe.run(.sheet) { self?.discardPromptAnswered(keep: true) } }
+        prompt.onDiscard = { [weak self] in PintivFailSafe.run(.sheet) { self?.discardPromptAnswered(keep: false) } }
+        prompt.frame = view.bounds
+        prompt.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // Set first: while it asks, a comment is still open (no hint, no whole-screen pill, the pins
+        // and their controls aside).
+        discardPrompt = prompt
+        let animate = !UIAccessibility.isReduceMotionEnabled
+        setSheet(up: false, animated: animate)
+        sheetShift = 0
+        applyShift(animated: animate)
+        view.addSubview(prompt)
+        CommentEvents.discardPromptShown()
+        updateAccessibility()
+        // VoiceOver: the prompt as an alert, its focus on Keep it.
+        UIAccessibility.post(notification: .screenChanged, argument: prompt.keepButton)
+    }
+
+    /// "Discard your comment?" answered: Keep it lifts the pin (the comment waits for the next
+    /// tap, as after ×); Discard drops the pin and the comment.
+    func discardPromptAnswered(keep: Bool) {
+        guard let prompt = discardPrompt else { return }
+        prompt.removeFromSuperview()
+        discardPrompt = nil
+        updatePillVisibility()
+        CommentEvents.discardPromptAnswered(keep: keep)
+        CommentEvents.commentSheetClosed(via: .swipeDown, kept: keep, pinModeOn: true)
+        if keep {
+            performLift(via: .swipeDown)
+        } else {
+            discardComment()
+        }
+    }
+
+    /// The comment and its pin go (its draft too); pin mode is as it opens: "Tap anywhere to leave
+    /// feedback", the pins' controls, × and the filter button.
+    private func discardComment() {
+        let animate = !UIAccessibility.isReduceMotionEnabled
+        removeAdjustTip()
+        removeUpdatesPopover()
+        dropKeyboard()
+        if pin.isPlaced {
+            pin.remove()
+            delegate?.overlayPinDidChange(nil)
+        }
+        pinView.isHidden = true
+        (delegate as? OverlayDiscardDelegate)?.overlayDidDiscardComment()
+        composerObservers = []
+        composer = nil
+        // The next comment starts with no marks.
+        if drawing != nil {
+            endDrawing()
+            startDrawing()
+        }
+        pendingRedrop = nil
+        // Pin mode as it opens: its hint shows again, also after an earlier Send (its toast is gone).
+        sentInPinMode = false
+        pill.configure(text: PintivStrings.pill, theme: theme)
+        setSheet(up: false, animated: animate)
+        sheetShift = 0
+        applyShift(animated: animate)
+        pinsMode?.setComposing(isComposingComment)
+        samples?.setSuppressed(mode != .screenshot)
+        samples?.setComposing(isComposingComment)
+        updateWholeScreenChrome()
+        updatePillVisibility()
+        view.setNeedsLayout()
+        updateAccessibility()
+        PintivAccessibility.announce(PintivStrings.pill)
+    }
+
+    /// The sheet's ×: in pin mode, the sheet and the keyboard go down, pin mode stays on, the
+    /// unsent pin lifts and the comment waits as a draft for the next tap (as the grabber does).
+    /// Text only (no pin mode to stay in), feedback closes as its × does: the comment is kept and
+    /// offered back the next time. False when neither can happen now.
+    @discardableResult
+    func closeTappedInSheet() -> Bool {
+        if mode == .screenshot {
+            // Counted at the tap, so a × followed by leaving pin mode is counted too; `kept` as on
+            // Android: something written, drawn or attached.
+            let kept = commentHasContent
+            guard canLiftForRedrop else { return false }
+            CommentEvents.commentSheetClosed(via: .close, kept: kept, pinModeOn: true)
+            if kept {
+                performLift(via: .close)
+            } else {
+                // Nothing written, drawn or attached: the pin lifts as for a new one, with pin mode's
+                // own hint, and the next tap is a plain `pinPlaced` (as on Android).
+                discardComment()
+            }
+            return true
+        }
+        guard isSheetUp, let composer, composer.screen == .composer else { return false }
+        // Before the close, while feedback (and its flow) is still open. A comment with text is
+        // kept for the next time, as the top × keeps it; an empty one goes (`close(.cancelled)`).
+        CommentEvents.commentSheetClosed(via: .close, kept: !composer.trimmedComment.isEmpty, pinModeOn: false)
+        requestCancel()
+        return true
     }
 
     /// Whether a drag on the dock starts the swipe: mostly downward (its velocity, or where it has
@@ -1690,7 +1891,7 @@ extension OverlayViewController {
         }
         // From where the finger left it, on down.
         sheet.frame.origin.y += lifted
-        if !liftPinForRedrop(via: .swipeDown) {
+        if !sheetSwipedDown() {
             sheet.frame.origin.y -= lifted
             springDockBack(from: lifted)
         }
@@ -1715,7 +1916,7 @@ extension OverlayViewController {
         sheet.handle.isHidden = !shows
         sheet.accessibilityCustomActions = shows ? [
             UIAccessibilityCustomAction(name: DockStrings.handle) { [weak self] _ in
-                PintivFailSafe.value(.sheet, fallback: false) { self?.liftPinForRedrop(via: .swipeDown) ?? false }
+                PintivFailSafe.value(.sheet, fallback: false) { self?.sheetSwipedDown() ?? false }
             },
         ] : nil
     }
@@ -1757,6 +1958,8 @@ extension OverlayViewController {
             self.onPickImages?(self)
         }, onDraw: drawing == nil || mode != .screenshot ? nil : { [weak self] in
             self?.drawFromDock()
+        }, onClose: { [weak self] in
+            PintivFailSafe.run(.sheet) { self?.closeTappedInSheet() }
         }, onTopBand: { [weak self] height in
             guard let self, height.isFinite else { return }
             self.sheet.handleTop = height.rounded()
@@ -1812,7 +2015,7 @@ extension OverlayViewController {
     func presentReview() {
         guard let model = composer, let screenshot = model.screenshot, review == nil, presentedViewController == nil,
               !model.isPreparingScreenshot else { return }
-        view.endEditing(true)
+        dropKeyboard()
         model.reviewOpened()
         CommentEvents.screenshotReviewed()
         let controller = ScreenshotReviewViewController(
@@ -1862,7 +2065,7 @@ extension OverlayViewController {
     func presentWhatsSent() {
         guard let model = composer, model.canPreviewScreenshot, review == nil, whatsSent == nil,
               presentedViewController == nil, let jpeg = model.sentScreenshotData() else { return }
-        view.endEditing(true)
+        dropKeyboard()
         model.hideUpdatesPopover()
         AnswersEvents.screenshotPreviewOpened()
         let sheetModel = WhatsSentModel(
@@ -1907,6 +2110,13 @@ extension OverlayViewController {
 
     // MARK: The keyboard
 
+    /// The keyboard goes down, and a keyboard request still waiting for the dock's field goes with it
+    /// (it never comes back up by itself after this).
+    func dropKeyboard() {
+        composer?.cancelFocus()
+        view.endEditing(true)
+    }
+
     func observeKeyboard() {
         guard keyboardObservers.isEmpty else { return }
         let center = NotificationCenter.default
@@ -1915,9 +2125,10 @@ extension OverlayViewController {
                 let info = note.userInfo
                 let frame = (info?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
                 let duration = (info?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+                let curve = (info?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue
                 let hiding = note.name == UIResponder.keyboardWillHideNotification
                 PintivFailSafe.onMain(.sheet) {
-                    self?.keyboardWillChange(to: hiding ? nil : frame, duration: duration)
+                    self?.keyboardWillChange(to: hiding ? nil : frame, duration: duration, curve: curve)
                 }
             })
         }
@@ -1929,7 +2140,8 @@ extension OverlayViewController {
     }
 
     /// The sheet sits on the keyboard (and grows into the room above it).
-    func keyboardWillChange(to screenFrame: CGRect?, duration: TimeInterval) {
+    /// `curve`: the keyboard's own animation curve (its notification's raw value; nil: ease in and out).
+    func keyboardWillChange(to screenFrame: CGRect?, duration: TimeInterval, curve: UInt? = nil) {
         guard isViewLoaded, let window = view.window else { return }
         var overlap: CGFloat = 0
         if let screenFrame, !screenFrame.isEmpty {
@@ -1947,11 +2159,11 @@ extension OverlayViewController {
             return
         }
         keyboardOverlap = overlap
-        relayoutAfterKeyboard(duration: duration)
+        relayoutAfterKeyboard(duration: duration, curve: curve)
     }
 
     /// The dock, the sent chrome and the screen's shift follow the keyboard (in its animation).
-    fileprivate func relayoutAfterKeyboard(duration: TimeInterval) {
+    fileprivate func relayoutAfterKeyboard(duration: TimeInterval, curve: UInt? = nil) {
         // The dock only moves with the keyboard: its container and the canvas's shift are laid
         // out, not the whole overlay (pins, tools, hint, toast), which cost a long main-thread
         // block each time the keyboard came up. An open thread (its reply field) still gets the
@@ -1971,9 +2183,17 @@ extension OverlayViewController {
         if UIAccessibility.isReduceMotionEnabled || duration <= 0 {
             changes()
         } else {
-            UIView.animate(withDuration: duration, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction],
+            // In the keyboard's own curve, so the sheet moves with it.
+            UIView.animate(withDuration: duration, delay: 0,
+                           options: [.beginFromCurrentState, .allowUserInteraction, Self.animationOptions(curve: curve)],
                            animations: changes)
         }
+    }
+
+    /// The keyboard's curve (its notification's raw value) as animation options; nil: ease in and out.
+    static func animationOptions(curve: UInt?) -> UIView.AnimationOptions {
+        guard let curve else { return .curveEaseInOut }
+        return UIView.AnimationOptions(rawValue: curve << 16)
     }
 }
 
@@ -2019,11 +2239,42 @@ final class PillView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    func configure(text: String, theme: PintivTheme) {
+    enum Style: Equatable {
+        /// Pin mode's hint ("Tap anywhere to leave feedback").
+        case hint
+        /// While the pin waits to drop again ("Your comment is kept. Tap where to pin it."): 14 pt
+        /// medium in a 38 pt pill, padded 10/16, as the comment sheet's approved design draws it.
+        case redrop
+    }
+
+    private(set) var style: Style = .hint
+
+    func configure(text: String, theme: PintivTheme, style: Style = .hint) {
         label.text = text
-        label.textColor = theme.onInverseSurface
-        backgroundColor = theme.inverseSurface
+        self.style = style
+        if style == .redrop {
+            label.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14, weight: .medium))
+            // #1C1C1E at 92% in light, as drawn; the theme's inverse surface in dark.
+            let inverse = theme.inverseSurface, onInverse = theme.onInverseSurface
+            backgroundColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark ? inverse.resolvedColor(with: traits)
+                    : UIColor(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255, alpha: 0.92)
+            }
+            label.textColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark ? onInverse.resolvedColor(with: traits) : .white
+            }
+        } else {
+            label.font = Self.mediumFont(.subheadline)
+            label.textColor = theme.onInverseSurface
+            backgroundColor = theme.inverseSurface
+        }
         accessibilityLabel = text
+        setNeedsLayout()
+    }
+
+    /// A fresh config's Branding: the same text in the new colors, in the pill's style.
+    func apply(theme: PintivTheme) {
+        configure(text: label.text ?? "", theme: theme, style: style)
     }
 
     /// The system font, medium, at the text style's Dynamic Type size (the design's pill label).
@@ -2032,7 +2283,9 @@ final class PillView: UIView {
         return UIFontMetrics(forTextStyle: style).scaledFont(for: UIFont.systemFont(ofSize: base.pointSize, weight: .medium))
     }
 
-    private let padding = UIEdgeInsets(top: 12, left: 20, bottom: 12, right: 20)
+    private var padding: UIEdgeInsets {
+        style == .redrop ? UIEdgeInsets(top: 10, left: 16, bottom: 10, right: 16) : UIEdgeInsets(top: 12, left: 20, bottom: 12, right: 20)
+    }
 
     override func sizeThatFits(_ size: CGSize) -> CGSize {
         let available = CGSize(width: max(0, size.width - padding.left - padding.right), height: size.height)
@@ -2048,7 +2301,7 @@ final class PillView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        layer.cornerRadius = min(bounds.height / 2, 24)
+        layer.cornerRadius = min(bounds.height / 2, style == .redrop ? 20 : 24)
         label.frame = bounds.inset(by: padding)
     }
 }
@@ -2671,11 +2924,12 @@ extension OverlayViewController {
     @discardableResult
     /// `leavesPin` false: the comment wasn't sent (an upvote took its place), so no "your
     /// comment" pin is left on the screen.
-    func commentSent(toast text: String, leavesPin: Bool = true) -> (addedPin: Bool, drawing: DrawingModel?) {
+    func commentSent(toast text: String, style: UndoToastView.Style = .sent,
+                     leavesPin: Bool = true) -> (addedPin: Bool, drawing: DrawingModel?) {
         loadViewIfNeeded()
         // The Undo toast comes up where a pill may be: the pill goes, never over it.
         OutboxPillPresenter.shared.chromeChanged()
-        view.endEditing(true)
+        dropKeyboard()
         var addedPin = false
         // The comment, for the sandbox samples' "Your feedback" card only (on screen, never kept).
         let sentComment = composer?.comment ?? ""
@@ -2709,7 +2963,7 @@ extension OverlayViewController {
         setSheet(up: false, animated: animate)
         sheetShift = 0
         applyShift(animated: animate)
-        showUndoToast(text)
+        showUndoToast(text, style: style)
         // Pin mode stays on; the toast says a tap comments again, so the hint pill stays hidden.
         if mode == .screenshot {
             sentInPinMode = true
@@ -2732,7 +2986,8 @@ extension OverlayViewController {
             last.removeFromSuperview()
             sentPins.removeLast()
         }
-        // No sent pin left on the screen: the samples may show again (hidden while the comment is written).
+        // No sent pin left on the screen: the samples may show again (in sight but taking no taps
+        // while the comment is written).
         updateSandboxSamples()
         // Its marks (and the areas it hid) come back, so drawing again keeps them.
         if let saved { drawing?.restore(saved) }
@@ -2749,22 +3004,45 @@ extension OverlayViewController {
         PintivAccessibility.announce(DockStrings.undone)
     }
 
-    func showUndoToast(_ text: String) {
+    func showUndoToast(_ text: String, style: UndoToastView.Style = .sent) {
+        // A toast of another style is made again (the styles differ in more than their text).
+        if let toast = undoToast, toast.style != style {
+            toast.removeFromSuperview()
+            undoToast = nil
+        }
         let toast = undoToast ?? {
-            let toast = UndoToastView(theme: theme)
+            let toast = UndoToastView(theme: theme, style: style)
             toast.onUndo = { [weak self] in self?.sentDelegate?.overlayDidTapUndo() }
             toast.onDismiss = { [weak self] in self?.sentDelegate?.overlayDidDismissToast() }
             view.addSubview(toast)
             undoToast = toast
             return toast
         }()
+        toastGeneration &+= 1
         toast.configure(text: text)
         toast.undoButton.isHidden = false
-        // Every toast has its × but "Upvoted instead" (its caller hides it after).
-        toast.showsClose = true
+        // Every toast has its × but "Upvoted instead" (its caller hides it after) and the online
+        // send toast (its style has none).
+        toast.showsClose = style == .sent
         toast.isHidden = false
         view.bringSubviewToFront(toast)
+        if let discardPrompt { view.bringSubviewToFront(discardPrompt) }
         view.setNeedsLayout()
+    }
+
+    /// Hides the toast `generation` put up, if it is still on show.
+    @_optimize(size)
+    func hideSendToast(generation: Int) {
+        guard undoToast != nil, toastGeneration == generation else { return }
+        hideUndoToast()
+    }
+
+    /// Whether the toast on show is the send toast of a send other than `generation`'s (a newer
+    /// comment's "Sent", which a late notice never takes the place of).
+    @_optimize(size)
+    func showsOtherSendToast(than generation: Int?) -> Bool {
+        guard let toast = undoToast, toast.style == .flow else { return false }
+        return toastGeneration != generation
     }
 
     /// A toast without Undo (a send that failed after the time ran out).
@@ -2780,6 +3058,7 @@ extension OverlayViewController {
     }
 
     func hideUndoToast() {
+        if undoToast != nil { toastGeneration &+= 1 }
         undoToast?.removeFromSuperview()
         undoToast = nil
         view.setNeedsLayout()
@@ -2803,6 +3082,13 @@ extension OverlayViewController {
                                  width: size.width, height: size.height)
             view.bringSubviewToFront(toast)
         }
+        // "↓ n below" keeps 8 pt above the toast and the saved pill (in its own window), never on top.
+        var notes: [CGRect] = []
+        if let toast = undoToast, !toast.isHidden { notes.append(toast.frame) }
+        if let pill = OutboxPillPresenter.shared.pillFrame, let window = view.window {
+            notes.append(window.convert(pill, to: view))
+        }
+        pinsMode?.keepMarkerClear(of: notes)
     }
 
     fileprivate func layoutSentPins() {
@@ -2818,7 +3104,7 @@ extension OverlayViewController {
     /// dock back with the marks and the keyboard.
     func drawFromDock() {
         guard let drawing, mode == .screenshot, pendingRedrop == nil else { return }
-        view.endEditing(true)
+        dropKeyboard()
         setSheet(up: false, animated: !UIAccessibility.isReduceMotionEnabled)
         drawing.open()
     }
@@ -2947,7 +3233,7 @@ extension OverlayViewController {
     /// open comment is about the whole screen.
     func updateWholeScreenChrome() {
         guard isViewLoaded else { return }
-        let pillHidden = mode != .screenshot || isSheetUp || drawing?.isOpen == true
+        let pillHidden = mode != .screenshot || isSheetUp || discardPrompt != nil || drawing?.isOpen == true
             || pinsMode?.isThreadOpen == true || draftOffer != nil || samples?.isCardOpen == true
         let whole = mode == .screenshot && composer?.wholeScreen == true
         guard pillHidden != wholeScreenPill.isHidden || whole == wholeScreenOutline.isHidden
@@ -3011,5 +3297,58 @@ final class OverlayRootView: UIView {
             return [lead] + sorted
         }
         set { super.accessibilityElements = newValue }
+    }
+}
+
+// MARK: A fresh config, while the overlay shows
+
+extension OverlayViewController {
+    /// Cancel's colors: the theme's surface.
+    fileprivate static func applyCancelColors(_ configuration: inout UIButton.Configuration, theme: PintivTheme) {
+        configuration.baseBackgroundColor = theme.surface
+        configuration.baseForegroundColor = theme.onSurface
+    }
+
+    /// A config fetched while the overlay shows changed its Branding or `display`: everything on
+    /// screen takes the new colors now (the window's style, the person's pin, the border, the
+    /// tint, the pill, ×, the sheet and what it shows, pin mode's controls, pins and thread), in a
+    /// 0.2 s crossfade (none with Reduce Motion). What shows later is made with them too.
+    func restyle(theme: PintivTheme, display: DisplayConfig?, animated: Bool) {
+        guard isViewLoaded else {
+            self.theme = theme
+            self.display = display
+            return
+        }
+        let change = { [self] in
+            self.theme = theme
+            self.display = display
+            view.window?.applyPintivAppearance(theme)
+            pinView.setColor(theme.primary)
+            borderView.setColor(theme.primary)
+            magnifier.setColor(theme.primary)
+            wholeScreenOutline.setColor(theme.primary)
+            elementOutline?.setColor(theme.primary)
+            sentPins.forEach { $0.apply(theme: theme) }
+            wholeScreenChip.apply(theme: theme)
+            pill.apply(theme: theme)
+            pinHerePrompt.configure(theme: theme)
+            if var configuration = cancelButton.configuration {
+                Self.applyCancelColors(&configuration, theme: theme)
+                cancelButton.configuration = configuration
+            }
+            canvas.tintView.backgroundColor = screenshotTint
+            // `display.border` may have changed too.
+            borderView.isHidden = canvasContainer.isHidden || mode != .screenshot || !showsBorder
+            sheet.apply(theme: theme)
+            discardPrompt?.apply(theme: theme)
+            pinsMode?.apply(theme: theme)
+        }
+        guard animated, !UIAccessibility.isReduceMotionEnabled, view.window != nil else {
+            change()
+            return
+        }
+        UIView.transition(with: view, duration: LiveConfig.crossfade,
+                          options: [.transitionCrossDissolve, .allowUserInteraction, .beginFromCurrentState],
+                          animations: { PintivFailSafe.run(.sheet) { change() } })
     }
 }

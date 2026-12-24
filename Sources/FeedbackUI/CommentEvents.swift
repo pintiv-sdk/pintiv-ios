@@ -125,6 +125,36 @@ enum CommentEvents {
         PintivStore.shared.emit(.pinRedropped, properties: PintivEventProperties(via: via.rawValue))
     }
 
+    /// The comment sheet closed by its × (`close_button`) or a swipe down (`swipe_down`): the
+    /// comment kept or not, pin mode on or not, for pintiv's usage counts (the app's handlers get
+    /// the event with `via`). A re-drop afterwards is `pinRedropped`.
+    static func commentSheetClosed(via: PinRedropVia, kept: Bool, pinModeOn: Bool) {
+        #if DEBUG
+        sheetClosedForTests?(via, kept, pinModeOn)
+        #endif
+        PintivStore.shared.emit(.commentSheetClosed, properties: PintivEventProperties(via: via.rawValue),
+                                usage: sheetClosedUsage(kept: kept, pinModeOn: pinModeOn))
+    }
+
+    static func sheetClosedUsage(kept: Bool, pinModeOn: Bool) -> [String: UsageValue] {
+        ["kept": .bool(kept), "pinModeOn": .bool(pinModeOn)]
+    }
+
+    /// "Discard your comment?" asked, after a swipe down with something in the comment.
+    static func discardPromptShown() {
+        PintivStore.shared.emit(.discardPromptShown)
+    }
+
+    /// Its answer, for pintiv's usage counts.
+    static func discardPromptAnswered(keep: Bool) {
+        PintivStore.shared.emit(.discardPromptAnswered, usage: ["answer": .string(keep ? "keep" : "discard")])
+    }
+
+    #if DEBUG
+    /// Tests: what the last close said (how, kept, pin mode on).
+    static var sheetClosedForTests: ((PinRedropVia, Bool, Bool) -> Void)?
+    #endif
+
     /// A comment from the field was sent (Undo's time ran out, or it was committed early).
     static func sent(chars: Int, screenshot: CommentScreenshotState, images: Int, drew: Bool, updates: Bool) {
         PintivStore.shared.emit(.commentSent, properties: sentProperties(chars: chars, screenshot: screenshot,
@@ -167,8 +197,8 @@ enum CommentEvents {
 
     // MARK: Threads and reactions
 
-    /// A reaction the server took (`on`: added), on `target`. Never the feedback's upvote (its
-    /// box or 👍 in its reactions): that is `pinUpvoted`/`pinUnupvoted`. `emoji` is the old key
+    /// A reaction the server took (`on`: added), on `target`. 👍 is one, on the feedback
+    /// too; never the feedback's upvote (its box): that is `pinUpvoted`/`pinUnupvoted`. `emoji` is the old key
     /// for the five (`thumbs_up`, …) and the emoji itself for any other (pintiv's usage counts
     /// take both: `UsageEventSpec.Kind.emoji`). `from` goes on an added one only.
     static func reaction(_ key: PinReactionKey, on: Bool, target: ReactionEventTarget, from: ReactionFrom? = nil) {

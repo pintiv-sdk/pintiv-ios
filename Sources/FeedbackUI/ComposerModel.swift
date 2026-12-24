@@ -105,7 +105,7 @@ final class ComposerModel: ObservableObject {
     /// Similar feedback on this screen (feature `similar`), at most 3; empty: no line.
     @Published private(set) var similarItems: [SimilarItem] = []
     /// The config's statuses, for the similar items' status names.
-    private let statuses: [PinStatus]
+    private(set) var statuses: [PinStatus]
     private var similar: SimilarLookup?
     /// The similar items as the lookup gave them, before the votes given here are marked.
     private var serverSimilarItems: [SimilarItem] = []
@@ -140,6 +140,14 @@ final class ComposerModel: ObservableObject {
     @Published private(set) var images: [Data] = []
     /// Small previews of `images`, decoded off the main thread.
     @Published private(set) var imagePreviews: [UIImage] = []
+    /// The comment sheet's room above the keyboard, in points (the overlay sets it as it lays the
+    /// sheet out): on a short screen the thumbnails give way first, then "Sounds like".
+    @Published var sheetRoom: CGFloat = .greatestFiniteMagnitude
+
+    /// The dock: whether "Sounds like" has room now (a list is counted as shown only then).
+    func similarLineFits(_ fits: Bool) {
+        similar?.canShow = fits
+    }
     static let maxImages = 3
     /// Bumped to put the keyboard back on the field (after Undo, or the review closed).
     @Published private(set) var focusRequest = 0
@@ -159,8 +167,15 @@ final class ComposerModel: ObservableObject {
     /// Undo while the next one is open: each holds its own).
     private var reachabilityUser: String { "composer.\(draftId.uuidString)" }
 
+    /// The dock field showing this composer, for `cancelFocus()`. Main thread only.
+    let dockFocus = DockFocus()
+
     /// Puts the keyboard back on the dock's field.
     func requestFocus() { focusRequest &+= 1 }
+
+    /// The keyboard is sent down (or the person moved on): a keyboard request still waiting for the
+    /// field (one that couldn't be met at once) is dropped, so it never comes back up by itself.
+    func cancelFocus() { dockFocus.cancel(through: focusRequest) }
 
     /// Adds images (in order) up to the limit of 3; the draft gets them too.
     func addImages(_ added: [Data]) {
@@ -722,6 +737,13 @@ final class ComposerModel: ObservableObject {
             voted.upvotes = max(count, item.upvotes)
             return voted
         }
+    }
+
+    /// A fresh config's statuses (the similar items' status names redraw).
+    func apply(statuses: [PinStatus]) {
+        guard statuses != self.statuses else { return }
+        objectWillChange.send()
+        self.statuses = statuses
     }
 
     /// The status name of a similar item, from the config's statuses; nil without one.

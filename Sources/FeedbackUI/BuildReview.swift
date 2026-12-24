@@ -760,7 +760,11 @@ final class BuildReviewRecorder {
         let excluded = PintivStore.shared.read(\.excludedScreens)
         let under = ScreenName.nameUnderSheet(named: PintivStore.shared.read(\.screen),
                                               appWindow: appWindow ?? liveAppWindow())
-        return [key, under].contains { name in
+        // An unnamed sheet's old shared class key (from before sheets were keyed by their content)
+        // still excludes it.
+        let oldKey = ScreenName.sharedClassKey(named: PintivStore.shared.read(\.screen),
+                                               appWindow: appWindow ?? liveAppWindow())
+        return [key, under, oldKey].contains { name in
             guard let name else { return false }
             return excluded.contains(name) || config.excludedScreenIds.contains(name)
         }

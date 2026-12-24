@@ -167,7 +167,9 @@ struct URLSessionThumbnailFetcher: ThumbnailFetching {
         #if DEBUG
         if let stub = DebugThumbnails.data(for: url) { return stub }
         #endif
-        guard url.scheme?.lowercased() == "https" else { return nil }
+        // https only; plain http only to this device (a local API in development).
+        let local = ["127.0.0.1", "localhost", "::1"].contains(url.host?.lowercased() ?? "")
+        guard url.scheme?.lowercased() == "https" || (url.scheme?.lowercased() == "http" && local) else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpShouldHandleCookies = false
         do {

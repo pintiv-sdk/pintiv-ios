@@ -31,10 +31,9 @@ enum ScreenName {
         if let presented = topPresentedScreen(from: root) {
             if let own = names.name(for: presented) { return own }
             // A name given before this sheet was up (or never seen here) is the screen's under it:
-            // the sheet's own key is its top view controller's class name (an alert or a search
-            // controller over it left out).
-            let name = className(of: topViewController(from: presented, followsPresented: false))
-            return name.isEmpty ? nil : PintivLimits.clampedScreenName(name)
+            // the sheet's own key is its top view controller's (an alert or a search controller over
+            // it left out): its content's when that can be told (`key(of:)`), else its class name.
+            return key(of: topViewController(from: presented, followsPresented: false))
         }
         // Nothing presented: a name a sheet gave (now gone) gives way to the one given without one.
         if names.isLatest(named), names.latestWasForSheet {
@@ -136,8 +135,52 @@ enum ScreenName {
         guard let window = appWindow, !(window is PintivOverlayWindow), !(window is PintivPassThroughWindow),
               !window.pintivExcludedFromCapture,
               let root = window.rootViewController, !isPintiv(root) else { return nil }
-        let name = className(of: topViewController(from: root))
+        let top = topViewController(from: root)
+        // Only a presented sheet is keyed by its content; any other screen keeps its class name.
+        guard topPresentedScreen(from: root) != nil else {
+            let name = className(of: top)
+            return name.isEmpty ? nil : PintivLimits.clampedScreenName(name)
+        }
+        return key(of: top)
+    }
+
+    /// A presented sheet's key when no name was given: its content's (`SheetContentKey`: a SwiftUI
+    /// sheet's content view type, a React Native `Modal`'s content identifier) in place of what its
+    /// class name leaves generic, else its class name; cut to 100 characters. Nil: no name at all.
+    @MainActor @_optimize(size)
+    static func key(of controller: UIViewController) -> String? {
+        let name = SheetContentKey.key(of: controller) ?? className(of: controller)
         return name.isEmpty ? nil : PintivLimits.clampedScreenName(name)
+    }
+
+    /// The key an unnamed sheet's pins were kept under before sheets were keyed by their content
+    /// (the class name alone, which every unnamed SwiftUI sheet, or every unnamed React Native
+    /// `Modal`, shared). Nil when the screen on show isn't such a sheet, or it has a name of its own:
+    /// there's no older key to look under then.
+    @MainActor @_optimize(size)
+    static func sharedClassKey(named: String?, appWindow: UIWindow?, names: PresentedScreenNames? = nil) -> String? {
+        guard let root = appRoot(appWindow) else { return nil }
+        let names = names ?? .shared
+        let hasName = !(named?.isEmpty ?? true)
+        let top: UIViewController
+        if let presented = topPresentedScreen(from: root) {
+            if hasName, names.name(for: presented) != nil { return nil }
+            top = hasName ? topViewController(from: presented, followsPresented: false) : topViewController(from: root)
+        } else {
+            // Nothing presented: the screen keeps its class name, as before.
+            return nil
+        }
+        guard SheetContentKey.key(of: top) != nil else { return nil }
+        let name = className(of: top)
+        return name.isEmpty ? nil : PintivLimits.clampedScreenName(name)
+    }
+
+    /// The view of the presented sheet on top (nil: none is up): pin mode places pins in it alone.
+    @MainActor @_optimize(size)
+    static func topSheetView(appWindow: UIWindow?) -> UIView? {
+        guard let root = appRoot(appWindow), let presented = topPresentedScreen(from: root),
+              let view = presented.viewIfLoaded, view.window === appWindow else { return nil }
+        return view
     }
 
     /// The view controller showing on top: presented ones (not pintiv's, not on their way out),
@@ -262,8 +305,11 @@ final class PresentedScreenNames {
         let given = generation
         weak let before = sheet
         let hadSheet = sheet != nil
+        // A name given while a sheet navigation didn't present was on top (a React Native `Modal`
+        // naming itself once it's on show) is that sheet's, whatever comes up or goes next.
+        let hadOtherSheet = sheet.map { !Self.isNavigationModal($0) } ?? false
         after(Self.navigationGrace) { [weak self] in
-            guard let self, self.generation == given else { return }
+            guard let self, self.generation == given, !hadOtherSheet else { return }
             let now = current()
             if hadSheet {
                 // Still the same sheet on top: kept.

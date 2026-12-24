@@ -5,7 +5,8 @@ import UIKit
 /// updates. It reports its natural height so the overlay sizes the container to it.
 struct SheetRootView: View {
     @ObservedObject var model: ComposerModel
-    let theme: PintivTheme
+    /// Set again when a fresh config changes the Branding while the sheet shows.
+    var theme: PintivTheme
     /// The content's natural height, in points (without the bottom inset).
     let onHeightChange: (CGFloat) -> Void
     /// The screenshot chip was tapped: the overlay opens the review.
@@ -14,6 +15,8 @@ struct SheetRootView: View {
     var onImages: (() -> Void)? = nil
     /// The dock's Draw switch (nil: drawing is off).
     var onDraw: (() -> Void)? = nil
+    /// The sheet's × (nil: none).
+    var onClose: (() -> Void)? = nil
     /// The height of the band on top of the dock ("Sounds like…"; 0: none): the grab handle goes
     /// under it.
     var onTopBand: (CGFloat) -> Void = { _ in }
@@ -22,11 +25,17 @@ struct SheetRootView: View {
         if model.screen == .signIn, let signIn = model.signIn {
             SignInContainerView(model: signIn, theme: theme, onHeightChange: onHeightChange)
         } else {
-            ComposerDockView(model: model, theme: theme, onScreenshot: onReview, onImages: onImages, onDraw: onDraw)
+            ComposerDockView(model: model, theme: theme, onScreenshot: onReview, onImages: onImages, onDraw: onDraw,
+                             onClose: onClose)
+                // Its own height, never squeezed (the room's limit is the overlay's: see below).
+                .fixedSize(horizontal: false, vertical: true)
                 .background(GeometryReader { geometry in
                     Color.clear.preference(key: SheetHeightKey.self, value: geometry.size.height)
                 })
-                .frame(maxHeight: .infinity, alignment: .top)
+                // Taller than the room above the keyboard (a phone in landscape, the largest text):
+                // the field and the buttons stay in sight on the keyboard and the top gives way.
+                // When it fits, the sheet is the content's height and nothing moves.
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .bottom)
                 .onPreferenceChange(SheetHeightKey.self) { onHeightChange($0) }
                 .onPreferenceChange(DockTopBandHeightKey.self) { onTopBand($0) }
                 .foregroundColor(Color(theme.onSurface))
@@ -82,12 +91,30 @@ struct PressableStyle: ButtonStyle {
 
 // MARK: The bottom container
 
-/// The bottom container on the keyboard: a surface with square corners and a light shadow,
-/// hosting `SheetRootView`. The overlay sizes it to its content and lifts it with the keyboard.
+/// The bottom container on the keyboard: the comment sheet, its top corners
+/// rounded (24 pt) with a soft shadow above, hosting `SheetRootView`. The overlay sizes it to its
+/// content and lifts it with the keyboard; its background reaches on down to the overlay's bottom
+/// edge (`reachBelow`), so the keyboard's material shows the sheet behind it, never the app.
 final class SheetContainerView: UIView {
     private(set) var host: UIHostingController<SheetRootView>?
     /// The grab handle on top of the dock (pin mode only: the overlay shows it and takes its tap).
     let handle = DockHandleButton()
+    /// The sheet's surface and shadow, from the top of the container to `reachBelow` under it. It
+    /// resizes with the container on its own (autoresizing), so it never lags a new height.
+    let backdrop = SheetBackdropView()
+    /// How far the surface reaches below the container (to the overlay's bottom edge, behind the
+    /// keyboard). Drawn only: touches there aren't the sheet's.
+    var reachBelow: CGFloat = 0 {
+        didSet { if reachBelow != oldValue { layoutBackdrop() } }
+    }
+    /// How far the overlay reaches past each side of the container (the sheet is at most
+    /// `maxSheetWidth` wide, centered): below the sheet, the surface spans the overlay's whole width,
+    /// so on an iPad or a wide phone in landscape the keyboard shows no app beside the sheet either.
+    var reachSideways: CGFloat = 0 {
+        didSet { if reachSideways != oldValue { layoutBackdrop() } }
+    }
+    /// The surface below the sheet, the overlay's whole width (`reachSideways`), down to `reachBelow`.
+    let skirt = UIView()
     /// Space kept free at the bottom of the content (the home indicator, when no keyboard).
     var bottomInset: CGFloat = 0 {
         didSet { if bottomInset != oldValue { setNeedsLayout() } }
@@ -99,22 +126,52 @@ final class SheetContainerView: UIView {
 
     init(theme: PintivTheme) {
         super.init(frame: .zero)
-        backgroundColor = theme.surface
-        layer.cornerRadius = 0
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.08
-        layer.shadowRadius = 12
-        layer.shadowOffset = CGSize(width: 0, height: -2)
+        let palette = DockPalette(theme: theme)
+        backgroundColor = .clear
+        backdrop.backgroundColor = palette.sheet
+        backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        skirt.backgroundColor = palette.sheet
+        skirt.isUserInteractionEnabled = false
+        // It keeps to the container's bottom edge as the container resizes.
+        skirt.autoresizingMask = [.flexibleWidth, .flexibleTopMargin]
+        addSubview(skirt)
+        addSubview(backdrop)
+        updateShadow()
         accessibilityViewIsModal = false
         accessibilityIdentifier = "pintiv.sheet"
         handle.isHidden = true
+        handle.capsuleColor = palette.grabber
         addSubview(handle)
+    }
+
+    /// Figma's blur 24 is a 12 pt shadow radius; 10% black in light, 45% in dark.
+    private func updateShadow() {
+        backdrop.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark
+            ? DockPalette.shadowOpacityDark : DockPalette.shadowOpacityLight
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle { updateShadow() }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
     var hasContent: Bool { host != nil }
+
+    /// A fresh config's Branding: the sheet's surface (behind the keyboard too) and grabber, and the
+    /// content shown (if any) drawn again with it.
+    func apply(theme: PintivTheme) {
+        let palette = DockPalette(theme: theme)
+        backdrop.backgroundColor = palette.sheet
+        skirt.backgroundColor = palette.sheet
+        handle.capsuleColor = palette.grabber
+        guard let host else { return }
+        var content = host.rootView
+        content.theme = theme
+        host.rootView = content
+    }
 
     /// Shows `content`, as a child of `parent` (so SwiftUI gets its environment and traits).
     func show(_ content: SheetRootView, in parent: UIViewController) {
@@ -124,8 +181,10 @@ final class SheetContainerView: UIView {
         }
         let controller = UIHostingController(rootView: content)
         controller.view.backgroundColor = .clear
+        // What doesn't fit gives way inside the sheet, never over the screen above it.
+        controller.view.clipsToBounds = true
         parent.addChild(controller)
-        insertSubview(controller.view, belowSubview: handle)
+        insertSubview(controller.view, aboveSubview: backdrop)
         controller.didMove(toParent: parent)
         host = controller
         setNeedsLayout()
@@ -140,24 +199,60 @@ final class SheetContainerView: UIView {
         self.host = nil
     }
 
+    private func layoutBackdrop() {
+        let below = max(0, reachBelow), sideways = max(0, reachSideways)
+        backdrop.frame = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height + below)
+        skirt.frame = CGRect(x: -sideways, y: bounds.height, width: bounds.width + 2 * sideways, height: below)
+        skirt.isHidden = below == 0
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         host?.view.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - bottomInset))
+        layoutBackdrop()
         handle.frame = CGRect(x: (bounds.width - DockHandleButton.size.width) / 2, y: max(0, handleTop),
                               width: DockHandleButton.size.width, height: DockHandleButton.size.height)
     }
 }
 
-/// The grab handle on top of the dock: a 36 × 5 pt capsule 5 pt from the top, in a 64 × 16 pt
-/// target that stays clear of the switches' capsules. A tap does what swiping the dock down does.
+/// The comment sheet's surface: its top corners rounded, square at the bottom, with the soft
+/// shadow above it (its path follows the size).
+final class SheetBackdropView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        layer.cornerRadius = DockMetrics.sheetCorner
+        layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowRadius = DockPalette.shadowRadius
+        layer.shadowOffset = CGSize(width: 0, height: -2)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let radius = DockMetrics.sheetCorner
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, byRoundingCorners: [.topLeft, .topRight],
+                                        cornerRadii: CGSize(width: radius, height: radius)).cgPath
+    }
+}
+
+/// The sheet's grabber: a 36 × 5 pt capsule 8 pt from the top, in a 64 × 22 pt target that stays
+/// clear of the field under it. A tap does what swiping the sheet down does.
 final class DockHandleButton: UIControl {
-    static let size = CGSize(width: 64, height: 16)
+    static let size = CGSize(width: 64, height: 22)
     private let capsule = UIView()
+    var capsuleColor: UIColor? {
+        get { capsule.backgroundColor }
+        set { capsule.backgroundColor = newValue }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        capsule.backgroundColor = PintivTheme.dynamic(light: 0xC8CBD6, dark: 0x5A5F78)
-        capsule.layer.cornerRadius = 2.5
+        capsule.backgroundColor = PintivTheme.dynamic(light: 0xD0D3DC, dark: 0x48484A)
+        capsule.layer.cornerRadius = DockMetrics.grabber.height / 2
         capsule.isUserInteractionEnabled = false
         addSubview(capsule)
         isAccessibilityElement = true
@@ -172,6 +267,8 @@ final class DockHandleButton: UIControl {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        capsule.frame = CGRect(x: (bounds.width - 36) / 2, y: 5, width: 36, height: 5)
+        let size = DockMetrics.grabber
+        capsule.frame = CGRect(x: (bounds.width - size.width) / 2, y: DockMetrics.topPadding, width: size.width,
+                               height: size.height)
     }
 }

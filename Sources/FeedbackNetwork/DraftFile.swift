@@ -3,9 +3,9 @@ import Foundation
 /// The one kept draft on disk ("Continue your comment?"), so a comment closed
 /// before Send survives the app being ended: `Application Support/pintiv/draft`, excluded from
 /// backup, each file with the app's default data protection (never forced by the SDK), as the
-/// outbox's reports are. `draft.json` (the draft's fields), its masked JPEG `draft.jpg` (the
-/// customer's masks and the drawing's hidden areas already painted in: never an unmasked image),
-/// and its attached images `draft.<n>.img` (n from 1, at most 3, already shrunk and stripped).
+/// outbox's reports are. `draft.json` (the draft's fields), its JPEG `draft.jpg` (masked as the
+/// app's Screenshot privacy setting says, so at "Nothing" only password and one-time-code fields,
+/// with the drawing's hidden areas already painted in), and its attached images `draft.<n>.img` (n from 1, at most 3, already shrunk and stripped).
 /// One draft at most; it lives 24 hours from its last change, as in memory.
 ///
 /// Writes are queued in order on a serial queue (never on the main thread); `load()` waits for

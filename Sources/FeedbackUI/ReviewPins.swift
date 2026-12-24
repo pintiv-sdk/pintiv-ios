@@ -1,4 +1,5 @@
 import FeedbackNetwork
+import SwiftUI
 import UIKit
 
 // App Review on the phone (the code name stays `buildReview`). In a tester build
@@ -6,8 +7,9 @@ import UIKit
 // to Team and testers on this screen of this build: a filled pin with its author's
 // initials, beside the numbered pins. Tapping one opens its thread: the author's initials,
 // name and the Team label, the replies (testers' and the team's, each of the team's with its
-// member's initials, name and the Team label), each message's reactions with the add-reaction
-// button and its picker of five, and the Reply field. When the team asked this build's
+// member's initials, name and the Team label), each message's reactions (any emoji) with the
+// add-reaction button, whose bar is pin mode's quick reactions and + (the full emoji picker), and
+// the Reply field. When the team asked this build's
 // testers to open a screen, pin mode shows a tip saying which, until "Got it" hides it for
 // this build. Everything lives in pin mode's own layer (pintiv's overlay window, never captured);
 // nothing runs until feedback opens, and nothing of it is logged but counts.
@@ -174,8 +176,8 @@ enum ReviewPinsStrings {
 
 // MARK: The pin
 
-/// A review pin: a 30 pt circle filled with the accent, a 2 pt white ring and its author's
-/// initials (11 pt semibold), with the design's soft shadow. Its touch target is 44 pt.
+/// A review pin: a 30 pt circle filled with the accent, a 2 pt ring and its author's initials
+/// (11 pt semibold) in the edge color (white, or the dark ink on a light accent), with the design's soft shadow. Its touch target is 44 pt.
 final class TeamPinView: UIControl {
     static let diameter: CGFloat = 30
     static let touchSide: CGFloat = 44
@@ -184,14 +186,18 @@ final class TeamPinView: UIControl {
     private let circle = UIView()
     private let label = UILabel()
 
+    /// The ring's and the initials' color: white, or the dark ink on a light accent (`PinEdge`).
+    private let edgeColor: UIColor
+
     init(pin: ReviewPin, theme: PintivTheme) {
         pinId = pin.id
+        edgeColor = PinEdge.color(on: theme.primary)
         super.init(frame: CGRect(x: 0, y: 0, width: Self.touchSide, height: Self.touchSide))
         circle.isUserInteractionEnabled = false
         circle.backgroundColor = theme.primary
         circle.layer.cornerRadius = Self.diameter / 2
         circle.layer.borderWidth = 2
-        circle.layer.borderColor = UIColor.white.cgColor
+        applyRingColor()
         // The design's shadow: #050838 at 16 %, 8 pt down, a 24 pt blur.
         circle.layer.shadowColor = UIColor(red: 0x05 / 255.0, green: 0x08 / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor
         circle.layer.shadowOpacity = 0.16
@@ -203,7 +209,7 @@ final class TeamPinView: UIControl {
         label.font = .systemFont(ofSize: 11, weight: .semibold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
-        label.textColor = theme.onPrimary
+        label.textColor = edgeColor
         circle.addSubview(label)
         isAccessibilityElement = true
         accessibilityTraits = .button
@@ -214,6 +220,15 @@ final class TeamPinView: UIControl {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    private func applyRingColor() {
+        circle.layer.borderColor = edgeColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyRingColor() }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -256,12 +271,12 @@ final class ReviewPinThreadModel {
 
     let pin: ReviewPin
     private(set) var replies: [PinReply] { didSet { onChange?() } }
-    /// Each message's reactions, by key (counts never negative): the pin's under "", a reply's
+    /// Each message's reactions, any emoji (counts never negative): the pin's under "", a reply's
     /// under its ID (`stateKey`). Only the thread's own messages (at most 21).
-    private var reactionStates: [String: [PinReactionKey: PinReaction]] = [:] { didSet { onChange?() } }
+    private var reactionStates: [String: ReactionTally] = [:] { didSet { onChange?() } }
     /// The reactions whose request is in flight (one at a time each).
     private(set) var togglingReactions: Set<ReactionToggle> = []
-    /// The message whose picker of five is open (one at a time; nil: none).
+    /// The message whose quick reactions' bar (the smiley's) is open (one at a time; nil: none).
     var pickerFor: ReactionTarget? { didSet { if pickerFor != oldValue { onChange?() } } }
     private(set) var replyState: ReplyState = .idle { didSet { onChange?() } }
     /// "Reply": at most `PinThread.maxReplyLength` Unicode scalars (cut at a character boundary).
@@ -284,9 +299,14 @@ final class ReviewPinThreadModel {
     private var isCancelled = false
     /// A reply went in (its pin's copy in pin mode takes it).
     var onReplied: ((PinReply) -> Void)?
-    /// The server took a reaction: the message (`.feedback`: the pin) and its reactions now, all
-    /// five (its pin's copy in pin mode takes them), and the reaction and whether it was added.
+    /// The server took a reaction: the message (`.feedback`: the pin) and its reactions now, the
+    /// five and every other emoji it has (its pin's copy in pin mode takes them all), and the
+    /// reaction and whether it was added.
     var onReacted: ((ReactionTarget, [PinReaction], PinReactionKey, Bool) -> Void)?
+    /// The server refused a reaction: the message's reactions, rolled back (its pin's copy takes
+    /// them too: another reaction's answer may have handed it this one's optimistic state). No
+    /// event.
+    var onRolledBack: ((ReactionTarget, [PinReaction]) -> Void)?
     /// Something the card shows changed.
     var onChange: (() -> Void)?
     /// The clock for "just now" (tests set it).
@@ -298,36 +318,59 @@ final class ReviewPinThreadModel {
         replies = kept
         self.send = send
         self.react = react
-        var states: [String: [PinReactionKey: PinReaction]] = [:]
+        var states: [String: ReactionTally] = [:]
         for (id, reactions) in [("", pin.reactions)] + kept.map({ ($0.id, $0.reactions) }) {
-            let byKey = Self.byKey(reactions)
-            if !byKey.isEmpty { states[id] = byKey }
+            let tally = Self.tally(reactions)
+            if !tally.isEmpty { states[id] = tally }
         }
         reactionStates = states
     }
 
-    /// Reactions by key, counts never negative; those nobody gave are left out.
-    private static func byKey(_ reactions: [PinReaction]) -> [PinReactionKey: PinReaction] {
-        var states: [PinReactionKey: PinReaction] = [:]
-        for reaction in reactions where reaction.count > 0 || reaction.reacted {
-            states[reaction.key] = PinReaction(key: reaction.key, count: max(0, reaction.count), reacted: reaction.reacted)
-        }
-        return states
+    /// Reactions by emoji, any emoji, counts never negative; those nobody gave are left out.
+    private static func tally(_ reactions: [PinReaction]) -> ReactionTally {
+        ReactionTally(reactions.filter { $0.count > 0 || $0.reacted })
     }
 
     /// The thread takes reactions (the add-reaction button shows).
     var canReact: Bool { react != nil }
 
-    /// A message's five reactions in the spec's order, zero counts included (👍 is an ordinary
-    /// reaction on a review pin: no upvote).
+    /// A message's reactions: the five in the spec's order, zero counts included, then every other
+    /// emoji it has, in the order first seen (👍 is an ordinary reaction on a review pin: no
+    /// upvote).
     func reactions(_ target: ReactionTarget) -> [PinReaction] {
-        let states = reactionStates[Self.stateKey(target)] ?? [:]
-        return PinReactionKey.allCases.map { states[$0] ?? PinReaction(key: $0) }
+        (reactionStates[Self.stateKey(target)] ?? ReactionTally()).list
+    }
+
+    /// The smiley's bar: pin mode's quick six (👍 ❤️ 😂 🎉 🔥 👏) with the message's state.
+    func quickReactions(_ target: ReactionTarget) -> [PinReaction] {
+        let states = reactionStates[Self.stateKey(target)]
+        return QuickReactions.keys.map { states?[$0] ?? PinReaction(key: $0) }
+    }
+
+    /// The emoji the caller gave on the message (the full picker tints them).
+    func reacted(_ target: ReactionTarget) -> Set<PinReactionKey> {
+        Set(reactions(target).filter(\.reacted).map(\.key))
+    }
+
+    /// What `target` is for the reaction events: the pin itself, or a reply by who wrote it.
+    func eventTarget(_ target: ReactionTarget) -> ReactionEventTarget {
+        switch target {
+        case .feedback: return .feedback
+        case .reply(let id): return ReactionEventTarget(replyBy: replies.first { $0.id == id }?.author ?? .tester)
+        }
+    }
+
+    /// The bar's + opened the full picker for `target`: `emojiPickerOpened`, as in pin mode. The
+    /// bar closes.
+    func fullPickerOpened(for target: ReactionTarget) {
+        if pickerFor == target { pickerFor = nil }
+        guard canReact, !isClosed else { return }
+        CommentEvents.emojiPickerOpened(target: eventTarget(target))
     }
 
     /// The chips under a message: the reactions given, as in pin mode's other threads.
     func shownReactions(_ target: ReactionTarget) -> [PinReaction] {
-        ThreadReactions.chips(reactions(target), onFeedback: false)
+        ThreadReactions.chips(reactions(target))
     }
 
     /// The smiley: opens the message's picker, or closes it when it's the one open.
@@ -336,9 +379,11 @@ final class ReviewPinThreadModel {
         pickerFor = pickerFor == target ? nil : target
     }
 
-    /// A chip or the picker: flips at once and goes back if the server says no; one request at a
-    /// time per message and reaction. The picker closes.
-    func toggleReaction(_ target: ReactionTarget, key: PinReactionKey) {
+    /// A chip, the bar or the full picker (`from`: where in it, for `reactionAdded`): flips at
+    /// once and goes back if the server says no; one request at a time per message and reaction.
+    /// Any emoji; a 21st different one on a message is refused here, as the server would. The bar
+    /// closes.
+    func toggleReaction(_ target: ReactionTarget, key: PinReactionKey, from: ReactionFrom? = nil) {
         if pickerFor == target { pickerFor = nil }
         let id = Self.stateKey(target)
         let toggle = ReactionToggle(replyId: id, key: key)
@@ -357,21 +402,24 @@ final class ReviewPinThreadModel {
         }
         let before = reactionStates[id]?[key] ?? PinReaction(key: key)
         let on = !before.reacted
+        if on, before.count == 0,
+           (reactionStates[id]?.givenCount() ?? 0) >= PinThreadModel.maxDifferentEmoji { return }
         togglingReactions.insert(toggle)
-        reactionStates[id, default: [:]][key] = PinReaction(key: key, count: max(0, before.count + (on ? 1 : -1)),
+        reactionStates[id, default: ReactionTally()][key] = PinReaction(key: key, count: max(0, before.count + (on ? 1 : -1)),
                                                                 reacted: on)
         // Holds the model until the request ends (bounded by its timeout), so an answer that
         // comes after the popover closed still reaches the pin's copy.
         reactionTasks[toggle] = Task {
             let result = await react(replyId, key, on)
             guard !Task.isCancelled else { return }
-            self.applyReaction(result, target: target, toggle: toggle, on: on, before: before, eventTarget: eventTarget)
+            self.applyReaction(result, target: target, toggle: toggle, on: on, before: before, eventTarget: eventTarget,
+                               from: from)
         }
     }
 
     private func applyReaction(_ result: Result<ReplyReactionState, APIFailure>, target: ReactionTarget,
                                toggle: ReactionToggle, on: Bool,
-                               before: PinReaction, eventTarget: ReactionEventTarget) {
+                               before: PinReaction, eventTarget: ReactionEventTarget, from: ReactionFrom?) {
         guard !isCancelled else { return }
         reactionTasks[toggle] = nil
         togglingReactions.remove(toggle)
@@ -379,25 +427,36 @@ final class ReviewPinThreadModel {
         // A reply that left the thread meanwhile (the newest 20 are kept) keeps nothing here.
         let inThread: Bool
         if case .reply(let id) = target { inThread = replies.contains { $0.id == id } } else { inThread = true }
+        // A reply's route takes the emoji and answers with every emoji the reply has; the pin's
+        // route takes the old key for the five, and then answers with the five only (the other
+        // emoji stay as they were).
+        let complete = !id.isEmpty || !toggle.key.isLegacy
         switch result {
         case .success(let state) where !inThread:
-            onReacted?(target, PinReactionKey.allCases.map { key in
-                state.reactions.first { $0.key == key } ?? PinReaction(key: key)
-            }, toggle.key, on)
-            CommentEvents.reaction(toggle.key, on: on, target: eventTarget)
+            onReacted?(target, ReactionTally(state.reactions).list, toggle.key, on)
+            CommentEvents.reaction(toggle.key, on: on, target: eventTarget, from: from)
         case .failure where !inThread:
             PinsViewLog.debug("review pin reaction failed")
         case .success(let state):
             // The message's reactions now; those still in flight keep their optimistic state.
-            var states = Self.byKey(state.reactions)
-            for key in PinReactionKey.allCases where togglingReactions.contains(ReactionToggle(replyId: id, key: key)) {
-                states[key] = reactionStates[id]?[key]
+            var states = complete ? Self.tally(state.reactions) : (reactionStates[id] ?? ReactionTally())
+            if !complete {
+                for reaction in state.reactions {
+                    states[reaction.key] = PinReaction(key: reaction.key, count: max(0, reaction.count),
+                                                       reacted: reaction.reacted)
+                }
             }
-            reactionStates[id] = states
+            for flying in togglingReactions where flying.replyId == id {
+                states[flying.key] = reactionStates[id]?[flying.key]
+            }
+            reactionStates[id] = states.isEmpty ? nil : states
             onReacted?(target, reactions(target), toggle.key, on)
-            CommentEvents.reaction(toggle.key, on: on, target: eventTarget)
+            CommentEvents.reaction(toggle.key, on: on, target: eventTarget, from: from)
         case .failure:
-            reactionStates[id, default: [:]][toggle.key] = before
+            // Back as it was; an emoji nobody had given leaves the message's list again.
+            reactionStates[id, default: ReactionTally()][toggle.key] = before.count > 0 || before.reacted ? before : nil
+            if reactionStates[id]?.isEmpty == true { reactionStates[id] = nil }
+            onRolledBack?(target, reactions(target))
             PinsViewLog.debug("review pin reaction failed")
         }
     }
@@ -477,6 +536,22 @@ enum ReviewPinsFont {
     }
 }
 
+/// The Team label's colors on a review pin's comment and the team's replies: in light mode
+/// the accent on `primaryContainer` (#2504FD on #EEEBFF by default, as before); in dark mode
+/// the design's dark chip, #BDB4FF on #2A2456 (7.5:1), as "Whole screen"'s chip, in place of the
+/// light-mode blue on the dark container (1.6:1).
+enum ReviewTeamLabelColors {
+    static let darkText = PintivTheme.rgb(0xBDB4FF)
+    static let darkFill = PintivTheme.rgb(0x2A2456)
+
+    static func text(_ theme: PintivTheme) -> UIColor { inDark(darkText, else: theme.pinNumberOnWhite) }
+    static func fill(_ theme: PintivTheme) -> UIColor { inDark(darkFill, else: theme.primaryContainer) }
+
+    private static func inDark(_ dark: UIColor, else light: UIColor) -> UIColor {
+        UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light.resolvedColor(with: traits) }
+    }
+}
+
 /// The comment or a reply: the 24 pt initials avatar, the name (13 pt semibold), the Team label for
 /// the team, the age (12 pt, muted), then the text (15 pt).
 final class ReviewPinEntryView: UIView {
@@ -510,8 +585,8 @@ final class ReviewPinEntryView: UIView {
         if isTeam {
             teamLabel.text = ReviewPinsStrings.teamLabel
             teamLabel.font = ReviewPinsFont.make(12, .medium, .caption1)
-            teamLabel.textColor = theme.pinNumberOnWhite
-            teamLabel.backgroundColor = theme.primaryContainer
+            teamLabel.textColor = ReviewTeamLabelColors.text(theme)
+            teamLabel.backgroundColor = ReviewTeamLabelColors.fill(theme)
             teamLabel.layer.cornerRadius = 10
             teamLabel.layer.cornerCurve = .continuous
             teamLabel.clipsToBounds = true
@@ -589,8 +664,8 @@ class ReviewTapAreaButton: UIButton {
     }
 }
 
-/// The smiley that opens a message's picker of the five reactions, as pin mode's other threads
-/// draw it: a 12 pt face on a gray pill (26 by 20, 10 pt corners), tappable over 44 points.
+/// The smiley that opens a message's quick reactions' bar (pin mode's six, and + for the full
+/// emoji picker), as pin mode's other threads draw it: a 12 pt face on a gray pill (26 by 20, 10 pt corners), tappable over 44 points.
 final class ReviewAddReactionButton: ReviewTapAreaButton {
     private let theme: PintivTheme
 
@@ -611,7 +686,7 @@ final class ReviewAddReactionButton: ReviewTapAreaButton {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    /// Whether its picker is open (VoiceOver hears it as selected).
+    /// Whether its bar is open (VoiceOver hears it as selected).
     var isOpen = false {
         didSet { accessibilityTraits = isOpen ? [.button, .selected] : .button }
     }
@@ -682,95 +757,110 @@ final class ReviewReactionChip: UIControl {
     }
 }
 
-/// The picker: the five reactions (18 pt, each 44 points), the caller's own on the accent's
-/// tint, in a gray capsule under the message, as pin mode's other threads draw it.
-final class ReviewReactionPicker: UIView {
-    private(set) var buttons: [ReviewTapAreaButton] = []
-    var onPick: ((PinReactionKey) -> Void)?
-    private static let side: CGFloat = 44
+/// The hosting controller of the review card's SwiftUI parts: pin mode's quick reactions' bar and
+/// the full emoji picker, one `AnyView` host for both (one hosting type more in the SDK, not two).
+/// VoiceOver's escape runs `onEscape` (the responder chain would otherwise reach the overlay,
+/// which cancels the session).
+final class ReviewHostingController: UIHostingController<AnyView> {
+    var onEscape: (() -> Void)?
 
-    init(reactions: [PinReaction], theme: PintivTheme, identifierPrefix: String) {
-        super.init(frame: .zero)
-        backgroundColor = theme.surfaceContainer
-        accessibilityIdentifier = identifierPrefix + ".reactionPicker"
-        for reaction in reactions {
-            let button = ReviewTapAreaButton(type: .custom)
-            button.setTitle(reaction.emoji, for: .normal)
-            button.titleLabel?.font = ReviewPinsFont.make(18, .medium, .body)
-            // Five always fit the column: the emoji shrink rather than spill past the card.
-            button.titleLabel?.adjustsFontSizeToFitWidth = true
-            button.titleLabel?.minimumScaleFactor = 0.4
-            // The emoji on a capsule of the accent's tint when it's the caller's.
-            let wash = UIView()
-            wash.isUserInteractionEnabled = false
-            wash.backgroundColor = reaction.reacted ? theme.primaryContainer : .clear
-            wash.tag = 1
-            button.insertSubview(wash, at: 0)
-            button.accessibilityLabel = PinsStrings.reactionLabel(reaction, showsCount: false)
-            button.accessibilityIdentifier = "\(identifierPrefix).reaction.\(reaction.key.rawValue)"
-            let key = reaction.key
-            button.addAction(UIAction { [weak self] _ in
-                PintivFailSafe.run(.pins) { self?.onPick?(key) }
-            }, for: .touchUpInside)
-            addSubview(button)
-            buttons.append(button)
-        }
-        isAccessibilityElement = false
-        accessibilityElements = buttons
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
-
-    /// The emoji's own size: 44 points, or the emoji and its 6 by 4 padding when the text is larger.
-    private var buttonSize: CGSize {
-        let font = ReviewPinsFont.make(18, .medium, .body)
-        let emoji = ("\u{1F600}" as NSString).size(withAttributes: [.font: font])
-        return CGSize(width: max(Self.side, ceil(emoji.width) + 12), height: max(Self.side, ceil(emoji.height) + 8))
-    }
-
-    /// Each button's width for a picker at most `maxWidth` wide: its own size, narrower when five
-    /// wouldn't fit (the emoji shrink to fit).
-    private func buttonWidth(maxWidth: CGFloat) -> CGFloat {
-        let count = CGFloat(max(1, buttons.count))
-        let room = (maxWidth - 8 - 4 * (count - 1)) / count
-        return max(1, min(buttonSize.width, room.isFinite ? floor(room) : buttonSize.width))
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let width = buttonWidth(maxWidth: size.width)
-        return CGSize(width: width * CGFloat(buttons.count) + 4 * CGFloat(max(0, buttons.count - 1)) + 8,
-                      height: buttonSize.height)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        layer.cornerRadius = bounds.height / 2
-        let button = CGSize(width: buttonWidth(maxWidth: bounds.width), height: buttonSize.height)
-        var x: CGFloat = 4
-        let font = ReviewPinsFont.make(18, .medium, .body)
-        let emoji = ("\u{1F600}" as NSString).size(withAttributes: [.font: font])
-        for item in buttons {
-            item.frame = CGRect(x: x, y: 0, width: button.width, height: button.height)
-            if let wash = item.viewWithTag(1) {
-                let size = CGSize(width: min(button.width, ceil(emoji.width) + 12), height: ceil(emoji.height) + 8)
-                wash.frame = CGRect(x: (button.width - size.width) / 2, y: (button.height - size.height) / 2,
-                                    width: size.width, height: size.height)
-                wash.layer.cornerRadius = size.height / 2
-            }
-            x += button.width + 4
+    override func accessibilityPerformEscape() -> Bool {
+        PintivFailSafe.value(.pins, fallback: false) {
+            guard let onEscape else { return false }
+            onEscape()
+            return true
         }
     }
 }
 
-/// One message's reactions in the thread card: the add-reaction button, the chips given and the
-/// picker (when open). The card lays them out; this only keeps them.
+/// The smiley's bar under a message: pin mode's quick reactions (`QuickReactionBar`: 👍 ❤️ 😂 🎉
+/// 🔥 👏, the caller's own tinted, and + for every emoji), hosted in the card. A column narrower
+/// than the bar shrinks it to fit, never past the card.
+@MainActor
+final class ReviewQuickReactions {
+    let host = ReviewHostingController(rootView: AnyView(EmptyView()))
+    /// The six as shown, with the message's state.
+    private(set) var reactions: [PinReaction] = []
+    private let theme: PintivTheme
+    /// A tap on one of the six, and on + (the full picker).
+    let onPick: (PinReactionKey) -> Void
+    let onMore: () -> Void
+    /// The room kept under the bar: with the entries' own spacing (16 more), its shadow (10 deep,
+    /// 6 down) clears the next entry.
+    static let shadowRoom: CGFloat = 4
+    /// The design's bar (240 by 42), until it's measured.
+    static let fallbackSize = CGSize(width: 240, height: 42)
+
+    init(reactions: [PinReaction], theme: PintivTheme, identifier: String,
+         onPick: @escaping (PinReactionKey) -> Void, onMore: @escaping () -> Void, onEscape: @escaping () -> Void) {
+        self.theme = theme
+        self.onPick = onPick
+        self.onMore = onMore
+        host.view.backgroundColor = .clear
+        host.view.accessibilityIdentifier = identifier
+        host.onEscape = onEscape
+        show(reactions)
+    }
+
+    var view: UIView { host.view }
+
+    /// Shows `reactions` (a change of state redraws the bar in place).
+    func show(_ reactions: [PinReaction]) {
+        guard reactions != self.reactions else { return }
+        self.reactions = reactions
+        measured = nil
+        let pick = onPick, more = onMore
+        host.rootView = AnyView(QuickReactionBar(reactions: reactions, theme: theme,
+                                                 onPick: { key in PintivFailSafe.run(.pins) { pick(key) } },
+                                                 onMore: { PintivFailSafe.run(.pins) { more() } })
+            .fixedSize()
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
+            .ignoresSafeArea())
+    }
+
+    /// The bar's measured size, until what it shows changes (a text size change rebuilds the bar).
+    private var measured: CGSize?
+
+    /// The bar's own size (the design's until it can be measured), measured once per change.
+    var naturalSize: CGSize {
+        if let measured { return measured }
+        let size = host.sizeThatFits(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              size.width < 10_000, size.height < 10_000 else { return Self.fallbackSize }
+        let rounded = CGSize(width: ceil(size.width), height: ceil(size.height))
+        measured = rounded
+        return rounded
+    }
+
+    /// The scale that fits a bar `natural` wide in `maxWidth`: 1, or less when it's narrower. Pure.
+    nonisolated static func scale(natural: CGFloat, maxWidth: CGFloat) -> CGFloat {
+        guard natural > 0, maxWidth.isFinite, maxWidth > 0, natural > maxWidth else { return 1 }
+        return maxWidth / natural
+    }
+
+    /// Places the bar with its top-left at `origin`, at most `maxWidth` wide; returns the size it
+    /// takes on screen.
+    @discardableResult
+    func place(at origin: CGPoint, maxWidth: CGFloat) -> CGSize {
+        let size = naturalSize
+        let scale = Self.scale(natural: size.width, maxWidth: maxWidth)
+        view.transform = .identity
+        view.bounds = CGRect(origin: .zero, size: size)
+        view.transform = scale < 1 ? CGAffineTransform(scaleX: scale, y: scale) : .identity
+        let shown = CGSize(width: size.width * scale, height: size.height * scale)
+        view.center = CGPoint(x: origin.x + shown.width / 2, y: origin.y + shown.height / 2)
+        return shown
+    }
+}
+
+/// One message's reactions in the thread card: the add-reaction button, the chips given (any
+/// emoji) and the smiley's bar (when open). The card lays them out; this only keeps them.
+@MainActor
 final class ReviewMessageReactions {
     let target: ReactionTarget
     let addButton: ReviewAddReactionButton
     private(set) var chips: [ReviewReactionChip] = []
-    private(set) var picker: ReviewReactionPicker?
-    private var shownPicker: [PinReaction]?
+    private(set) var picker: ReviewQuickReactions?
     let identifierPrefix: String
 
     init(target: ReactionTarget, theme: PintivTheme) {
@@ -786,14 +876,16 @@ final class ReviewMessageReactions {
     /// Whether a smiley `buttonWidth` wide fits at the line's end, in the `room` the text leaves
     /// beside it with `inset` to the card's edge (and 4 to the text). With the largest text sizes
     /// it doesn't: it goes under the text, as with chips, never over a word. Pure.
-    static func fitsLineEnd(buttonWidth: CGFloat, room: CGFloat, inset: CGFloat) -> Bool {
+    nonisolated static func fitsLineEnd(buttonWidth: CGFloat, room: CGFloat, inset: CGFloat) -> Bool {
         buttonWidth + inset + 4 <= room
     }
 
-    /// Shows `shown` (the chips) and the picker of `all` when `pickerOpen`; views are kept by
-    /// key, so VoiceOver's focus stays on a chip whose count changed.
-    func update(shown: [PinReaction], all: [PinReaction], pickerOpen: Bool, in container: UIView, theme: PintivTheme,
-                toggle: @escaping (PinReactionKey) -> Void) {
+    /// Shows `shown` (the chips) and, when `pickerOpen`, the bar of `quick` (its + calls `more`,
+    /// VoiceOver's escape `close`), hosted as `parent`'s child; views are kept by key, so
+    /// VoiceOver's focus stays on a chip whose count changed.
+    func update(shown: [PinReaction], quick: [PinReaction], pickerOpen: Bool, in container: UIView,
+                parent: UIViewController?, theme: PintivTheme, toggle: @escaping (PinReactionKey) -> Void,
+                more: @escaping () -> Void, close: @escaping () -> Void) {
         var kept: [ReviewReactionChip] = []
         for reaction in shown {
             let chip = chips.first(where: { $0.key == reaction.key }) ?? {
@@ -810,28 +902,35 @@ final class ReviewMessageReactions {
         chips = kept
         addButton.isOpen = pickerOpen
         if pickerOpen {
-            if picker == nil || shownPicker != all {
-                picker?.removeFromSuperview()
-                let made = ReviewReactionPicker(reactions: all, theme: theme, identifierPrefix: identifierPrefix)
-                made.onPick = toggle
-                container.addSubview(made)
+            if let picker {
+                picker.show(quick)
+            } else {
+                let made = ReviewQuickReactions(reactions: quick, theme: theme,
+                                                identifier: identifierPrefix + ".reactionPicker",
+                                                onPick: toggle, onMore: more, onEscape: close)
+                parent?.addChild(made.host)
+                container.addSubview(made.view)
+                made.host.didMove(toParent: parent)
                 picker = made
-                shownPicker = all
             }
         } else {
-            picker?.removeFromSuperview()
-            picker = nil
-            shownPicker = nil
+            removePicker()
         }
+    }
+
+    private func removePicker() {
+        guard let picker else { return }
+        picker.host.willMove(toParent: nil)
+        picker.view.removeFromSuperview()
+        picker.host.removeFromParent()
+        self.picker = nil
     }
 
     func removeAll() {
         addButton.removeFromSuperview()
         chips.forEach { $0.removeFromSuperview() }
-        picker?.removeFromSuperview()
         chips = []
-        picker = nil
-        shownPicker = nil
+        removePicker()
     }
 
     /// Lays the reactions out for a message whose text starts at `textTop` and whose entry ends
@@ -862,9 +961,8 @@ final class ReviewMessageReactions {
             bottom = top + flow.size.height
         }
         if let picker {
-            let size = picker.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-            picker.frame = CGRect(x: x, y: bottom + 6, width: min(size.width, width), height: size.height)
-            bottom = picker.frame.maxY
+            let size = picker.place(at: CGPoint(x: x, y: bottom + 6), maxWidth: width)
+            bottom += 6 + size.height + ReviewQuickReactions.shadowRoom
         }
         return bottom
     }
@@ -897,9 +995,10 @@ final class PaddedLabel: UILabel {
 /// text); each reply the same way (the team's with its member's initials, name and the Team
 /// label); each message's reactions as pin mode's other threads show them (none given: the
 /// smiley at the end of the text's first line; else the chips, then the smiley, under the text;
-/// the picker of five under them); the Reply field with its send button. No upvote. UIKit, laid
-/// out by hand: the card is small, and SwiftUI's generic views would cost the host app several
-/// times its size.
+/// the smiley's bar under them: pin mode's quick reactions, whose + opens the full emoji picker);
+/// the Reply field with its send button. No upvote. UIKit, laid out by hand: the card is small,
+/// and SwiftUI's generic views would cost the host app several times its size (the bar and the
+/// picker are pin mode's own SwiftUI views, shared, in one `AnyView` host).
 final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate {
     let model: ReviewPinThreadModel
     private let theme: PintivTheme
@@ -914,7 +1013,7 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
     private let divider = UIView()
     private var entries: [ReviewPinEntryView] = []
     /// Each entry's reactions, in the same order.
-    private var entryReactions: [ReviewMessageReactions] = []
+    private(set) var entryReactions: [ReviewMessageReactions] = []
     private var shownReplyIds: [String] = []
     private let field = UIView()
     let textField = UITextField()
@@ -922,6 +1021,8 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
     private let spinner = UIActivityIndicatorView(style: .medium)
     let retryButton = UIButton(type: .custom)
     private var lastHeight: CGFloat = 0
+    /// The full emoji picker, while it's shown (the bar's +).
+    private(set) weak var fullPicker: ReviewHostingController?
 
     static let cornerRadius: CGFloat = 16
     private static let entryInsets = UIEdgeInsets(top: 12, left: 14, bottom: 4, right: 46)
@@ -1072,10 +1173,16 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         }
         for reactions in entryReactions {
             let target = reactions.target
-            reactions.update(shown: model.canReact ? model.shownReactions(target) : [], all: model.reactions(target),
-                             pickerOpen: model.pickerFor == target, in: scroll, theme: theme) { [weak self] key in
-                self?.model.toggleReaction(target, key: key)
-            }
+            let open = model.pickerFor == target
+            reactions.update(shown: model.canReact ? model.shownReactions(target) : [],
+                             quick: open ? model.quickReactions(target) : [], pickerOpen: open, in: scroll,
+                             parent: self, theme: theme,
+                             toggle: { [weak self] key in self?.model.toggleReaction(target, key: key) },
+                             more: { [weak self] in self?.openFullPicker(target) },
+                             close: { [weak self] in
+                                 guard let self, self.model.pickerFor == target else { return }
+                                 self.model.pickerFor = nil
+                             })
         }
         if textField.text != model.replyText { textField.text = model.replyText }
         let sending = model.replyState == .sending
@@ -1093,6 +1200,71 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         retryButton.isHidden = model.replyState != .failed
         view.setNeedsLayout()
         view.layoutIfNeeded()
+    }
+
+    // MARK: The full emoji picker
+
+    /// The bar's +: the full emoji picker for `target`'s message (pin mode's own: search,
+    /// Frequently used, every emoji by group, the skin tone, light and dark), in a sheet that
+    /// swipes down to close. A pick reacts with it (or takes it back) and closes the sheet.
+    func openFullPicker(_ target: ReactionTarget) {
+        guard model.canReact, fullPicker == nil else { return }
+        // Over pin mode's overlay, as its other sheets; never over another sheet.
+        let presenter = parent ?? self
+        guard presenter.presentedViewController == nil else {
+            model.pickerFor = nil
+            return
+        }
+        let sheet = ReviewHostingController(rootView: AnyView(EmojiPickerSheet(
+            reacted: model.reacted(target), theme: theme,
+            onPick: { [weak self] key, from in PintivFailSafe.run(.pins) { self?.fullPickerPicked(target, key: key, from: from) } },
+            onClose: { [weak self] in PintivFailSafe.run(.pins) { self?.dismissFullPicker() } })))
+        sheet.onEscape = { [weak self] in self?.dismissFullPicker() }
+        sheet.view.backgroundColor = theme.surface
+        sheet.view.accessibilityIdentifier = "pintiv.reviewThread.emojiPicker"
+        sheet.modalPresentationStyle = .pageSheet
+        if let controller = sheet.sheetPresentationController {
+            controller.detents = [.medium(), .large()]
+            // iOS 15: the sheet draws the design's grabber itself.
+            if #available(iOS 16.0, *) { controller.prefersGrabberVisible = true }
+        }
+        fullPicker = sheet
+        model.fullPickerOpened(for: target)
+        presenter.present(sheet, animated: !UIAccessibility.isReduceMotionEnabled)
+    }
+
+    /// A pick in the full picker: the sheet closes and the reaction flips (`from`: the picker's
+    /// grid, Frequently used or search).
+    func fullPickerPicked(_ target: ReactionTarget, key: PinReactionKey, from: ReactionFrom) {
+        dismissFullPicker()
+        model.toggleReaction(target, key: key, from: from)
+    }
+
+    /// Closes the full picker, if it's shown. One still coming up closes once it's up (UIKit drops
+    /// a dismissal asked for during the presentation).
+    func dismissFullPicker(animated: Bool = true) {
+        guard let sheet = fullPicker else { return }
+        fullPicker = nil
+        Self.dismiss(sheet, animated: animated && !UIAccessibility.isReduceMotionEnabled)
+    }
+
+    private static func dismiss(_ sheet: UIViewController, animated: Bool) {
+        if sheet.isBeingPresented, let coordinator = sheet.transitionCoordinator {
+            coordinator.animate(alongsideTransition: nil) { [weak sheet] _ in
+                PintivFailSafe.run(.pins) {
+                    guard let sheet, sheet.presentingViewController != nil, !sheet.isBeingDismissed else { return }
+                    sheet.dismiss(animated: animated)
+                }
+            }
+        } else if sheet.presentingViewController != nil, !sheet.isBeingDismissed {
+            sheet.dismiss(animated: animated)
+        }
+    }
+
+    override func willMove(toParent parent: UIViewController?) {
+        super.willMove(toParent: parent)
+        // The thread closed (or pin mode ended): its picker goes with it.
+        if parent == nil { PintivFailSafe.run(.pins) { dismissFullPicker(animated: false) } }
     }
 
     /// A reply's avatar letters: the team member's initials on the team's reply ("AK", or "T"),

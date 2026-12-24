@@ -130,6 +130,57 @@ enum PintivBranding {
     }
 }
 
+/// The pin visibility rule (WCAG 2.2, 1.4.11 non-text contrast), for every pin and pin-colored mark
+/// pintiv draws over the app's screen: when the pin's color has under 3:1 contrast with white (WCAG
+/// relative luminance, compared unrounded; exactly 3:1 stays white), everything otherwise drawn in
+/// white on it (its border or ring, the hole in the dropped pin, the text and icons on it) becomes
+/// the dark ink #040838. The pin's color and its edge are then always opposites, so one of them
+/// stands out on any screen: white, light, dark or a busy photo. The soft shadow under a pin is
+/// unchanged. Pure math: the same on iOS, Android and the web.
+enum PinEdge {
+    /// The dark ink that replaces white on a light pin (pintiv's navy, the pins' shadow color).
+    static let ink: UInt32 = 0x040838
+    static let inkColor = PintivTheme.rgb(ink)
+    /// The least contrast with white that keeps a pin's edge white.
+    static let minimumContrast: CGFloat = 3
+
+    /// Whether white drawn on `fill` would vanish on a white screen (under 3:1 with white).
+    static func needsDarkEdge(_ fill: PintivBranding.RGB) -> Bool {
+        needsDarkEdge(contrastWithWhite: StatusChipContrast.contrast(.white, fill))
+    }
+
+    /// The decision itself: strictly under 3:1, so exactly 3:1 keeps white.
+    static func needsDarkEdge(contrastWithWhite contrast: CGFloat) -> Bool {
+        contrast < minimumContrast
+    }
+
+    /// The edge color of a pin in `fill`, resolved: the ink on a light color, else white.
+    static func edge(_ fill: PintivBranding.RGB) -> UIColor {
+        needsDarkEdge(fill) ? inkColor : .white
+    }
+
+    /// The edge color for a pin in `fill`, which may be a dynamic color (a light and a dark accent):
+    /// each appearance's edge follows that appearance's color. Layers take it resolved.
+    static func color(on fill: UIColor) -> UIColor {
+        UIColor { traits in edge(PintivBranding.RGB(fill, traits: traits)) }
+    }
+
+    /// A pin drawn white with a ring in the accent (someone else's pin, not open) is the rule turned
+    /// around: its disc is the edge color, so a light accent gives a dark disc, its ring and number
+    /// the accent.
+    static func plainDisc(_ theme: PintivTheme) -> UIColor { color(on: theme.primary) }
+
+    /// The number on that disc: on the ink (a light accent), the accent itself (over 4.5:1 there);
+    /// on white, the accent made readable on white, as before.
+    static func numberOnPlainDisc(_ theme: PintivTheme) -> UIColor {
+        let primary = theme.primary, onWhite = theme.pinNumberOnWhite
+        return UIColor { traits in
+            let fill = PintivBranding.RGB(primary, traits: traits)
+            return needsDarkEdge(fill) ? fill.uiColor : onWhite.resolvedColor(with: traits)
+        }
+    }
+}
+
 extension UIWindow {
     /// pintiv's own windows take the branding's style (`.unspecified` follows the app, as
     /// before) and its accent as their tint (system alerts, menus and text cursors in them). The

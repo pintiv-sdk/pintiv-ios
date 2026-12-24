@@ -73,6 +73,10 @@ enum SandboxSamples {
                       extra: .teamReply),
     ]
 
+    /// The team's avatar (sample 3's reply and the sample reply on the person's own feedback): the
+    /// app's initial in white on the design's green, in either appearance, as Android draws it.
+    static let teamAvatar: UInt32 = 0x2F6B5A
+
     /// Sample 3's team reply: when, and what it says.
     static let teamReplyWhen = "6 days ago"
     static let teamReplyText = "Thanks for asking! It’s in Settings, under Account."
@@ -135,6 +139,20 @@ enum SandboxSamples {
     /// The team avatar's letter: the name's first character, uppercased.
     static func initial(of name: String) -> String {
         name.first.map { String($0).uppercased() } ?? String(PinsStrings.teamBadge.prefix(1))
+    }
+
+    /// Where the person's own pin is drawn around its tip, with room to spare: 26 pt each side,
+    /// 56 pt above and 10 pt below (Android's box). A sample pin there steps aside while the
+    /// comment is written, so it never covers the person's pin. Pure math.
+    static func ownPinBox(tip: CGPoint) -> CGRect {
+        CGRect(x: tip.x - 26, y: tip.y - 56, width: 52, height: 66)
+    }
+
+    /// Whether a sample pin drawn in `pinFrame` (its disc and tag) steps aside for the person's own
+    /// pin with its tip at `ownTip` (nil: none, or no comment being written). Pure math.
+    static func stepsAside(pinFrame: CGRect, ownTip: CGPoint?) -> Bool {
+        guard let ownTip, ownTip.x.isFinite, ownTip.y.isFinite else { return false }
+        return pinFrame.intersects(ownPinBox(tip: ownTip))
     }
 
     /// The comment as the card shows it: trimmed, at most `maxCommentCharacters` characters.
@@ -260,15 +278,17 @@ final class SamplePinView: UIControl {
     }
 
     private func applyState() {
-        circle.backgroundColor = isOpen ? theme.primary : .white
+        // The pin visibility rule (`PinEdge`): the open pin's ring and number in the accent's edge
+        // color; a closed one's disc in it, its ring and number the accent.
+        circle.backgroundColor = isOpen ? theme.primary : PinEdge.plainDisc(theme)
         circle.layer.borderWidth = isOpen ? 1.8 : 1.5
-        number.textColor = isOpen ? theme.onPrimary : theme.pinNumberOnWhite
+        number.textColor = isOpen ? PinEdge.color(on: theme.primary) : PinEdge.numberOnPlainDisc(theme)
         applyRingColor()
         accessibilityTraits = sampleButtonTraits(selected: isOpen)
     }
 
     private func applyRingColor() {
-        let ring = isOpen ? UIColor.white : theme.primary
+        let ring = isOpen ? PinEdge.color(on: theme.primary) : theme.primary
         circle.layer.borderColor = ring.resolvedColor(with: traitCollection).cgColor
     }
 
@@ -801,8 +821,8 @@ final class SampleThreadCardView: UIView {
 
     @_optimize(size)
     private func teamRow(name: String, isSampleReply: Bool, when: String?, text: String) -> UIView {
-        let column = messageColumn(initial: SandboxSamples.initial(of: name), background: theme.primary,
-                                   letter: theme.onPrimary, name: name, chip: isSampleReply, when: when, text: text,
+        let column = messageColumn(initial: SandboxSamples.initial(of: name),
+                                   background: PintivTheme.rgb(SandboxSamples.teamAvatar), letter: .white, name: name, chip: isSampleReply, when: when, text: text,
                                    lines: 0, isComment: false, below: nil)
         let box = Self.padded(column, Self.messageInsets)
         box.isAccessibilityElement = true
@@ -921,6 +941,12 @@ final class SandboxSamplesController: NSObject {
     private(set) var isTornDown = false
     private var isSuppressed = false
     private var isSteppedAside = false
+    /// A comment is being written (the dock is up, or its pin waits to drop again).
+    private(set) var isComposing = false
+    /// The person's own pin's tip while a comment is written, in the overlay (nil: none).
+    private var ownTip: CGPoint?
+    /// The controls' fade now (0 while a finger is down on the screenshot).
+    private var controlsAlpha: CGFloat = 1
     /// The app's tab bar's top, as a distance from the window's bottom (nil: no tab bar), read
     /// once at start.
     private var tabBarInset: CGFloat?
@@ -1001,9 +1027,7 @@ final class SandboxSamplesController: NSObject {
         lastBounds = bounds
         lastTopLimit = topLimit
         layer.frame = bounds
-        for (view, position) in zip(pinViews, SandboxSamples.positions) {
-            view.place(at: point(position))
-        }
+        placePins()
         // Centered across the screen, just above the app's tab bar (or the safe area's bottom), and
         // above the bottom chrome.
         let size = label.sizeThatFits(CGSize(width: max(0, safe.width - 32), height: .greatestFiniteMagnitude))
@@ -1021,10 +1045,25 @@ final class SandboxSamplesController: NSObject {
     func follow(point: @escaping (CGPoint) -> CGPoint) {
         guard !isTornDown else { return }
         self.point = point
+        placePins()
+        if cardPopover != nil { layoutCard(remeasure: false) }
+    }
+
+    /// The pins on their points; while a comment is written, one over the person's own pin steps
+    /// aside (hides) until the pin moves off it.
+    private func placePins() {
+        let tip = isComposing ? ownTip : nil
         for (view, position) in zip(pinViews, SandboxSamples.positions) {
             view.place(at: point(position))
+            view.isHidden = SandboxSamples.stepsAside(pinFrame: view.visibleFrame, ownTip: tip)
         }
-        if cardPopover != nil { layoutCard(remeasure: false) }
+    }
+
+    /// The person's own pin moved (or went: nil), in the overlay's coordinates.
+    func ownPinMoved(tip: CGPoint?) {
+        guard !isTornDown, tip != ownTip else { return }
+        ownTip = tip
+        placePins()
     }
 
     /// The card again, as the last layout had it (its content grew).
@@ -1106,13 +1145,35 @@ final class SandboxSamplesController: NSObject {
 
     // MARK: Visibility
 
-    /// Hidden while the person's own pin and the composer are up (as the other pins are).
+    /// Hidden while pin mode isn't on the screenshot (text-only).
     func setSuppressed(_ suppressed: Bool) {
         guard suppressed != isSuppressed else { return }
         isSuppressed = suppressed
-        // A new comment is being written: the open card goes (the reply waits for nobody).
         if suppressed { closeCard() }
         applyVisibility()
+    }
+
+    /// A comment is being written (the dock is up, or its pin waits to drop again): the sample pins
+    /// stay where they are, as the design draws them, but take no taps (a tap moves the person's
+    /// pin) and VoiceOver skips them; the label goes behind the comment field, an open card closes
+    /// (the reply waits for nobody), and a sample pin over the person's own pin steps aside. As
+    /// Android's `setComposing`.
+    func setComposing(_ composing: Bool) {
+        guard !isTornDown, composing != isComposing else { return }
+        isComposing = composing
+        if composing { closeCard() }
+        for view in pinViews {
+            view.isUserInteractionEnabled = !composing
+            view.isAccessibilityElement = !composing
+            // Not their number or tag either.
+            view.accessibilityElementsHidden = composing
+            // A fade from a finger down while writing never stays on the pins, nor one from before
+            // on the label.
+            view.alpha = 1
+        }
+        label.alpha = composing ? 1 : controlsAlpha
+        applyVisibility()
+        placePins()
     }
 
     /// Stepped aside while the drawing tools are open.
@@ -1123,21 +1184,28 @@ final class SandboxSamplesController: NSObject {
         applyVisibility()
     }
 
-    /// The controls' fade while a finger is down on the screenshot (the pins stay; the label fades).
+    /// The controls' fade while a finger is down on the screenshot: the label; while a comment is
+    /// written, the sample pins instead (the person is dragging their own pin), as Android fades them.
     func setControlsAlpha(_ alpha: CGFloat) {
-        label.alpha = alpha
+        controlsAlpha = alpha
+        if isComposing {
+            pinViews.forEach { $0.alpha = alpha }
+        } else {
+            label.alpha = alpha
+        }
     }
 
     private func applyVisibility() {
         let hidden = isSuppressed || isSteppedAside
         layer.isHidden = hidden
+        label.isHidden = isComposing
     }
 
     // MARK: Taps
 
     @objc private func pinTapped(_ sender: SamplePinView) {
         PintivFailSafe.run(.pins) {
-            guard !isTornDown else { return }
+            guard !isTornDown, !isComposing else { return }
             if openCard == .sample(sender.sample.number) {
                 closeCard()
             } else {

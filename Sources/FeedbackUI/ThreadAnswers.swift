@@ -64,7 +64,7 @@ enum QuickReactions {
 }
 
 /// One message's reactions by emoji: the five, and any other emoji in the order first seen. At
-/// most `maxKeys` (the picker's whole list, the answers' 21 and a margin).
+/// most `maxKeys` (the picker's whole list, the answers' 20 and a margin).
 struct ReactionTally: Equatable {
     static let maxKeys = 256
 
@@ -72,8 +72,8 @@ struct ReactionTally: Equatable {
     /// The other emoji (not the five), in the order first seen.
     private(set) var others: [PinReactionKey] = []
 
-    init(_ reactions: [PinReaction] = [], skipping skipped: PinReactionKey? = nil) {
-        for reaction in reactions where reaction.key != skipped {
+    init(_ reactions: [PinReaction] = []) {
+        for reaction in reactions {
             self[reaction.key] = PinReaction(key: reaction.key, count: max(0, reaction.count), reacted: reaction.reacted)
         }
     }
@@ -103,8 +103,9 @@ struct ReactionTally: Equatable {
         PinReactionKey.allCases.map { byKey[$0] ?? PinReaction(key: $0) } + others.compactMap { byKey[$0] }
     }
 
-    /// The emoji given (a count above 0), `skipping` one (the feedback's 👍, the upvote).
-    func givenCount(skipping skipped: PinReactionKey? = nil) -> Int {
-        byKey.values.filter { $0.count > 0 && $0.key != skipped }.count
+    /// The emoji given (a count above 0), 👍 among them (an ordinary reaction on the feedback
+    /// too).
+    func givenCount() -> Int {
+        byKey.values.filter { $0.count > 0 }.count
     }
 }

@@ -213,11 +213,13 @@ final class MyFeedbackModel: ObservableObject {
     /// it can never reach the server first and take the "New" marks away.
     func open(_ item: MyFeedbackItem) {
         guard !dropIfProjectChanged(), !isClosed, thread == nil else { return }
+        // Its date and upvotes from the list, so the thread's header and box are whole from the first frame.
         let summary = PinSummary(id: item.id, number: 0, x: 0, y: 0, statusId: item.statusId,
+                                 upvotes: max(0, item.upvotes),
                                  replies: max(item.teamReplyCount, item.teamReplies.count), mine: true,
-                                 preview: item.preview)
+                                 preview: item.preview, createdAt: item.createdAt)
         let model = PinThreadModel(pin: summary, statuses: setup.statuses, client: pins)
-        // The upvote box (or 👍 in the picker) counts as in pin mode's thread.
+        // The upvote box counts as in pin mode's thread (👍 in the reactions is an ordinary reaction).
         model.onUpvoteToggled = { on, from in PinsEventLog.emit(on ? .upvoted(from: from) : .unupvoted(from: from)) }
         thread = model
         let id = item.id

@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.7.0"
+    package static let version = "0.8.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -296,13 +296,21 @@ package enum APIRequests {
     /// For App Review it also names the build: `X-Pintiv-Build` (the kind of build) and, when
     /// the app's are valid, `X-Pintiv-App-Version` and `X-Pintiv-App-Build`; the server answers
     /// `reviewBuild.capture` true only for a tester build named in full.
+    ///
+    /// `ifNoneMatch`: the `ETag` the copy in use came with: the API may answer `304` when nothing
+    /// changed.
     package static func config(_ credentials: RequestCredentials, report: InstallReport = .current,
-                               placement: ConfigPlacement? = nil, app: AppBuild? = .current) -> APIRequest {
+                               placement: ConfigPlacement? = nil, app: AppBuild? = .current,
+                               ifNoneMatch: String? = nil) -> APIRequest {
         var headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
+        if let ifNoneMatch { headers["If-None-Match"] = ifNoneMatch }
         headers[BuildKind.headerName] = credentials.build.rawValue
         headers.merge(appBuildHeaders(app)) { base, _ in base }
         if let placement { headers.merge(placement.headers) { base, _ in base } }
         if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
+        // The end-user session, when the caller passed one (the check for "Is this fixed for
+        // you?" does, so the server finds the asks of a person signed in to pintiv).
+        if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
         return APIRequest(operationId: "getSdkConfig", method: .get, path: "/v1/sdk/config",
                           headers: headers, body: nil, base: credentials.base)
     }
@@ -477,8 +485,9 @@ package enum APIRequests {
 
     /// `GET /v1/sdk/pins` (nil for an empty screen name: the route needs one; nil too when the
     /// caller filtered on versions or statuses and every value was dropped, because leaving the
-    /// parameter out would ask for all of them instead).
-    package static func pins(_ credentials: RequestCredentials, query: PinsQuery) -> APIRequest? {
+    /// parameter out would ask for all of them instead). `since` is `now` minus the "When" window,
+    /// as a date-time; all time leaves it out.
+    package static func pins(_ credentials: RequestCredentials, query: PinsQuery, now: Date = Date()) -> APIRequest? {
         let screen = DeviceInfo.prefix(query.screen, scalars: SubmissionBuilder.maxScreenIdLength)
         guard !screen.isEmpty else { return nil }
         let versions = joinedFilter(query.versions)
@@ -489,7 +498,7 @@ package enum APIRequests {
         var items = [APIRequest.QueryItem(name: "screen", value: screen)]
         items.append(.init(name: "scope", value: query.scope.rawValue))
         if let versions { items.append(.init(name: "versions", value: versions)) }
-        items.append(.init(name: "since", value: query.since.rawValue))
+        if let since = query.since.parameter(now: now) { items.append(.init(name: "since", value: since)) }
         if let statuses { items.append(.init(name: "status", value: statuses)) }
         let allTypes: [FeedbackType] = [.idea, .problem]
         let types = allTypes.filter(query.types.contains).map(\.rawValue)

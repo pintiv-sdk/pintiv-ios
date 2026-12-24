@@ -10,8 +10,8 @@ enum PintivStrings {
     static let noScreenshot = "No screenshot"
     static let noScreenshotHint = "Continues without a screenshot."
     static let pill = "Tap anywhere to leave feedback"
-    /// The pill while the pin waits to drop again (the dock was swiped down).
-    static let redropPill = "Tap where it's wrong. Your text is kept."
+    /// The pill while the pin waits to drop again (after the sheet's ×, its grabber or a swipe down).
+    static let redropPill = "Your comment is kept. Tap where to pin it."
     static let canvasLabel = "Screenshot of this screen"
     static let canvasHintNoPin = "Double-tap to place a pin in the center. Pinch to zoom."
     static let canvasHintPinned = "Swipe up or down for actions that move the pin."
@@ -97,7 +97,8 @@ enum PintivStrings {
 
     // Offline.
     static let savedOffline = "Saved on your device. We'll send it when you're back online."
-    /// Online, but the server couldn't take it now (`429`, `5xx`): saved, and it tries again.
+    /// Online, but the server couldn't take an answer to "Is this fixed for you?" now (`429`,
+    /// `5xx`): saved, and it tries again. Reports sent while online never show it.
     static let savedRetryLater = "Saved. Sends in a little while."
     /// "2 saved reports sent", "1 saved report sent".
     static func savedReportsSent(_ count: Int) -> String {

@@ -65,6 +65,13 @@ final class TourTipView: UIView {
     /// The theme's accent (the anchored tip's spotlight outline).
     var accent: UIColor { theme.primary }
 
+    /// A fresh config's Branding while the tip shows.
+    func apply(theme: PintivTheme) {
+        self.theme = theme
+        applyStyle()
+        setNeedsLayout()
+    }
+
 
     init(tip: TourTip, message: String, secondLine: String? = nil, button title: String, theme: PintivTheme) {
         self.tip = tip
@@ -396,6 +403,22 @@ final class TourWindowPresenter: TourPresenting {
         return true
     }
 
+    func restyle(theme: PintivTheme, animated: Bool) {
+        guard let window, let controller else { return }
+        let change = {
+            controller.tipView.apply(theme: theme)
+            controller.scrim.outlineColor = theme.primary
+            window.applyPintivAppearance(theme)
+        }
+        guard animated, !UIAccessibility.isReduceMotionEnabled else {
+            change()
+            return
+        }
+        UIView.transition(with: controller.view, duration: LiveConfig.crossfade,
+                          options: [.transitionCrossDissolve, .allowUserInteraction, .beginFromCurrentState],
+                          animations: { PintivFailSafe.run(.other) { change() } })
+    }
+
     func retarget(_ spotlight: TourSpotlight) {
         controller?.retarget(spotlight)
     }
@@ -419,6 +442,10 @@ final class TourScrimView: UIView {
 
     private let dim = CAShapeLayer()
     private let outline = CAShapeLayer()
+    /// A 1 pt line in the accent's edge color (white, or the dark ink on a light accent: `PinEdge`)
+    /// just inside the outline, so the outline shows around a white element too.
+    private let edgeLine = CAShapeLayer()
+    static let edgeLineWidth: CGFloat = 1
     /// The cut-out, in the view's coordinates (nil: the whole screen is dimmed).
     var cutout: CGRect? { didSet { setNeedsLayout() } }
     var cornerRadius: CGFloat = TourSpotlight.defaultCornerRadius { didSet { setNeedsLayout() } }
@@ -441,6 +468,10 @@ final class TourScrimView: UIView {
         outline.strokeColor = outlineColor.resolvedColor(with: traitCollection).cgColor
         outline.lineWidth = Self.outlineWidth
         layer.addSublayer(outline)
+        edgeLine.fillColor = UIColor.clear.cgColor
+        edgeLine.lineWidth = Self.edgeLineWidth
+        layer.addSublayer(edgeLine)
+        applyOutlineColor()
     }
 
     @available(*, unavailable)
@@ -472,8 +503,13 @@ final class TourScrimView: UIView {
     }
 
     private func applyOutlineColor() {
-        outline.strokeColor = outlineColor.resolvedColor(with: traitCollection).cgColor
+        let resolved = outlineColor.resolvedColor(with: traitCollection)
+        outline.strokeColor = resolved.cgColor
+        edgeLine.strokeColor = PinEdge.edge(PintivBranding.RGB(resolved, traits: traitCollection)).cgColor
     }
+
+    /// The outline's and its edge line's colors as drawn, for tests.
+    var drawnOutlineColors: (outline: CGColor?, edge: CGColor?) { (outline.strokeColor, edgeLine.strokeColor) }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
@@ -486,6 +522,7 @@ final class TourScrimView: UIView {
         CATransaction.setDisableActions(true)
         dim.frame = bounds
         outline.frame = bounds
+        edgeLine.frame = bounds
         let path = UIBezierPath(rect: bounds)
         // A full-width anchor (a plain table cell): its outline stays on screen, 2 pt in.
         let visible = cutout.map { TourScrimView.visibleCutout($0, in: bounds) }
@@ -493,8 +530,13 @@ final class TourScrimView: UIView {
             path.append(Self.cutoutPath(cutout, cornerRadius: cornerRadius))
             let half = Self.outlineWidth / 2
             outline.path = Self.cutoutPath(cutout.insetBy(dx: -half, dy: -half), cornerRadius: cornerRadius + half).cgPath
+            let inner = Self.edgeLineWidth / 2
+            edgeLine.path = cutout.width > 2 * Self.edgeLineWidth && cutout.height > 2 * Self.edgeLineWidth
+                ? Self.cutoutPath(cutout.insetBy(dx: inner, dy: inner), cornerRadius: max(0, cornerRadius - inner)).cgPath
+                : nil
         } else {
             outline.path = nil
+            edgeLine.path = nil
         }
         dim.path = path.cgPath
         CATransaction.commit()

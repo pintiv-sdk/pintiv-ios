@@ -18,7 +18,14 @@ final class FloatingButtonController {
     static func shouldShow(_ settings: PintivStore.Settings, sessionOpen: Bool) -> Bool {
         settings.showsFloatingButton && settings.isEnabled && !settings.isCurrentScreenExcluded && !sessionOpen
             && !PintivFailSafe.isTripped
-            && !NetworkBridge.network.isRemotelyDisabled && !EntryCoordinator.shared.isActive
+            && !isRemotelyDisabled && !EntryCoordinator.shared.isActive
+    }
+
+    /// Whether the config in use turned feedback off: the network's in use (the debug stub's
+    /// when it's on). Memory only.
+    static var isRemotelyDisabled: Bool {
+        if let features = FeedbackSession.shared.servicesProvider().features { return features.isRemotelyDisabled }
+        return NetworkBridge.network.isRemotelyDisabled
     }
 
     var isVisible: Bool { window.map { !$0.isHidden } ?? false }
@@ -36,16 +43,42 @@ final class FloatingButtonController {
         }
         if show, window == nil { install() }
         window?.isHidden = !show
+        // Shown (with the last theme kept): the first time in a process, the config is asked for,
+        // so a change made in the dashboard since shows at once.
+        if show, window != nil { LiveConfig.shared.floatingButtonShown() }
     }
 
-    /// The app's theme with the cached config's branding (before the first open in a launch, the
-    /// one kept from the last config): called when `Pintiv.theme` is set and on each open, so the button takes
-    /// a new Branding on the next open.
-    func applyTheme() {
+    /// The app's theme with the cached config's branding (before the first config in a launch,
+    /// the one kept from the last): called when `Pintiv.theme` is set, on each open, and for each
+    /// fetched config that changes what shows (`animated`: a 0.2 s crossfade, none with Reduce
+    /// Motion).
+    func applyTheme(animated: Bool = false) {
         guard let window, let controller = window.rootViewController as? FloatingButtonViewController else { return }
         let theme = PintivBranding.current()
-        controller.apply(theme: theme)
+        controller.apply(theme: theme, animated: animated && LiveConfig.animates && !window.isHidden)
         window.applyPintivAppearance(theme)
+    }
+
+    /// A fetched config changed what shows: the button takes its Branding now, and shows or hides
+    /// as its off switch says.
+    func freshConfig(animated: Bool) {
+        applyTheme(animated: animated)
+        let show = Self.shouldShow(PintivStore.shared.snapshot, sessionOpen: FeedbackSession.shared.isOpen)
+        if show != isVisible { refresh() }
+    }
+
+    /// Unit tests: the button's window without a scene (`install` needs one).
+    func installForTests() {
+        tearDown()
+        let window = PintivPassThroughWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let controller = FloatingButtonViewController(theme: PintivBranding.current())
+        window.rootViewController = controller
+        controller.loadViewIfNeeded()
+        self.window = window
+    }
+
+    func tearDownForTests() {
+        tearDown()
     }
 
     private func install() {
@@ -126,7 +159,7 @@ class FloatingButtonViewController: UIViewController {
     let button = FloatingFeedbackButton(type: .custom)
     /// The wide shadow behind the button's fill (the button's own layer carries the tight one).
     private let ambientShadow = CALayer()
-    /// The white pin mark.
+    /// The pin mark, in the accent's edge color (white, or the dark ink on a light accent).
     private let mark = CAShapeLayer()
     private(set) var theme: PintivTheme
     /// The button's center as a fraction of the safe area, so it keeps its edge across rotation.
@@ -173,7 +206,9 @@ class FloatingButtonViewController: UIViewController {
         ambientShadow.shadowOffset = CGSize(width: 0, height: 4)
         ambientShadow.shadowPath = shadowPath
         button.layer.insertSublayer(ambientShadow, at: 0)
-        // The pin mark, white with the bubble cut out (so the fill shows through).
+        // The ring, drawn inside the button's edge (the button stays 56 pt, ring included).
+        button.layer.borderWidth = FloatingButtonGeometry.ringWidth
+        // The pin mark, in the edge color with the bubble cut out (so the fill shows through).
         let markSize = FloatingButtonGeometry.markSize
         let markRect = CGRect(x: (size - markSize.width) / 2, y: (size - markSize.height) / 2,
                               width: markSize.width, height: markSize.height)
@@ -196,20 +231,41 @@ class FloatingButtonViewController: UIViewController {
         apply(theme: theme)
     }
 
-    func apply(theme: PintivTheme) {
+    /// `animated`: the old look crossfades into the new one in 0.2 s (a fresh config's Branding).
+    func apply(theme: PintivTheme, animated: Bool = false) {
         self.theme = theme
         guard isViewLoaded else { return }
-        button.backgroundColor = theme.primary
-        button.tintColor = theme.onPrimary
-        applyLayerColors()
+        let change = { [self] in
+            button.backgroundColor = theme.primary
+            button.tintColor = PinEdge.color(on: theme.primary)
+            applyLayerColors()
+        }
+        guard animated else {
+            change()
+            return
+        }
+        UIView.transition(with: button, duration: LiveConfig.crossfade,
+                          options: [.transitionCrossDissolve, .allowUserInteraction, .beginFromCurrentState],
+                          animations: { PintivFailSafe.run(.button) { change() } })
     }
 
     /// The layers' colors, resolved for the current appearance (layers don't follow dynamic colors).
+    /// The pin visibility rule (`PinEdge`): the mark and a 2 pt ring are the accent's edge color in
+    /// every accent, pintiv's blue included, so a light button keeps a dark edge on a white screen
+    /// and a near-black one a white edge on a dark screen.
     private func applyLayerColors() {
-        let traits = button.traitCollection
-        ambientShadow.backgroundColor = theme.primary.resolvedColor(with: traits).cgColor
-        mark.fillColor = theme.onPrimary.resolvedColor(with: traits).cgColor
+        // The controller's traits: current when its trait change arrives, before the button's own
+        // have caught up (they update with the next layout).
+        let traits = traitCollection
+        let fill = theme.primary.resolvedColor(with: traits)
+        let edge = PinEdge.edge(PintivBranding.RGB(fill, traits: traits)).cgColor
+        ambientShadow.backgroundColor = fill.cgColor
+        mark.fillColor = edge
+        button.layer.borderColor = edge
     }
+
+    /// The mark's and the ring's colors as drawn, for tests.
+    var edgeColors: (mark: CGColor?, ring: CGColor?) { (mark.fillColor, button.layer.borderColor) }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)

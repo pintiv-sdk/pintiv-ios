@@ -2,9 +2,11 @@ import FeedbackNetwork
 import SwiftUI
 import UIKit
 
-// Commenting with no comment sheet. A tap drops the pin and the keyboard
-// opens with the dock on top of it: the switches (Screenshot, Images, Draw, Updates, ⋯), any image
-// thumbnails, then the one-line field with Send inside. After Send, the keyboard drops, the pin
+// Commenting in the comment sheet. A tap drops the pin and the keyboard opens
+// with the sheet on top of it, rounded at the top and reaching behind the keyboard: the grabber, the
+// field, any image thumbnails, then the round buttons (Screenshot, Images, Draw, Updates; × and
+// Send on the right). × closes the sheet and keeps the comment; pin mode stays on and the next tap
+// drops the pin again. After Send, the keyboard drops, the pin
 // becomes the person's own, a toast says "Sent" with Undo for 5 seconds (the upload waits until
 // then), and a bottom bar keeps pin mode on.
 
@@ -15,9 +17,7 @@ enum DockStrings {
     static let sendDisabledHint = "Write a comment first."
     static let screenshot = "Screenshot"
     static let screenshotHint = "Shows what's sent with your comment."
-    static let screenshotOff = "No screenshot"
     static let images = "Images"
-    static func images(_ count: Int, of limit: Int) -> String { "Images \(count)/\(limit)" }
     static let imagesHint = "Adds up to 3 images from your photos."
     static func imagesValue(_ count: Int, of limit: Int) -> String { "\(count) of \(limit)" }
     static let imagesLimit = "Up to 3 images."
@@ -26,12 +26,13 @@ enum DockStrings {
     /// The grab handle on top of the dock (and its VoiceOver action): the dock goes down, the pin
     /// lifts and the next tap drops it again.
     static let handle = "Close the comment, keep the text"
-    static let handleHint = "Tap where it's wrong to drop the pin again."
+    static let handleHint = "Tap where to pin it again."
+    /// The sheet's ×: the sheet and the keyboard go down, pin mode stays on and the comment is kept.
+    static let close = "Close the comment"
+    static let closeHint = "Your comment is kept."
     static let updates = "Updates"
     static let updatesOnHint = "You'll hear back when the team replies."
     static let updatesOffHint = "Sign in to hear back when the team replies."
-    /// The switch's title while the app's identity covers the person and updates are on.
-    static let updatesOnByApp = "Updates ✓"
     static let updatesByAppHint = "Shows where updates go."
     static let updatesByAppOffHint = "Turns updates back on."
     static let on = "On"
@@ -46,7 +47,8 @@ enum DockStrings {
     static let updatesOffAnnouncement = "Updates off for this feedback."
     static let selected = "Selected"
     static let sent = "Sent"
-    /// After Send in pin mode, which stays on.
+    /// After Send while online, from the moment of Send (pin mode stays on; text only carries it in
+    /// a window of its own); the upload runs out of sight.
     static let sentTapAgain = "Sent. Tap anywhere for another."
     static let savedOffline = "Saved on your device. We'll send it when you're back online."
     static let undo = "Undo"
@@ -58,30 +60,183 @@ enum DockStrings {
     static let notSentGone = "Couldn't send your earlier comment."
 }
 
-// MARK: The dock
+// MARK: The comment sheet
 
-/// The dock above the keyboard: the switches, the images and the field with Send.
+/// The comment sheet's sizes, from the approved design.
+enum DockMetrics {
+    /// The sheet's top corners (square at the bottom).
+    static let sheetCorner: CGFloat = 24
+    static let sidePadding: CGFloat = 16
+    /// From the sheet's top to the grabber.
+    static let topPadding: CGFloat = 8
+    /// Between the grabber, the field and the button row.
+    static let gap: CGFloat = 12
+    /// Between the button row and the keyboard (or the home indicator's space).
+    static let bottomPadding: CGFloat = 16
+    static let grabber = CGSize(width: 36, height: 5)
+    static let fieldMinHeight: CGFloat = 52
+    static let fieldCorner: CGFloat = 16
+    static let fieldPadding = EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)
+    /// The field's text, in points at the default text size (it follows Dynamic Type as the body does).
+    static let textSize: CGFloat = 16
+    /// The round buttons, and their touch targets around them.
+    static let button: CGFloat = 40
+    static let target: CGFloat = 44
+    static let buttonGap: CGFloat = 8
+    /// The × button's ring.
+    static let ringWidth: CGFloat = 1.5
+    /// The Images count's badge: its height, and how far it sits above the button's top.
+    static let badgeHeight: CGFloat = 16
+    static let badgeRise: CGFloat = 5
+    /// Send's look while the field is empty.
+    static let disabledSendOpacity: CGFloat = 0.4
+
+    /// The field's font: 16 pt at the default text size, scaled as the body is.
+    static func uiFont(compatibleWith traits: UITraitCollection? = nil) -> UIFont {
+        UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: textSize), compatibleWith: traits)
+    }
+}
+
+/// What the comment sheet shows when it's short of room above the keyboard (a phone in
+/// landscape, the largest text sizes): the thumbnails give way first, then "Sounds like"; the
+/// field and the buttons always stay.
+enum DockRoom {
+    /// The thumbnails' height in the sheet, with the gap above them.
+    static let strip: CGFloat = ImageThumbnailStrip.height + DockMetrics.gap
+    /// "Sounds like" before it was measured: one line of each text and its padding.
+    static let bandEstimate: CGFloat = 57
+
+    /// The sheet's height without the thumbnails or "Sounds like", for a field `field` tall.
+    static func base(field: CGFloat) -> CGFloat {
+        DockMetrics.topPadding + DockMetrics.grabber.height + DockMetrics.gap + field + DockMetrics.gap
+            + DockMetrics.button + DockMetrics.bottomPadding
+    }
+
+    /// Whether the thumbnails (`strip` tall; nil: none) and "Sounds like" (`band` tall; nil: none)
+    /// show in `room`.
+    static func shown(base: CGFloat, strip: CGFloat?, band: CGFloat?, room: CGFloat) -> (strip: Bool, band: Bool) {
+        let room = room.isNaN ? .greatestFiniteMagnitude : room
+        func fits(_ parts: CGFloat...) -> Bool { base + parts.reduce(0, +) <= room }
+        switch (strip, band) {
+        case let (strip?, band?):
+            if fits(strip, band) { return (true, true) }
+            // The thumbnails give way first; when "Sounds like" doesn't fit either, they come back if they fit alone.
+            if fits(band) { return (false, true) }
+            return (fits(strip), false)
+        case let (strip?, nil): return (fits(strip), false)
+        case let (nil, band?): return (false, fits(band))
+        case (nil, nil): return (false, false)
+        }
+    }
+}
+
+/// The comment sheet's colors: the frames' values with pintiv's own theme. A Branding accent (or an
+/// app's own `PintivTheme.primary`) takes the accent's roles; an app's own `surface` takes the
+/// neutral ones from the theme.
+struct DockPalette {
+    let sheet: UIColor
+    let grabber: UIColor
+    let field: UIColor
+    let fieldText: UIColor
+    let placeholder: UIColor
+    let onFill: UIColor
+    let onIcon: UIColor
+    let offFill: UIColor
+    let offIcon: UIColor
+    let ring: UIColor
+    let closeIcon: UIColor
+    let send: UIColor
+    let sendIcon: UIColor
+    let badge: UIColor
+    let badgeText: UIColor
+
+    /// The shadow above the sheet (0, -2, blur 24): black at 10% in light, 45% in dark.
+    static let shadowOpacityLight: Float = 0.10
+    static let shadowOpacityDark: Float = 0.45
+    static let shadowRadius: CGFloat = 12
+
+    init(theme: PintivTheme) {
+        // The frames' colors are made once (stable instances: SwiftUI sees no change as people type).
+        let frames = Self.frames
+        if theme.surface.isEqual(UIColor.systemBackground) {
+            sheet = frames.sheet
+            grabber = frames.grabber
+            field = frames.field
+            fieldText = frames.fieldText
+            placeholder = frames.placeholder
+            offFill = frames.offFill
+            offIcon = frames.offIcon
+        } else {
+            sheet = theme.surface
+            grabber = theme.outlineVariant
+            field = theme.surfaceContainer
+            fieldText = theme.onSurface
+            placeholder = theme.outline
+            offFill = theme.surfaceContainer
+            offIcon = theme.onSurfaceVariant
+        }
+        ring = grabber
+        closeIcon = fieldText
+        if theme.brandOnSurface == nil, theme.primary.isEqual(PintivTheme.defaultPrimary) {
+            onFill = frames.onFill
+            onIcon = frames.onIcon
+            send = PintivTheme.defaultPrimary
+            sendIcon = .white
+        } else {
+            onFill = theme.primaryContainer
+            onIcon = theme.brandText
+            send = theme.primary
+            sendIcon = theme.onPrimary
+        }
+        badge = send
+        badgeText = sendIcon
+    }
+
+    /// The approved frames' colors, light and dark.
+    private struct Frames {
+        let sheet = PintivTheme.dynamic(light: 0xFFFFFF, dark: 0x1C1C1E)
+        let grabber = PintivTheme.dynamic(light: 0xD0D3DC, dark: 0x48484A)
+        let field = PintivTheme.dynamic(light: 0xF6F7FB, dark: 0x2C2C2E)
+        let fieldText = PintivTheme.dynamic(light: 0x040838, dark: 0xF2F2F7)
+        let placeholder = PintivTheme.dynamic(light: 0x8A8FA8, dark: 0x8E8E93)
+        let offFill = PintivTheme.dynamic(light: 0xF1F2F6, dark: 0x2C2C2E)
+        let offIcon = PintivTheme.dynamic(light: 0x5A6079, dark: 0xC7C7CC)
+        let onFill = PintivTheme.dynamic(light: 0xEEEBFF, dark: 0x2A2456)
+        let onIcon = PintivTheme.dynamic(light: 0x2504FD, dark: 0xBDB4FF)
+    }
+
+    private static let frames = Frames()
+}
+
+/// The comment sheet's content: the field, then the round buttons under it (Screenshot, Images,
+/// Draw, Updates; × and Send on the right). The grabber above the field is the container's
+/// (`DockHandleButton`); this keeps its place.
 struct ComposerDockView: View {
     @ObservedObject var model: ComposerModel
     let theme: PintivTheme
-    /// The Screenshot switch: What's sent (its image opens the review: Hide, Draw, Remove).
+    /// The Screenshot button: What's sent (its image opens the review: Hide, Draw, Remove).
     let onScreenshot: () -> Void
-    /// The Images switch: the photo picker (nil: images aren't offered).
+    /// The Images button: the photo picker (nil: images aren't offered).
     let onImages: (() -> Void)?
-    /// The Draw switch: pin mode's drawing tools (nil: drawing is off).
+    /// The Draw button: pin mode's drawing tools (nil: drawing is off).
     let onDraw: (() -> Void)?
+    /// ×: the sheet and the keyboard go down and the comment is kept (nil: no ×).
+    var onClose: (() -> Void)? = nil
 
     @State private var fieldHeight: CGFloat = 0
-    @State private var switchesWidth: CGFloat = 0
-    @State private var fitCache = DockSwitchesFitCache()
-    @Environment(\.sizeCategory) private var sizeCategory
-    @ScaledMetric(relativeTo: .body) private var lineHeight: CGFloat = 22
+    /// "Sounds like"'s height, as last measured (kept while it's hidden, to know when it fits again).
+    @State private var bandHeight: CGFloat = 0
+    @ScaledMetric(relativeTo: .body) private var textSize: CGFloat = DockMetrics.textSize
+    /// One line of the field's text (the system font's line at 16 pt), scaled as the text is.
+    @ScaledMetric(relativeTo: .body) private var lineHeight: CGFloat = 19.1
 
     var body: some View {
+        let palette = DockPalette(theme: theme)
+        let shown = shownParts
         VStack(alignment: .leading, spacing: 0) {
-            // "Sounds like…" is a band on top of the dock, above its grab handle, as the design
-            // draws it: its height goes to the container, which puts the handle under it.
-            if let item = model.dockSimilarItem {
+            // "Sounds like…" is a band on top of the sheet, above its grabber: its height goes to
+            // the container, which puts the grabber under it.
+            if let item = model.dockSimilarItem, shown.band {
                 VStack(spacing: 0) {
                     DockSimilarLine(model: model, item: item, theme: theme)
                         .padding(.horizontal, 12)
@@ -92,141 +247,173 @@ struct ComposerDockView: View {
                     Color.clear.preference(key: DockTopBandHeightKey.self, value: geometry.size.height)
                 })
             }
-            VStack(alignment: .leading, spacing: 10) {
-                switches
-                if !model.imagePreviews.isEmpty {
-                    ImageThumbnailStrip(images: model.imagePreviews,
-                                        canAdd: onImages != nil && model.images.count < ComposerModel.maxImages,
-                                        onRemove: { model.removeImage(at: $0) }, onAdd: { onImages?() }, theme: theme)
+            VStack(alignment: .leading, spacing: DockMetrics.gap) {
+                // The grabber's place (the container draws it and takes its tap and drag).
+                Color.clear.frame(height: DockMetrics.grabber.height).accessibilityHidden(true)
+                field(palette)
+                if shown.strip {
+                    ImageThumbnailStrip(images: model.imagePreviews, onRemove: { model.removeImage(at: $0) }, theme: theme)
                 }
-                field
+                buttonRow(palette)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
+            .padding(.horizontal, DockMetrics.sidePadding)
+            .padding(.top, DockMetrics.topPadding)
+            .padding(.bottom, DockMetrics.bottomPadding)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onPreferenceChange(DockTopBandHeightKey.self) { height in
+            if height.isFinite, height > 0 { bandHeight = height }
+        }
+        .onAppear { model.similarLineFits(similarLineFits) }
+        .onChange(of: similarLineFits) { model.similarLineFits($0) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(model.hasScreenshot ? "pintiv.composer" : "pintiv.composer.textOnly")
     }
 
-    // MARK: Switches
-
-    /// The switches in order, as the design draws them: Screenshot, Images, Draw, Updates (no ⋯:
-    /// the feedback's type stays at its default).
-    private var chipSpecs: [DockChipSpec] {
-        var specs: [DockChipSpec] = []
-        if model.canHaveScreenshot {
-            specs.append(DockChipSpec(kind: .screenshot,
-                                      title: model.hasScreenshot ? DockStrings.screenshot : DockStrings.screenshotOff))
-        }
-        if onImages != nil {
-            specs.append(DockChipSpec(kind: .images, title: model.images.isEmpty ? DockStrings.images
-                                        : DockStrings.images(model.images.count, of: ComposerModel.maxImages)))
-        }
-        if onDraw != nil, model.hasScreenshot { specs.append(DockChipSpec(kind: .draw, title: DockStrings.draw)) }
-        let updatesByApp = model.appUpdates != nil && model.appUpdatesOn
-        specs.append(DockChipSpec(kind: .updates, title: updatesByApp ? DockStrings.updatesOnByApp : DockStrings.updates))
-        return specs
+    /// Which of the thumbnails and "Sounds like" fit the sheet's room (`DockRoom`).
+    private var shownParts: (strip: Bool, band: Bool) {
+        DockRoom.shown(base: baseHeight, strip: stripHeight, band: model.dockSimilarItem == nil ? nil : bandCandidate,
+                       room: model.sheetRoom)
     }
 
-    /// One line: the chips are tight, and when they still don't fit the width, the words of
-    /// Draw, then Updates, then Screenshot give way to their icons (VoiceOver still reads them).
-    /// Past that (the largest text sizes) the row scrolls.
-    private var switches: some View {
-        let specs = chipSpecs
-        let iconOnly = fitCache.iconOnly(specs, available: switchesWidth, category: UIContentSizeCategory(sizeCategory))
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: DockSwitchesFit.gap) {
-                ForEach(specs) { spec in chip(spec, showsTitle: !iconOnly.contains(spec.kind)) }
+    /// Whether "Sounds like" would show if a list came now (it isn't counted as shown otherwise).
+    private var similarLineFits: Bool {
+        DockRoom.shown(base: baseHeight, strip: stripHeight, band: bandCandidate, room: model.sheetRoom).band
+    }
+
+    private var baseHeight: CGFloat {
+        let oneLine = lineHeight + DockMetrics.fieldPadding.top + DockMetrics.fieldPadding.bottom
+        return DockRoom.base(field: max(DockMetrics.fieldMinHeight, oneLine, fieldHeight))
+    }
+
+    private var stripHeight: CGFloat? { model.imagePreviews.isEmpty ? nil : DockRoom.strip }
+    private var bandCandidate: CGFloat { bandHeight > 0 ? bandHeight : DockRoom.bandEstimate }
+
+    // MARK: The field
+
+    private func field(_ palette: DockPalette) -> some View {
+        let oneLine = lineHeight + DockMetrics.fieldPadding.top + DockMetrics.fieldPadding.bottom
+        return ZStack(alignment: .leading) {
+            if model.comment.isEmpty {
+                Text(DockStrings.placeholder)
+                    .font(.system(size: textSize))
+                    .foregroundColor(Color(palette.placeholder))
+                    .lineLimit(1)
+                    .padding(DockMetrics.fieldPadding)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
             }
-            .padding(.vertical, 1)
+            DockTextView(text: $model.comment, focusRequest: model.focusRequest, focus: model.dockFocus,
+                         theme: theme, textColor: palette.fieldText, limit: ComposerModel.commentLimit, height: $fieldHeight)
+                .frame(height: max(oneLine, fieldHeight))
         }
-        .background(GeometryReader { geometry in
-            Color.clear.preference(key: DockSwitchesWidthKey.self, value: geometry.size.width)
-        })
-        .onPreferenceChange(DockSwitchesWidthKey.self) { switchesWidth = $0 }
+        .frame(maxWidth: .infinity, minHeight: DockMetrics.fieldMinHeight)
+        .background(RoundedRectangle(cornerRadius: DockMetrics.fieldCorner).fill(Color(palette.field)))
+    }
+
+    // MARK: The buttons
+
+    /// The four on the left scroll sideways when they don't fit (the largest text sizes on a narrow
+    /// screen); × and Send stay on the right.
+    private func buttonRow(_ palette: DockPalette) -> some View {
+        let inset = (DockMetrics.target - DockMetrics.button) / 2
+        return HStack(spacing: DockMetrics.buttonGap - 2 * inset) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DockMetrics.buttonGap - 2 * inset) { toggles(palette) }
+                    // Room for the Images count's badge above its button.
+                    .padding(.vertical, DockMetrics.badgeRise)
+            }
+            .pintivBouncesOnlyWhenScrolling()
+            .frame(maxWidth: .infinity)
+            .frame(height: DockMetrics.target + 2 * DockMetrics.badgeRise)
+            closeButton(palette)
+            sendButton(palette)
+        }
+        // The targets reach past the buttons' edges: the row lines up on the buttons, as drawn.
+        .padding(.horizontal, -inset)
+        .padding(.vertical, -inset - DockMetrics.badgeRise)
     }
 
     @ViewBuilder
-    private func chip(_ spec: DockChipSpec, showsTitle: Bool) -> some View {
-        switch spec.kind {
-        case .screenshot:
-            // What's sent: also with the screenshot turned off there, to turn it
-            // back on.
-            DockChip(title: spec.title, systemImage: "photo", on: model.hasScreenshot, theme: theme,
-                     hint: DockStrings.screenshotHint, identifier: "pintiv.dock.screenshot", showsTitle: showsTitle,
-                     action: { model.hideUpdatesPopover(); onScreenshot() })
-                .disabled(!model.canPreviewScreenshot)
-        case .images:
-            DockChip(title: spec.title, systemImage: "paperclip", on: !model.images.isEmpty, theme: theme,
-                     hint: DockStrings.imagesHint, identifier: "pintiv.dock.images", showsTitle: showsTitle,
-                     dimmed: model.images.count >= ComposerModel.maxImages,
-                     value: model.images.isEmpty ? nil : DockStrings.imagesValue(model.images.count, of: ComposerModel.maxImages),
-                     action: { model.hideUpdatesPopover(); model.imagesTapped(open: onImages) })
-        case .draw:
-            DockChip(title: spec.title, systemImage: "pencil", on: false, theme: theme, hint: DockStrings.drawHint,
-                     identifier: "pintiv.dock.draw", showsTitle: showsTitle,
-                     action: { model.hideUpdatesPopover(); onDraw?() })
-        case .updates:
-            if model.appUpdates != nil {
-                // The app's identity covers the person: on by default, outlined, and a tap shows
-                // where updates go (never pintiv's sign-in).
-                DockChip(title: spec.title, systemImage: "bell", on: model.appUpdatesOn, theme: theme,
-                         hint: model.appUpdatesOn ? DockStrings.updatesByAppHint : DockStrings.updatesByAppOffHint,
-                         identifier: "pintiv.composer.getUpdates",
-                         showsTitle: showsTitle, outlined: model.appUpdatesOn, accessibilityTitle: DockStrings.updates,
-                         value: model.appUpdatesOn ? DockStrings.on : DockStrings.off) {
-                    model.updatesTapped()
-                }
-                .background(GeometryReader { geometry in
-                    Color.clear.preference(key: UpdatesChipFrameKey.self, value: geometry.frame(in: .global))
-                })
-                .onPreferenceChange(UpdatesChipFrameKey.self) { model.updatesChipFrame = $0 }
-            } else {
-                DockChip(title: spec.title, systemImage: "bell", on: model.isSignedIn, theme: theme,
-                         hint: model.isSignedIn ? DockStrings.updatesOnHint : DockStrings.updatesOffHint,
-                         identifier: "pintiv.composer.getUpdates", showsTitle: showsTitle) {
-                    model.updatesTapped()
-                }
+    private func toggles(_ palette: DockPalette) -> some View {
+        if model.canHaveScreenshot {
+            // What's sent: also with the screenshot turned off there, to turn it back on.
+            DockRoundButton(glyph: .photo, on: model.hasScreenshot, palette: palette, label: DockStrings.screenshot,
+                            value: model.hasScreenshot ? DockStrings.on : DockStrings.off, hint: DockStrings.screenshotHint,
+                            identifier: "pintiv.dock.screenshot") {
+                model.hideUpdatesPopover()
+                onScreenshot()
+            }
+            .disabled(!model.canPreviewScreenshot)
+        }
+        if onImages != nil {
+            DockRoundButton(glyph: .paperclip, on: !model.images.isEmpty, palette: palette, label: DockStrings.images,
+                            value: model.images.isEmpty ? nil : DockStrings.imagesValue(model.images.count, of: ComposerModel.maxImages),
+                            hint: DockStrings.imagesHint, identifier: "pintiv.dock.images",
+                            dimmed: model.images.count >= ComposerModel.maxImages,
+                            badge: model.images.isEmpty ? nil : "\(model.images.count)") {
+                model.hideUpdatesPopover()
+                model.imagesTapped(open: onImages)
+            }
+        }
+        if onDraw != nil, model.hasScreenshot {
+            DockRoundButton(glyph: .pen, on: false, palette: palette, label: DockStrings.draw, value: nil,
+                            hint: DockStrings.drawHint, identifier: "pintiv.dock.draw") {
+                model.hideUpdatesPopover()
+                onDraw?()
+            }
+        }
+        if model.appUpdates != nil {
+            // The app's identity covers the person: on by default, and a tap shows where updates go
+            // (never pintiv's sign-in).
+            DockRoundButton(glyph: .bell, on: model.appUpdatesOn, palette: palette, label: DockStrings.updates,
+                            value: model.appUpdatesOn ? DockStrings.on : DockStrings.off,
+                            hint: model.appUpdatesOn ? DockStrings.updatesByAppHint : DockStrings.updatesByAppOffHint,
+                            identifier: "pintiv.composer.getUpdates") {
+                model.updatesTapped()
+            }
+            .background(GeometryReader { geometry in
+                Color.clear.preference(key: UpdatesChipFrameKey.self, value: geometry.frame(in: .global))
+            })
+            .onPreferenceChange(UpdatesChipFrameKey.self) { model.updatesChipFrame = $0 }
+        } else {
+            DockRoundButton(glyph: .bell, on: model.isSignedIn, palette: palette, label: DockStrings.updates,
+                            value: model.isSignedIn ? DockStrings.on : DockStrings.off,
+                            hint: model.isSignedIn ? DockStrings.updatesOnHint : DockStrings.updatesOffHint,
+                            identifier: "pintiv.composer.getUpdates") {
+                model.updatesTapped()
             }
         }
     }
 
-    // MARK: The field with Send inside
-
-    private var field: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            ZStack(alignment: .topLeading) {
-                if model.comment.isEmpty {
-                    Text(DockStrings.placeholder)
-                        .font(.body)
-                        .foregroundColor(Color(theme.onSurfaceVariant))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 9)
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
-                }
-                DockTextView(text: $model.comment, focusRequest: model.focusRequest, theme: theme,
-                             limit: ComposerModel.commentLimit, height: $fieldHeight)
-                    .frame(height: max(lineHeight + 18, fieldHeight))
+    @ViewBuilder
+    private func closeButton(_ palette: DockPalette) -> some View {
+        if let onClose {
+            Button(action: {
+                model.hideUpdatesPopover()
+                onClose()
+            }) {
+                DockGlyphView(glyph: .close, color: Color(palette.closeIcon))
+                    .frame(width: DockMetrics.button, height: DockMetrics.button)
+                    .overlay(Circle().strokeBorder(Color(palette.ring), lineWidth: DockMetrics.ringWidth))
+                    .frame(width: DockMetrics.target, height: DockMetrics.target)
+                    .contentShape(Rectangle())
             }
-            .padding(.leading, 12)
-            sendButton
-                .padding(.bottom, 4)
-                .padding(.trailing, 4)
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel(DockStrings.close)
+            .accessibilityHint(DockStrings.closeHint)
+            .accessibilityIdentifier("pintiv.composer.close")
+            .accessibilityShowsLargeContentViewer()
         }
-        .background(RoundedRectangle(cornerRadius: 24).fill(Color(theme.surfaceContainer)))
     }
 
-    private var sendButton: some View {
+    private func sendButton(_ palette: DockPalette) -> some View {
         Button(action: { model.sendFromDock() }) {
-            Image(systemName: "arrow.up")
-                .font(.body.weight(.bold))
-                .foregroundColor(Color(model.canSend ? theme.onPrimary : theme.onSurfaceVariant))
-                .frame(width: 36, height: 36)
-                .background(Circle().fill(Color(model.canSend ? theme.primary : theme.outlineVariant)))
-                .frame(width: 44, height: 44)
+            DockGlyphView(glyph: .send, color: Color(palette.sendIcon))
+                .frame(width: DockMetrics.button, height: DockMetrics.button)
+                .background(Circle().fill(Color(palette.send)))
+                .opacity(model.canSend ? 1 : DockMetrics.disabledSendOpacity)
+                .frame(width: DockMetrics.target, height: DockMetrics.target)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
@@ -234,157 +421,95 @@ struct ComposerDockView: View {
         .accessibilityLabel(DockStrings.send)
         .accessibilityHint(model.canSend ? "" : DockStrings.sendDisabledHint)
         .accessibilityIdentifier("pintiv.composer.send")
+        .accessibilityShowsLargeContentViewer()
     }
 }
 
-/// One of the dock's switches: an icon and a word in a capsule, tinted when on.
-struct DockChip: View {
-    let title: String
-    let systemImage: String
+/// One of the sheet's round switches: its icon in a 40 pt circle, tinted when on, in a 44 pt target;
+/// Images' count in a badge at its top right.
+struct DockRoundButton: View {
+    let glyph: DockGlyph
     let on: Bool
-    let theme: PintivTheme
+    let palette: DockPalette
+    let label: String
+    /// What VoiceOver reads after the name ("On", "1 of 3"); nil: nothing.
+    let value: String?
     let hint: String
     let identifier: String
-    var showsTitle = true
     /// Looks unavailable but stays tappable (Images at 3: a tap says the limit).
     var dimmed = false
-    /// An accent outline around the capsule (Updates covered by the app's identity).
-    var outlined = false
-    /// What VoiceOver reads when it differs from `title` ("Updates" for "Updates ✓").
-    var accessibilityTitle: String? = nil
-    var value: String? = nil
+    var badge: String? = nil
     let action: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
 
-    /// The dock's chips: 13 pt medium text, a 13 pt icon, 8 pt sides, 30 pt tall in a 44 pt target.
-    /// SwiftUI's `.footnote` at `category` (13 pt at the default size), medium.
-    static func uiFont(_ category: UIContentSizeCategory = .large) -> UIFont {
-        let size = UIFont.preferredFont(forTextStyle: .footnote,
-                                        compatibleWith: UITraitCollection(preferredContentSizeCategory: category)).pointSize
-        return .systemFont(ofSize: size, weight: .medium)
-    }
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: DockSwitchesFit.iconGap) {
-                Image(systemName: systemImage).font(.footnote.weight(.semibold)).accessibilityHidden(true)
-                if showsTitle { Text(title).font(.footnote.weight(.medium)).lineLimit(1).fixedSize() }
-            }
-            .foregroundColor(Color(on ? theme.brandText : theme.onSurfaceVariant))
-            .padding(.horizontal, DockSwitchesFit.sidePadding)
-            .frame(minWidth: 30, minHeight: 30)
-            .background(Capsule().fill(Color(on ? theme.primaryContainer : theme.surfaceContainer)))
-            .overlay(Capsule().strokeBorder(Color(theme.accentText), lineWidth: outlined ? 1 : 0))
-            .opacity(isEnabled && !dimmed ? 1 : 0.5)
-            .frame(minWidth: DockSwitchesFit.minTarget, minHeight: 44)
-            .contentShape(Rectangle())
+            DockGlyphView(glyph: glyph, color: Color(on ? palette.onIcon : palette.offIcon))
+                .frame(width: DockMetrics.button, height: DockMetrics.button)
+                .background(Circle().fill(Color(on ? palette.onFill : palette.offFill)))
+                .opacity(isEnabled && !dimmed ? 1 : 0.5)
+                .overlay(badgeView, alignment: .topTrailing)
+                .frame(width: DockMetrics.target, height: DockMetrics.target)
+                .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
-        .accessibilityLabel(accessibilityTitle ?? title)
-        .accessibilityValue(value ?? (on ? DockStrings.selected : ""))
+        .accessibilityLabel(label)
+        .accessibilityValue(value ?? "")
         .accessibilityHint(hint)
         .accessibilityIdentifier(identifier)
+        .accessibilityShowsLargeContentViewer()
     }
-}
 
-/// One of the dock's switches, for the fit.
-struct DockChipSpec: Identifiable, Equatable {
-    enum Kind: Hashable { case screenshot, images, draw, updates }
-    let kind: Kind
-    let title: String
-    var id: Kind { kind }
-
-    var systemImage: String {
-        switch kind {
-        case .screenshot: return "photo"
-        case .images: return "paperclip"
-        case .draw: return "pencil"
-        case .updates: return "bell"
+    @ViewBuilder
+    private var badgeView: some View {
+        if let badge {
+            Text(badge)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(Color(palette.badgeText))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 4)
+                .frame(minWidth: DockMetrics.badgeHeight - 3, minHeight: DockMetrics.badgeHeight)
+                .background(Capsule().fill(Color(palette.badge)))
+                .overlay(Capsule().strokeBorder(Color(palette.sheet), lineWidth: DockMetrics.ringWidth))
+                .offset(y: -DockMetrics.badgeRise)
+                .accessibilityHidden(true)
         }
     }
 }
 
-/// Fitting the dock's switches on one line.
-enum DockSwitchesFit {
-    static let gap: CGFloat = 6
-    static let sidePadding: CGFloat = 8
-    static let iconGap: CGFloat = 4
-    /// The touch target's least width (an icon-only chip's capsule is narrower inside it).
-    static let minTarget: CGFloat = 44
-    /// Which words give way to icons, in this order, until the row fits.
-    static let giveWayOrder: [DockChipSpec.Kind] = [.draw, .updates, .screenshot]
-
-    /// A symbol's width at the chips' text size (semibold, as drawn).
-    static func symbolWidth(_ name: String, font: UIFont) -> CGFloat {
-        let semibold = UIFont.systemFont(ofSize: font.pointSize, weight: .semibold)
-        return UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(font: semibold))?.size.width
-            ?? font.pointSize * 1.3
-    }
-
-    static func width(_ spec: DockChipSpec, showsTitle: Bool, font: UIFont) -> CGFloat {
-        var width = sidePadding * 2 + ceil(symbolWidth(spec.systemImage, font: font))
-        if showsTitle {
-            width += iconGap + ceil((spec.title as NSString).size(withAttributes: [.font: font]).width)
+private extension View {
+    /// A row that fits doesn't bounce sideways (iOS 16.4 and later; before, it bounces as any scroll view).
+    @ViewBuilder
+    func pintivBouncesOnlyWhenScrolling() -> some View {
+        if #available(iOS 16.4, *) {
+            scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        } else {
+            self
         }
-        return max(minTarget, width)
-    }
-
-    static func rowWidth(_ specs: [DockChipSpec], iconOnly: Set<DockChipSpec.Kind>, font: UIFont) -> CGFloat {
-        let chips = specs.reduce(CGFloat(0)) { $0 + width($1, showsTitle: !iconOnly.contains($1.kind), font: font) }
-        return chips + gap * CGFloat(max(0, specs.count - 1))
-    }
-
-    /// The chips that show their icon only so the row fits `available` (none when it fits, or
-    /// before the width is known).
-    static func iconOnly(_ specs: [DockChipSpec], available: CGFloat, font: UIFont) -> Set<DockChipSpec.Kind> {
-        guard available > 0 else { return [] }
-        var hidden: Set<DockChipSpec.Kind> = []
-        for kind in giveWayOrder {
-            if rowWidth(specs, iconOnly: hidden, font: font) <= available { return hidden }
-            if specs.contains(where: { $0.kind == kind }) { hidden.insert(kind) }
-        }
-        return hidden
     }
 }
 
-/// The last fit, so typing (which redraws the dock) doesn't measure the chips again.
-final class DockSwitchesFitCache {
-    private var key: (titles: [String], width: CGFloat, category: UIContentSizeCategory)?
-    private var value: Set<DockChipSpec.Kind> = []
-    private(set) var computations = 0
-
-    func iconOnly(_ specs: [DockChipSpec], available: CGFloat, category: UIContentSizeCategory) -> Set<DockChipSpec.Kind> {
-        let titles = specs.map(\.title)
-        if let key, key.titles == titles, key.width == available, key.category == category { return value }
-        computations += 1
-        let font = DockChip.uiFont(category)
-        value = DockSwitchesFit.iconOnly(specs, available: available, font: font)
-        key = (titles, available, category)
-        return value
-    }
-}
-
-/// The Updates switch's frame in window coordinates (for the popover's pointer).
+/// The Updates button's frame in window coordinates (for the popover's pointer).
 private struct UpdatesChipFrameKey: PreferenceKey {
     static var defaultValue: CGRect? = nil
     static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) { value = nextValue() ?? value }
 }
 
-private struct DockSwitchesWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
 // MARK: After Send: the toast and the sent pin
 
-/// "Sent" (or "Saved on your device. We'll send it when you're back online.") with Undo and ×,
-/// for 5 seconds; or, in the `.archived` style, "Archived. It's in My feedback › Archived." with
-/// Undo alone, as accent text.
+/// After Send online, "Sent. Tap anywhere for another." with Undo for 5 seconds, in the `.flow`
+/// style (the design's: 14 pt medium, Undo as a small chip, no ×); offline at Send, "Saved on your
+/// device. We'll send it when you're back online." with Undo and × (and the notices, with ×); in the
+/// `.archived` style, "Archived. It's in My feedback › Archived." with Undo alone, as accent text.
 final class UndoToastView: UIView {
     enum Style: Equatable {
-        /// After Send: Undo as a filled button, then ×.
+        /// Undo as a filled button, then ×.
         case sent
+        /// After Send while online: 14 pt medium text, Undo as a small chip while the
+        /// send is held, no ×.
+        case flow
         /// After Archive: one line in the dark bar, Undo as accent-colored text on the
         /// right, no ×.
         case archived
@@ -410,7 +535,7 @@ final class UndoToastView: UIView {
         self.style = style
         super.init(frame: .zero)
         backgroundColor = theme.inverseSurface
-        layer.cornerRadius = style == .archived ? 12 : 20
+        layer.cornerRadius = style == .sent ? 20 : 12
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.2
         layer.shadowRadius = 8
@@ -444,6 +569,29 @@ final class UndoToastView: UIView {
                     .scaledFont(for: .systemFont(ofSize: 14, weight: .semibold))
                 return attributes
             }
+            showsClose = false
+            closeButton.isHidden = true
+        } else if style == .flow {
+            // The design's frames: 14 pt medium white text; Undo a 13 pt medium chip, 12% white,
+            // 7 pt corners, 10 × 4 pt insets; 16 pt in on the left, 10 on the right, 8 above and
+            // below; the shadow 8 pt down, 24 pt blur, 16%.
+            label.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14, weight: .medium))
+            undo = UIButton.Configuration.filled()
+            undo.baseBackgroundColor = theme.onInverseSurface.withAlphaComponent(0.12)
+            undo.baseForegroundColor = theme.onInverseSurface
+            undo.background.cornerRadius = 7
+            undo.cornerStyle = .fixed
+            undo.title = DockStrings.undo
+            undo.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+            undo.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13, weight: .medium))
+                return attributes
+            }
+            layer.shadowColor = UIColor(red: 0x05 / 255, green: 0x08 / 255, blue: 0x38 / 255, alpha: 1).cgColor
+            layer.shadowOpacity = 0.16
+            layer.shadowRadius = 12
+            layer.shadowOffset = CGSize(width: 0, height: 8)
             showsClose = false
             closeButton.isHidden = true
         }
@@ -484,7 +632,63 @@ final class UndoToastView: UIView {
                 CGSize(width: showsClose ? 44 : (style == .archived ? 4 : 12), height: 44))
     }
 
+    /// Shows or hides Undo; the toast is sized again (text only's window has none).
+    @_optimize(size)
+    func setUndoShown(_ shown: Bool) {
+        guard undoButton.isHidden == shown else { return }
+        undoButton.isHidden = !shown
+        setNeedsLayout()
+        superview?.setNeedsLayout()
+    }
+
+    // MARK: The `.flow` style (the send toast, as designed)
+
+    private static let flowInsets = UIEdgeInsets(top: 8, left: 16, bottom: 8, right: 10)
+    private static let flowGap: CGFloat = 12
+    /// The text's line at 14 pt (18.2 in the frames): one line is 34 pt high, 41 with Undo.
+    private static let flowLine: CGFloat = 18
+
+    private var flowUndoSize: CGSize? {
+        guard !undoButton.isHidden else { return nil }
+        let fit = undoButton.sizeThatFits(CGSize(width: 200, height: 200))
+        return CGSize(width: ceil(fit.width), height: max(25, ceil(fit.height)))
+    }
+
+    @_optimize(size)
+    private func flowSize(_ size: CGSize) -> CGSize {
+        let insets = Self.flowInsets
+        let undo = flowUndoSize
+        let undoWidth = undo.map { $0.width + Self.flowGap } ?? 0
+        let labelWidth = max(40, size.width - insets.left - insets.right - undoWidth)
+        let text = label.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude))
+        let content = max(Self.flowLine, ceil(text.height), undo?.height ?? 0)
+        return CGSize(width: min(size.width, ceil(insets.left + min(ceil(text.width), labelWidth) + undoWidth + insets.right)),
+                      height: content + insets.top + insets.bottom)
+    }
+
+    @_optimize(size)
+    private func layoutFlow() {
+        let insets = Self.flowInsets
+        if let undo = flowUndoSize {
+            undoButton.frame = CGRect(x: bounds.maxX - insets.right - undo.width, y: ((bounds.height - undo.height) / 2).rounded(),
+                                      width: undo.width, height: undo.height)
+        }
+        let right = flowUndoSize == nil ? bounds.maxX - insets.right : undoButton.frame.minX - Self.flowGap
+        label.frame = CGRect(x: insets.left, y: insets.top, width: max(0, right - insets.left),
+                             height: max(0, bounds.height - insets.top - insets.bottom))
+    }
+
+    /// The Undo chip is 25 pt high: a touch anywhere on the toast's right end, Undo's side of the
+    /// text, takes it, so the target is the toast's whole height.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        guard style == .flow, hit === self, !undoButton.isHidden, undoButton.isEnabled,
+              point.x >= undoButton.frame.minX - Self.flowGap / 2 else { return hit }
+        return undoButton
+    }
+
     override func sizeThatFits(_ size: CGSize) -> CGSize {
+        if style == .flow { return flowSize(size) }
         let (undo, close) = buttonSizes
         let labelWidth = max(40, size.width - leading - 12 - undo.width - close.width - 4)
         let text = label.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude))
@@ -495,6 +699,11 @@ final class UndoToastView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if style == .flow {
+            layoutFlow()
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+            return
+        }
         let (undo, close) = buttonSizes
         closeButton.frame = CGRect(x: bounds.maxX - close.width - 4, y: (bounds.height - close.height) / 2,
                                    width: close.width, height: close.height)
@@ -505,28 +714,32 @@ final class UndoToastView: UIView {
     }
 }
 
-/// A sent comment's pin on the frozen screen: the person's own pin's "Y" disc, filled with a
-/// white ring, as pin mode draws their pins ("the pin becomes yours"). Not interactive: its
-/// thread opens once the server has it.
+/// A sent comment's pin on the frozen screen: the person's own pin's "Y" disc, filled with the
+/// accent, its ring and "Y" in the edge color (white, or the dark ink on a light accent), as pin
+/// mode draws their pins ("the pin becomes yours"). Not interactive: its thread opens once the
+/// server has it.
 final class SentPinView: UIView {
     /// The pin's spot, normalized to the screenshot.
     let position: CGPoint
     let label = UILabel()
+    /// The ring's and the "Y"'s color (`PinEdge`).
+    private var edgeColor: UIColor
 
     init(position: CGPoint, theme: PintivTheme) {
         self.position = position
+        edgeColor = PinEdge.color(on: theme.primary)
         super.init(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
         backgroundColor = theme.primary
         layer.cornerRadius = 14
         layer.borderWidth = 2
-        layer.borderColor = UIColor.white.cgColor
+        applyRingColor()
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.25
         layer.shadowRadius = 4
         layer.shadowOffset = CGSize(width: 0, height: 2)
         label.text = PintivStrings.yourPinMark
         label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = theme.onPrimary
+        label.textColor = edgeColor
         label.textAlignment = .center
         label.frame = bounds
         addSubview(label)
@@ -538,6 +751,23 @@ final class SentPinView: UIView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    /// A fresh config's Branding while it shows: the accent fill, its ring and "Y" in the new edge color.
+    func apply(theme: PintivTheme) {
+        edgeColor = PinEdge.color(on: theme.primary)
+        backgroundColor = theme.primary
+        label.textColor = edgeColor
+        applyRingColor()
+    }
+
+    private func applyRingColor() {
+        layer.borderColor = edgeColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyRingColor() }
+    }
 }
 
 // MARK: The held send (5 seconds of Undo)
@@ -560,6 +790,11 @@ final class HeldSend {
     var drawing: DrawingModel?
     /// Whether Send left a "your comment" pin on the screen (false for a comment with no pin).
     var addedPin = false
+    /// The overlay's toast this send put up ("Sent", with Undo), which a refusal's notice
+    /// replaces while it is still on show (nil: none, as offline at Send).
+    var toastGeneration: Int?
+    /// Text only's toast in its own window (SendToastWindow), once feedback closed at commit.
+    var windowToastGeneration: Int?
     private(set) var isCommitted = false
     private(set) var isUndone = false
     /// The send's outcome, once known.

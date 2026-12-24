@@ -19,14 +19,14 @@ module to import is **FeedbackUI**.
 ### In Xcode
 
 1. **File › Add Package Dependencies…**, and enter `https://github.com/pintiv-sdk/pintiv-ios`.
-2. Pick the dependency rule **Up to Next Minor Version** from `0.7.0` (see "Versions" below).
+2. Pick the dependency rule **Up to Next Minor Version** from `0.8.0` (see "Versions" below).
 3. Add the **Pintiv** library to your app target.
 
 ### In a Package.swift
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.7.0")),
+    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.8.0")),
 ],
 targets: [
     .target(
@@ -40,8 +40,8 @@ The app target's deployment target must be iOS 15.1 or later.
 
 ### Versions
 
-Releases are tagged with [Semantic Versioning](https://semver.org) (`0.7.0`, `0.7.1`, …). Before
-1.0.0 a minor release (`0.8.0`) may change the public API, so depend on **Up to Next Minor
+Releases are tagged with [Semantic Versioning](https://semver.org) (`0.8.0`, `0.8.1`, …). Before
+1.0.0 a minor release (`0.9.0`) may change the public API, so depend on **Up to Next Minor
 Version** (`.upToNextMinor(from:)`): you get patch releases, which never remove or change existing
 API (new `PintivEvent` cases can come in any release, so give a `switch` a `default`). From
 1.0.0, use **Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -235,10 +235,13 @@ the project's settings, asked for again on every open so a change made in the da
 next time feedback opens: it waits up to 600 ms for them, then opens with the ones it has (newer
 ones that arrive later are used from the next open). Only when it has none for this project and host
 yet does it wait longer, 3 seconds at most; when the project has feedback turned off, nothing opens.
-Coming back to the foreground, once something asked feedback to open in this launch, the app asks
-again when its settings are a minute old or more. These requests are bounded: once settings are
-cached, none within 5 seconds of the last (less when the project's cache time is shorter) and at
-most 60 an hour; until a first answer arrives, each trigger asks again. Always one at a time, each
+The SDK also asks for them when the floating button first shows in a launch, and on every return to
+the foreground once something asked feedback to open in this launch or while the floating button is
+on, whatever their age, so a change made in the dashboard also restyles what pintiv shows in an
+open app. These requests are bounded: once settings are
+cached, none within 5 seconds of the last (30 for the tour's, "Where users may
+get stuck"'s and "Is this fixed for you?"'s, which ask only when the copy kept is past its cache
+time) and at most 60 an hour; until a first answer arrives, each trigger asks again. Always one at a time, each
 dropped after 10 seconds; when one fails, the settings in use are kept.
 
 While pinning feedback, the screenshot keeps its true colors under a light pintiv tint, framed by a pintiv
@@ -268,7 +271,8 @@ app. VoiceOver offers the same as "Scroll the app first".
 With no connection, Send works as usual: the feedback, its screenshot already masked (as Screenshot privacy says: at "Hide nothing" only password and one-time-code fields are masked), is saved on the device, the sheet closes and "Saved on your device. We'll send it when you're back online." shows for 4 seconds; while the
 sheet is open offline, a note above Send says so. No connection means no answer at all (no network,
 a timeout, a lost connection). When the server answers `408`, `429` or `5xx` once the retries are
-spent, the device is online: the feedback is saved the same way and "Saved. Sends in a little while." shows instead. After a `429` it isn't tried again before the server's
+spent, the device is online: the person was told "Sent" at Send, so the feedback is saved the same way
+and retried quietly, with no message (nor a "sent" pill when it goes). After a `429` it isn't tried again before the server's
 `Retry-After` (30 seconds to an hour). Any other refusal shows the usual error and is never saved.
 
 No feedback is lost mid-upload. Just before the upload starts, Send writes it to the saved feedback
@@ -413,6 +417,22 @@ and with pins, similar feedback and shake off. In the dashboard each feature is 
 
 "Powered by pintiv" shows under the chooser, the comment sheet and My feedback unless the
 project's Appearance and branding settings turn it off; tapping it opens pintiv's website in Safari.
+
+
+### "Is this fixed for you?"
+
+When the team fixes something a person reported and accepts the fix (Growth and the trial: Fix
+evidence's plans), the person is asked once, in the app, after they run the version the fix shipped
+in: a card rises from the bottom with their own comment, their screenshot's thumbnail (with My
+feedback on) and "The team fixed this in {version}. Is it fixed for you?", with "Yes, it's fixed",
+"Still happening" and "Not now". ✕ or a tap outside it counts as Not now (asked once more, a day
+later at the earliest). "Yes" shows "Thanks! The team will see that it's fixed." for 3 seconds;
+"Still happening" turns the card into a short reply (the text is optional) with "Attach this screen"
+on, masked as Screenshot privacy says, and sends it to the feedback's thread. It never shows while
+feedback or pinned feedback is open, in the first 5 seconds after the app comes to the front, or
+over another pintiv screen. An answer that can't be sent yet waits on the device and goes later,
+like feedback saved offline. Nothing to set up: the server decides when an ask is due, and the app
+needs no code. "Privacy" below lists what it reads and sends.
 
 ## Intro tour
 
@@ -731,13 +751,13 @@ preferred languages. The one exception is an error report (below): the project k
 fixed user agent (`pintiv-ios`) and language (`en`). `configure` sends nothing: feedback saved offline earlier
 go once the app has been active for 3 seconds or feedback opens, when some wait (below).
 
-In an app built with pintiv's React Native package, Flutter package or Capacitor plugin, which run
-this SDK, the package names itself: each request to pintiv's API has the package's name and
-version, then this SDK's, as its user agent (`pintiv-react-native/<version> pintiv-ios/<version>`,
-`pintiv-flutter/…` or `pintiv-capacitor/…`), in place of iOS's
+In an app built with pintiv's React Native package, Flutter package, Capacitor plugin or Kotlin
+Multiplatform SDK, which run this SDK, the package names itself: each request to pintiv's API has the
+package's name and version, then this SDK's, as its user agent (`pintiv-react-native/<version>
+pintiv-ios/<version>`, `pintiv-flutter/…`, `pintiv-capacitor/…` or `pintiv-kmp/…`), in place of iOS's
 (and of the error report's fixed one; the images and thumbnails that load from pintiv's API host keep
 iOS's, and Google and Apple sign-in's page opens with the in-app browser's own); the project settings, usage counts and "Where users may get stuck" requests carry the
-package as `X-Pintiv-Platform` (`react_native`, `flutter` or `capacitor`) and its version as
+package as `X-Pintiv-Platform` (`react_native`, `flutter`, `capacitor` or `kmp`) and its version as
 `X-Pintiv-Sdk-Version`, with this SDK's version in `X-Pintiv-Native-Sdk-Version` and
 `X-Pintiv-Os: ios`; and feedback's SDK version is the package's. Nothing about the person or the
 device is added. What else a package can give the SDK is under "What is never sent", and an app
@@ -747,18 +767,22 @@ that uses this SDK directly sends none of it.
   app has been active 3 seconds, only while usage counts and `isEnabled` are on), every time feedback opens (`open()`, `pointOut`,
   `pinHere`, shake and the screenshot feedback prompt), and on a shake or system screenshot that may open
   feedback (not on an excluded screen, while feedback is open, or for the system's shake to undo;
-  even when shake or the prompt then turns out to be off); when the app comes back to the foreground
-  with settings a minute old or more (never before feedback was first asked to open in this launch);
-  and for the intro tour (from the second visit, until its first tip has shown, only when the app
+  even when shake or the prompt then turns out to be off); when the floating button first shows in a
+  launch; on each return to the foreground after feedback was first asked to open in this launch or
+  while the floating button is on, whatever the settings' age; for "Is this fixed for you?"'s check
+  (below); and for the intro tour (from the second visit, until its first tip has shown, only when the app
   set no tour anchor; at most once a launch, and once a day after a fetch that worked). Bounded as
   under "Open feedback" (once settings are cached, none within 5 seconds of the last and 60 an hour
-  at most; one at a time). Besides the project key and the install ID, its headers are the platform
+  at most; one at a time). When the last answer came with an `ETag`, the request carries it as
+  `If-None-Match`, and a `304` keeps the settings in use (the `ETag` is kept in memory only).
+  Besides the project key and the install ID, its headers are the platform
   (`X-Pintiv-Platform: ios`), the SDK version (`X-Pintiv-Sdk-Version`) and the app's bundle ID
   (`X-Pintiv-App-Id`, left out when it isn't a plain bundle ID), and for App Review the kind of
   build (`X-Pintiv-Build`: `debug`, `testflight`, `internal` or `store`) and the app's version and
-  build number (`X-Pintiv-App-Version`, `X-Pintiv-App-Build`). When feedback opens and on a
-  return to the foreground, also the identity token from `identify(token:)` when your app gave
-  one; for an open from a Send feedback button named with `placement:`, that name
+  build number (`X-Pintiv-App-Version`, `X-Pintiv-App-Build`). Also the identity token from
+  `identify(token:)` when your app gave one (and, for "Is this fixed for you?"'s check, the sign-in
+  session too, when there is one), except on "Where users may get stuck"'s daily request, which
+  carries neither; for an open from a Send feedback button named with `placement:`, that name
   (`X-Pintiv-Placement`) and the screen name (`X-Pintiv-Screen`). Nothing else about the user, and
   nothing about the device or the OS.
 - **App Review**, in tester builds only (never an App Store install) and while the project's
@@ -835,16 +859,37 @@ that uses this SDK directly sends none of it.
   feedback. Opening an item's thread marks its new replies seen; a separate "seen" mark goes only
   when that thread didn't load. Thumbnails of their own
   screenshots load only from pintiv's API host, with no project key, install ID, token or cookie.
+- **"Is this fixed for you?"**, only for a person who sent feedback the team then
+  fixed and accepted: once the app has been active 3 seconds (never at launch), at most every 15
+  minutes and only on an install that sent feedback or where the app identified a person or a
+  pintiv sign-in is kept, the project settings request above, with the identity token and the
+  sign-in session when there are any (`X-Pintiv-Session`), which tell pintiv whose fix to ask about.
+  The answer may carry one ask: the start of the person's own comment (140 characters at most), the
+  report's ID, the version the fix shipped in and the report's details (when it was sent, the app
+  version and screen it came from, and a signed link to its thumbnail that expires in minutes), kept
+  in memory only. When the card shows, `POST /v1/sdk/fix-asks/{id}/shown` (no body), and the
+  thumbnail, loaded once from that link on the API's own host with no key, token, session or
+  cookie (never past its expiry, never retried; the link is never logged). Only from an older
+  server that leaves a detail out, and with My feedback on, the person's own list (as My feedback
+  reads it) for the card's thumbnail and date. The answer (`POST
+  /v1/sdk/fix-asks/{id}/answer`, with the app's version): `fixed`, `not_now` (Not now, ✕ or a tap
+  outside the card) or `still_happening` with the text the person typed (optional, at most 1,000
+  characters) and, when "Attach this screen" is left on, a JPEG of the screen behind the card
+  (at most 1,600 pixels on its long side, without the keyboard; one over 2 MB is left out and the
+  answer goes without it), masked in memory as Screenshot privacy says before it is encoded (never on a screen the app or
+  the project excludes). It lands in their feedback's thread. The identity token and sign-in session
+  go with both, when there are any.
 - **The build kind** (the `X-Pintiv-Build` header), on the project settings request, each feedback
-  sent, App Review's requests (review pins included) and the pins, similar feedback and My feedback
-  requests only:
+  sent, App Review's requests (review pins included), the pins, similar feedback and My feedback
+  requests, and "Is this fixed for you?"'s shown and answer requests only:
   `debug`, `testflight`, `internal` (the app uses `.staging`) or `store`,
   so the API can tell test builds from store builds. TestFlight is told by the name of the app's
   receipt file; the file is never read.
 - The identity token and the sign-in session, when there are any, go with each feedback sent and
   each pins (review pins included), similar feedback and My feedback request, so pintiv knows whose
-  feedback is whose. App Review's screens and taps, and the project settings requests feedback
-  opens make, carry the identity token alone.
+  feedback is whose. App Review's screens and taps, and the project settings requests, carry the identity token
+  alone (but "Is this fixed for you?"'s check, which carries both, and "Where users may get
+  stuck"'s daily request, which carries neither).
 - **Sign-in**, only when the user signs in: the email address and the code they type; for Google
   and Apple, the provider gives pintiv the email address and, when it has one, the person's name.
   `reset()` asks pintiv to end the session for the project and host in use.
@@ -853,12 +898,15 @@ that uses this SDK directly sends none of it.
   launch, a few seconds after the first time, in the
   background; never over a network in Low Data Mode, never retried (offline, it's dropped) and
   never stored. It holds only: `platform`
-  (`ios`), `sdkVersion`, `osName` (`iOS`) and `osVersion` (`26.5`), `kind` (the error's type, such
+  (`ios`; under pintiv's React Native, Flutter, Capacitor or Kotlin Multiplatform SDK, that SDK's
+  key: `react_native`, `flutter`, `capacitor` or `kmp`), `sdkVersion` (this SDK's, or under one of
+  those SDKs, its own), `osName` (`iOS`) and `osVersion` (`26.5`), `kind` (the error's type, such
   as `NSInvalidArgumentException`, or a Swift error's type name), `where` (the part of pintiv:
   `start`, `open`, `button`, `shortcut`, `sheet`, `identity`, `outbox`, …), `stack` (one frame:
-  pintiv's own file name, function and line where it was caught; never your code's, never a path)
-  and `count` (how many times it happened in the few seconds before the report went; later
-  repeats in that launch aren't sent). No message (an exception's reason can
+  pintiv's own file name, function and line where it was caught; never your code's, never a path),
+  `count` (how many times it happened in the few seconds before the report went; later repeats in
+  that launch aren't sent) and `severity` (`crash`: what pintiv was doing failed, and feedback is
+  off until the next launch; this SDK sends no `warning` reports yet). No message (an exception's reason can
   hold your app's text), nothing about the app, the screen or the device beyond the iOS version,
   nothing about the person (no install ID, identity token, user ID or text) and no screenshot.
   `diagnostics: false` turns these reports off; pintiv still catches its errors and hides its
@@ -903,7 +951,9 @@ is about, only `target: screen`.
   it) and its listeners for its own randomly named events. It stores nothing and sends nothing: the boxes are used on the device to paint the masks. `webViewCoveredWhole`
   counts carry a reason only (below).
 - Text from a view a cross-platform package answers for. pintiv's Capacitor plugin answers for
-  its app's web view, and pintiv's Flutter package for its Flutter views, which the SDK's own view
+  its app's web view, pintiv's Flutter package for its Flutter views, and pintiv's Kotlin
+  Multiplatform SDK for its Compose Multiplatform views (a Compose view with no answer, or with a
+  dialog or popup layer inside it, is covered whole), which the SDK's own view
   walk can't see into: before each screenshot, the SDK asks it, through a hook that isn't public
   API, and it gives the SDK only boxes, keys and, for an element in a list that scrolls, that
   list's scroll offset. Masks: boxes to cover, as password and one-time-code fields (covered at
@@ -947,15 +997,18 @@ can see where people stop and how long each step takes (`POST /v1/sdk/events`, t
 host). The `configure` call itself sends none (counts about saved feedback sent or deleted go
 in the next batch), and no counts at all are sent while `isEnabled` is false.
 
+- **"Is this fixed for you?":** `reporterAskShown`, `reporterAskAnswered` (with `answer`: `fixed` or
+  `still_happening`) and `reporterAskDismissed` (Not now, ✕ or a tap outside). Never the comment,
+  what was typed, the report or the version.
 - **Which steps:** the events `onEventWithProperties` gives the app (feedback opened, pin placed, comment sheet
   shown, Send tapped, sent, cancelled, feedback saved offline, a tour tip shown, feedback edited,
   archived, restored or deleted, a web view covered whole, Sample feedback shown or opened and its
   reply shown, and in tester builds App Review's screen saved or skipped, a review pin's thread
   opened and the open-a-screen tip shown or dismissed, a kept comment offered, continued or
-  discarded, the pin nudged, Upvote instead and its Undo, the reply dot shown and a new reply
+  discarded, the comment sheet closed, "Discard your comment?" shown and answered, the pin nudged, Upvote instead and its Undo, the reply dot shown and a new reply
   opened, a fixed pin opened, the update nudge shown, a bubble of pins spread, What's sent opened,
-  a comment on the whole screen started and sent, a reaction added or removed, the emoji picker
-  opened or searched, …), each with the
+  a comment on the whole screen started and sent, an image attached or removed and the image limit
+  reached, a reaction added or removed, the emoji picker opened or searched, …), each with the
   time it happened. While feedback is open, each also says how many milliseconds since it opened,
   how it was opened (`button`, `placement` for a button named with `placement:` (never its name),
   `shake`, `pin_here`, `point_out` or `other`) and whether it has a
@@ -966,8 +1019,11 @@ in the next batch), and no counts at all are sent while `isEnabled` is false.
   carry a count, a yes/no or a fixed value: on `opened`, whether the app turned haptics on; the pins
   shown (and how they were placed); the pin scope (mine or all), the number of filters and which
   of them differ from the defaults (a yes or no for each, never a value); what a reaction was on
-  (`feedback`, `reply` or `team_reply`) and where an upvote came from (`box` or `picker`); that a
-  pin was dropped again after the field was swiped down (`swipe_down`); where feedback was archived
+  (`feedback`, `reply` or `team_reply`) and where an upvote came from (`box`, the upvote box: 👍 is an ordinary reaction); that a
+  pin was dropped again after the field was swiped down (`swipe_down`) or closed with its ×
+  (`close_button`); on closing the comment sheet, how (`close_button` or `swipe_down`), whether the
+  comment was kept and whether pin mode stays on (yes or no); the answer to "Discard your comment?"
+  (`keep` or `discard`); where feedback was archived
   or restored from (`menu`, `toast` or `my_feedback`); which sample was opened (1 to 3); why a web
   view was covered whole (`timeout`, `script_error`, `js_off`, `loading`, `zoom`, `frame`,
   `closed_root` or `no_root_watch`; never a URL or anything from the page); why App Review skipped
@@ -976,9 +1032,9 @@ in the next batch), and no counts at all are sent while `isEnabled` is false.
   picked, skin tone included) and where it was picked (`long_press`, `frequent`, `search` or
   `picker`); how many pins a spread bubble held; where a comment on the whole screen started
   (`pill` or `voiceover`), where the screenshot was turned off (`preview`) and how many emoji an
-  emoji picker search found (never what was typed); on a sent comment, its length as a
-  range (such as `20-49`), whether it kept its screenshot, how many images it had and whether it
-  had drawing and updates; the
+  emoji picker search found (never what was typed); on an image attached, how many were added and how (`picker`), never the image; on a sent comment,
+  its length as a range (such as `20-49`), whether it kept its screenshot, how many images it had
+  (a count, never an image or anything from it) and whether it had drawing and updates; the
   similar feedback found; the drawing tool; the side "Go to the screen"'s pin moved to, and how many
   saved items were sent while it was open; the tour tip; how long saved feedback waited; why one was
   deleted.
@@ -1092,10 +1148,25 @@ screenshot, screen recording, video, text, tap position or user ID.**
 
 ### What the SDK keeps on the device
 
-The SDK writes files only for feedback saved offline, for a comment kept for "Continue your
+The SDK writes files only for feedback saved offline, for answers to "Is this fixed for you?" not
+sent yet, for a comment kept for "Continue your
 comment?", for "Where users may get stuck"'s counts not yet sent and, in tester builds with App
 Review on, for its screens that couldn't be sent yet.
 
+- **Answers to "Is this fixed for you?" not sent yet** (`Application Support/pintiv/fix-answers`,
+  in the same format as feedback saved offline): an answer is written there before it is sent, and
+  stays when it found no connection, the server couldn't take it yet, or the identity token had
+  expired: the ask's ID, the answer, the text typed with "Still happening", its masked JPEG when one
+  was attached, the app's version, when it was answered, the project key, the API host, the install
+  ID, one-way hashes (HMAC-SHA256, the saved feedback's key) of the identified user's ID and of the
+  sign-in session, how many tries failed and when it may be tried again. Sent only from the same
+  install and as the same person (an answer made with nobody identified goes with no identity), when
+  the network comes back, the app is next in front for 3 seconds, or its wait after a failed try is
+  over. At most 10 answers or 50 MB (the oldest go first), each for 7 days at most. Excluded from
+  backups, with your app's default data protection, written and read off the main thread. Deleted
+  when sent, when the server refuses it for good, after 8 failed tries, and on `reset()`.
+  One flag in UserDefaults, `pintivSentFeedback`, says this install has sent feedback (so an install that never did makes no
+  request for the ask); `reset()` removes it.
 - **Feedback saved offline** (`Application Support/pintiv/outbox` in your app's container), after a
   send that found no connection or that the server couldn't take yet, and, while a send is under
   way, the feedback being sent (removed when the send ends): each item's request as it would
@@ -1139,7 +1210,7 @@ Review on, for its screens that couldn't be sent yet.
   (this app only, this device, never synced), and beside it a one-way hash of the signed-in
   person's email address (the address itself isn't kept), so saved feedback goes only with that
   person's session. `reset()` deletes them all; pintiv's server is asked
-  to end only the one for the project and host in use. Before feedback is first written to the outbox
+  to end only the one for the project and host in use. Before an answer to "Is this fixed for you?" is first saved, before feedback is first written to the outbox
   (at Send, which keeps it there while it uploads, or saved offline), before an identified person's
   comment is first kept for "Continue your comment?", or at the
   first pintiv sign-in (for the hash of the signed-in person), a random key for their one-way hashes (so a hash can't be matched against guessed user IDs off the
@@ -1157,11 +1228,14 @@ Review on, for its screens that couldn't be sent yet.
   - one yes/no: whether nothing was set and no feedback was sent or saved since the last
     `reset()` (so a `reset()` with nothing to forget does nothing);
   - in tester builds, App Review's dismissed tips (above);
+  - one yes/no, `pintivSentFeedback`: whether this install has sent feedback (so an install that
+    never did asks nothing for "Is this fixed for you?"). `reset()` removes it;
   - the emoji picker's last picks (at most 16 emoji, for Frequently used) and its skin tone (0 to
     5), written once the picker is used and read only when it opens. `reset()` removes both.
 - **Application Support/pintiv/draft:** one comment closed before Send (or whose send failed
-  without being saved offline), for "Continue your comment?": its text, its masked screenshot
-  (masks painted in; never an unmasked image), its images, the pin and what it points at (or that
+  without being saved offline), for "Continue your comment?": its text, its screenshot as
+  Screenshot privacy masked it (masks painted in; at "Hide nothing" only password and one-time-code
+  fields are masked), its images, the pin and what it points at (or that
   it is on the whole screen), the drawing's marks, the feedback type, the screenshot's size,
   orientation, scale, safe areas, whether the keyboard was up and the Screenshot privacy level it
   was masked at, the screen's name, the updates choice, its idempotency key and times (and whether
@@ -1180,7 +1254,9 @@ Review on, for its screens that couldn't be sent yet.
   the pins shown on the screen and their threads (replies, reactions, the reply dot and "Fixed
   in"),
   the My feedback list and its thumbnails (at most 60), the images on the person's own comments and replies shown in a thread (at most 60), App Review's review pins and their threads,
-  Sample feedback (and whether feedback was sent with the sandbox key in this launch, after which
+  "Is this fixed for you?"'s ask (the start of the comment, the feedback's details and its
+  thumbnail's link), the card's thumbnail and a "Still happening" screenshot until it is sent or
+  saved, Sample feedback (and whether feedback was sent with the sandbox key in this launch, after which
   the samples don't show again), the web fields' boxes for a screenshot, a cross-platform package's
   last answer for each view it answers for (boxes, keys and routes; see "What is never sent"), and the
   anonymous counts not yet sent (at most 100). All of it goes when the app is terminated.
@@ -1196,7 +1272,8 @@ which Xcode adds to your app's privacy report:
 - no tracking, and no tracking domains;
 - collected, linked to the user, for App Functionality only, never for tracking: other user content
   (the comment, also while typing for similar feedback, the screenshot, drawn marks, replies (a
-  tester's replies on review pins included) and edits), photos or videos (the images a person
+  tester's replies on review pins included), edits, and the text and screenshot of a "Still
+  happening" answer to "Is this fixed for you?"), photos or videos (the images a person
   attaches to a comment or a reply, up to 3, picked in the system's photo picker),
   email address and name (only after the user signs in, or from your identity token), user ID
   (only when your app passes an identity token), product
@@ -1214,7 +1291,7 @@ which Xcode adds to your app's privacy report:
   `diagnostics: false`);
 - two required-reason APIs: UserDefaults, reason `CA92.1` (the SDK's own keys in your app's
   defaults: the install ID per host, the kept Appearance and branding, the kept `stuckSignals`, the tour state,
-  the pin's side and height, the emoji picker's last picks and skin tone, the reset marker and App Review's dismissed tips), and the system boot time, reason `35F9.1` (`CACurrentMediaTime`, to time
+  the pin's side and height, the emoji picker's last picks and skin tone, the reset marker, whether this install has sent feedback and App Review's dismissed tips), and the system boot time, reason `35F9.1` (`CACurrentMediaTime`, to time
   durations on the device; only durations leave it).
 
 How you answer Apple's App Privacy questions is your call; the facts above are what the SDK

@@ -25,8 +25,12 @@ public enum PintivCaptureBench {
         public let totalMilliseconds: Double
     }
 
-    /// The capture modes' names, in a stable order (the modes' declaration order).
+    /// The capture modes' names, in a stable order (the modes' declaration order). `drawHierarchy`
+    /// among them is the bench's alone: no capture of pintiv's uses it (see `productionModes`).
     public nonisolated static var modes: [String] { PintivCaptureMode.allCases.map(\.rawValue) }
+
+    /// The modes pintiv's own captures use, in the order they're tried (the fallback order).
+    public nonisolated static var productionModes: [String] { PintivCaptureMode.preferenceOrder.map(\.rawValue) }
 
     /// Captures the foreground scene with `mode` alone (no fallback). Returns the result, or the
     /// reason there is none (`unknownMode` for a name that isn't one of `modes`). Never throws.

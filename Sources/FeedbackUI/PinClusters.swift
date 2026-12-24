@@ -137,7 +137,8 @@ enum PinClusters {
     }
 }
 
-/// One bubble: a filled accent circle (36 pt, a 2 pt white ring, a soft shadow) with the count of
+/// One bubble: a filled accent circle (36 pt, a 2 pt ring in the accent's edge color: white, or the
+/// dark ink on a light accent, as its count; a soft shadow) with the count of
 /// the pins under it. Its touch target is 44 pt. VoiceOver reads it as one element ("4 pins");
 /// activating it spreads them.
 final class PinClusterBubbleView: UIControl {
@@ -149,13 +150,17 @@ final class PinClusterBubbleView: UIControl {
     /// The pins under it, as pin mode keys them.
     var members: [PinsModeController.ClusterMember] = []
 
+    /// The ring's and the count's color (`PinEdge`).
+    private var edgeColor: UIColor
+
     init(theme: PintivTheme) {
+        edgeColor = PinEdge.color(on: theme.primary)
         super.init(frame: CGRect(x: 0, y: 0, width: Self.touchSide, height: Self.touchSide))
         circle.isUserInteractionEnabled = false
         circle.backgroundColor = theme.primary
         circle.layer.cornerRadius = Self.diameter / 2
         circle.layer.borderWidth = 2
-        circle.layer.borderColor = UIColor.white.cgColor
+        applyRingColor()
         // The design's shadow: #040838 at 20 %, 2 pt down, a 6 pt blur.
         circle.layer.shadowColor = UIColor(red: 0x04 / 255.0, green: 0x08 / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor
         circle.layer.shadowOpacity = 0.2
@@ -166,7 +171,7 @@ final class PinClusterBubbleView: UIControl {
         label.font = .systemFont(ofSize: 15, weight: .semibold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.6
-        label.textColor = theme.onPrimary
+        label.textColor = edgeColor
         circle.addSubview(label)
         isAccessibilityElement = true
         accessibilityTraits = .button
@@ -177,9 +182,26 @@ final class PinClusterBubbleView: UIControl {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    /// A fresh config's Branding: the accent fill, its ring and count in the new edge color.
+    func apply(theme: PintivTheme) {
+        edgeColor = PinEdge.color(on: theme.primary)
+        circle.backgroundColor = theme.primary
+        label.textColor = edgeColor
+        applyRingColor()
+    }
+
     func setCount(_ count: Int) {
         label.text = "\(count)"
         accessibilityLabel = AnswersPinsStrings.clusterLabel(count)
+    }
+
+    private func applyRingColor() {
+        circle.layer.borderColor = edgeColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyRingColor() }
     }
 
     override func layoutSubviews() {

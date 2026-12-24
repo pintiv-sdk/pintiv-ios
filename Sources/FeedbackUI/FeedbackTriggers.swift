@@ -55,11 +55,14 @@ final class FeedbackTriggers {
     /// With a config in use: the wait for the fresh one (600 ms at most), or nil when no request
     /// is due. As an open's.
     var freshDecision: @MainActor () -> (@Sendable () async -> OpenDecision?)? = { FeedbackSession.shared.freshDecision() }
-    /// The app came back to the foreground: a config in use a minute old or more is asked for
-    /// again, off the main thread (nothing without one). Never from a unit-test process.
+    /// The app came back to the foreground: the config is asked for again, whatever its age, off
+    /// the main thread. Never from a unit-test process.
     var foregroundRefresh: @MainActor () -> Void = { FeedbackTriggers.liveForegroundRefresh() }
-    /// Whether feedback was asked to open in this process: before that, the foreground asks nothing.
+    /// Whether feedback was asked to open in this process: before that (and with nothing of
+    /// pintiv's on screen), the foreground asks nothing.
     var feedbackAskedToOpen: @MainActor () -> Bool = { FeedbackSession.shared.hasAskedToOpen }
+    /// Whether something of pintiv's that follows the config shows (the floating button).
+    var pintivShown: @MainActor () -> Bool = { FeedbackTriggers.floatingButtonWanted }
     /// The config's feature levels (nil: no features client, so every feature is off).
     var featuresSetup: @MainActor () -> FeaturesSetup? = { FeedbackSession.shared.servicesProvider().features?.featuresSetup() }
     var environment: @MainActor () -> PinsGate.Environment = { PinsGate.currentEnvironment }
@@ -129,19 +132,27 @@ final class FeedbackTriggers {
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            PintivFailSafe.onMain(.config) {
-                let triggers = FeedbackTriggers.shared
-                if triggers.feedbackAskedToOpen() { triggers.foregroundRefresh() }
-            }
+            PintivFailSafe.onMain(.config) { FeedbackTriggers.shared.cameToForeground() }
         }
         ShakeHook.installOnce()
     }
 
+    /// The app came back to the foreground: the config is asked for again, whatever its age, when
+    /// something of pintiv's shows (the floating button) or feedback was asked to open in this
+    /// process; a change restyles what shows (`LiveConfig`).
+    func cameToForeground() {
+        if feedbackAskedToOpen() || pintivShown() { foregroundRefresh() }
+    }
+
+    /// The app shows pintiv's floating button (`showsFloatingButton`), even while the config in use
+    /// hides it (feedback off): its return asks again, so turning feedback back on shows it.
+    static var floatingButtonWanted: Bool {
+        PintivStore.shared.read(\.showsFloatingButton) || FloatingButtonController.shared.isVisible
+    }
+
     /// The live foreground refresh: the bounds' check and the request start off the main thread.
     static func liveForegroundRefresh() {
-        guard !NetworkBridge.isUnitTestProcess else { return }
-        let network = NetworkBridge.network
-        Task.detached(priority: .utility) { network.refreshConfigOnForeground() }
+        LiveConfig.shared.refresh(.moment)
     }
 
     private func disarm() {
@@ -362,6 +373,7 @@ final class FeedbackTriggers {
         freshDecision = { FeedbackSession.shared.freshDecision() }
         foregroundRefresh = { FeedbackTriggers.liveForegroundRefresh() }
         feedbackAskedToOpen = { FeedbackSession.shared.hasAskedToOpen }
+        pintivShown = { FeedbackTriggers.floatingButtonWanted }
         featuresSetup = { FeedbackSession.shared.servicesProvider().features?.featuresSetup() }
         environment = { PinsGate.currentEnvironment }
         isFeedbackBusy = {

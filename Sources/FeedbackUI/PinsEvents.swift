@@ -9,7 +9,7 @@ enum PinsUIEvent: Equatable {
     case shown(count: Int, anchored: Int, byScroll: Int, byScreen: Int, offscreen: Int)
     case opened
     case stepped
-    /// The upvote given or taken back: from the thread's upvote box, or 👍 in its reaction picker.
+    /// The upvote given or taken back: from the thread's upvote box (the only way to it).
     case upvoted(from: PinThreadModel.UpvoteSource)
     case unupvoted(from: PinThreadModel.UpvoteSource)
     case replySent
@@ -19,7 +19,7 @@ enum PinsUIEvent: Equatable {
     /// "Show N pins": the badge's count, and which filters differ from their defaults (names only).
     case filtersApplied(count: Int, filters: [PinFilterField])
     case screenshotRemoved
-    /// A reaction other than thumbs up (which is `upvoted`/`unupvoted`) was given or taken back.
+    /// A reaction, 👍 included (an ordinary one), was given or taken back.
     /// For the tests' log only: the thread's model sends `reactionAdded`/`reactionRemoved` itself
     /// (`CommentEvents.reaction`, in pin mode), so nothing is mapped here.
     case reacted(PinReactionKey, on: Bool)
@@ -63,7 +63,9 @@ enum PinsEvents {
     }
 
     /// `shown`'s counts for a set of placements.
-    nonisolated static func shown(_ placements: [PinPlacement]) -> PinsUIEvent {
+    nonisolated static func shown(_ all: [PinPlacement]) -> PinsUIEvent {
+        // A pin whose anchor isn't on the sheet on show isn't shown.
+        let placements = all.filter { $0.kind != .notHere }
         var anchored = 0, byScroll = 0, byScreen = 0, offscreen = 0
         for placement in placements {
             switch placement.kind {
@@ -71,6 +73,7 @@ enum PinsEvents {
             case .byScroll: byScroll += 1
             case .byScreen: byScreen += 1
             case .offscreenAbove, .offscreenBelow: offscreen += 1
+            case .notHere: break
             }
         }
         return .shown(count: placements.count, anchored: anchored, byScroll: byScroll, byScreen: byScreen,

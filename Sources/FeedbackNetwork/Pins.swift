@@ -82,11 +82,29 @@ package enum PinsScope: String, Sendable, Equatable, CaseIterable {
     case all
 }
 
-/// `since`, from the filters' "When".
+/// The filters' "When". The raw values name the choices on this side only (the filter chips'
+/// identifiers): the request sends `since` as a date-time (`parameter(now:)`), never them.
 package enum PinsSince: String, Sendable, Equatable, CaseIterable {
     case last7Days = "7d"
     case last30Days = "30d"
     case allTime = "all"
+
+    /// How many days back the window starts; nil for all time.
+    package var days: Int? {
+        switch self {
+        case .last7Days: return 7
+        case .last30Days: return 30
+        case .allTime: return nil
+        }
+    }
+
+    /// `GET /v1/sdk/pins`'s `since`, as the spec's `date-time`: `now` (the network's clock) minus
+    /// the days, in UTC to the millisecond (`2026-12-15T20:23:45.000Z`), as the Android SDK sends
+    /// it. Nil for all time: the parameter is left out.
+    package func parameter(now: Date) -> String? {
+        guard let days else { return nil }
+        return UsageUploader.sentAtFormatter.string(from: now.addingTimeInterval(-Double(days) * 86_400))
+    }
 }
 
 /// `GET /v1/sdk/pins`'s query.
@@ -132,8 +150,12 @@ package struct PinSummary: Sendable, Equatable, Identifiable {
     package var mine: Bool
     /// This person upvoted it.
     package var upvoted: Bool
-    /// The start of the comment.
+    /// The start of the comment: the server sends its first `serverPreviewLength` code points,
+    /// cut wherever that falls (even mid-word), so a preview that long may be only part of it.
     package var preview: String
+    /// When it was sent (nil from an older server): the thread's header shows its date from the
+    /// first frame.
+    package var createdAt: Date?
     package var anchor: PinAnchor?
     /// The five reactions in the spec's order, then any other emoji given (empty when the answer
     /// had none).
@@ -152,7 +174,9 @@ package struct PinSummary: Sendable, Equatable, Identifiable {
     package init(id: String, number: Int, x: Double, y: Double, statusId: String? = nil, type: FeedbackType? = nil,
                  version: String? = nil, upvotes: Int = 0, replies: Int = 0, mine: Bool = false, upvoted: Bool = false,
                  preview: String = "", anchor: PinAnchor? = nil, reactions: [PinReaction] = [], editedAt: Date? = nil,
-                 byline: PinByline? = nil, newReply: Bool = false, fixed: Bool = false, fixedIn: String? = nil) {
+                 byline: PinByline? = nil, newReply: Bool = false, fixed: Bool = false, fixedIn: String? = nil,
+                 createdAt: Date? = nil) {
+        self.createdAt = createdAt
         self.byline = byline
         self.newReply = newReply
         self.fixed = fixed
@@ -363,7 +387,8 @@ package struct PinsSetup: Sendable, Equatable {
 // MARK: Reactions and images
 
 /// A reaction: any one emoji (`ReactionEmoji`). The older five (`SdkReactionState`'s old keys,
-/// `allCases`, in the spec's order) keep their keys; on the feedback `thumbsUp` is the upvote.
+/// `allCases`, in the spec's order) keep their keys; `thumbsUp` is an ordinary reaction everywhere,
+/// on the feedback too, apart from the upvotes.
 package struct PinReactionKey: Sendable, Hashable {
     /// The emoji, as the server stores it (a lone emoji that has an emoji form with U+FE0F, such
     /// as ❤, with it).

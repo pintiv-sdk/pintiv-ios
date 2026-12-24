@@ -126,28 +126,74 @@ private extension CGRect {
     var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 
-/// The dashed outline around the element under the pin.
+/// The outline around the element under the pin: the accent's 2 pt dashed line between two 2 pt
+/// rings in its edge color (white, or the dark ink on a light accent: `PinEdge`), one outside it
+/// and one inside, so one of the two tones stands out on any screen. The view's frame is the
+/// element's grown by `outset`; the dashed line sits 1 to 3 pt outside the element.
 final class ElementOutlineView: UIView {
+    /// How far the view's frame reaches past the element's: the outer ring and the dashed line.
+    static let outset: CGFloat = 5
+    static let lineWidth: CGFloat = 2
+    private let outerRing = CAShapeLayer()
+    private let innerRing = CAShapeLayer()
     private let shape = CAShapeLayer()
+    private var color: UIColor
+    private var edgeColor: UIColor
 
     @_optimize(size)
     init(color: UIColor) {
+        self.color = color
+        edgeColor = PinEdge.color(on: color)
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         isAccessibilityElement = false
-        shape.fillColor = UIColor.clear.cgColor
-        shape.strokeColor = color.cgColor
-        shape.lineWidth = 2
+        for ring in [outerRing, innerRing, shape] {
+            ring.fillColor = UIColor.clear.cgColor
+            ring.lineWidth = Self.lineWidth
+            layer.addSublayer(ring)
+        }
         shape.lineDashPattern = [5, 4]
-        layer.addSublayer(shape)
+        applyColors()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    /// The rings' and the line's colors, resolved for the view's appearance.
+    private func applyColors() {
+        let edge = edgeColor.resolvedColor(with: traitCollection).cgColor
+        outerRing.strokeColor = edge
+        innerRing.strokeColor = edge
+        shape.strokeColor = color.resolvedColor(with: traitCollection).cgColor
+    }
+
+    /// A new accent (a fresh config's Branding, while the outline shows): the line and both rings.
+    func setColor(_ color: UIColor) {
+        self.color = color
+        edgeColor = PinEdge.color(on: color)
+        applyColors()
+    }
+
+    /// The colors as drawn (outer ring, dashed line, inner ring), for tests.
+    var drawnColors: (outer: CGColor?, line: CGColor?, inner: CGColor?) {
+        (outerRing.strokeColor, shape.strokeColor, innerRing.strokeColor)
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyColors() }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        shape.frame = bounds
-        shape.path = UIBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerRadius: 8).cgPath
+        let half = Self.lineWidth / 2
+        for (index, ring) in [outerRing, shape, innerRing].enumerated() {
+            let inset = half + CGFloat(index) * Self.lineWidth
+            let rect = bounds.insetBy(dx: inset, dy: inset)
+            ring.frame = bounds
+            ring.path = rect.width > 0 && rect.height > 0
+                ? UIBezierPath(roundedRect: rect, cornerRadius: max(0, 10 - CGFloat(index) * Self.lineWidth)).cgPath
+                : nil
+        }
     }
 }
