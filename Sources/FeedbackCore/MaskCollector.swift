@@ -32,11 +32,21 @@ import UIKit
 /// ones at every level and `app` ones at `standard`, and, for a web view, the page's password and
 /// one-time-code inputs as above too. With no usable answer (none, late, incomplete, unsettled, a
 /// size that isn't the view's) or while the view is moving, the whole view is covered. A view the
-/// app marked `pintivMasked = true` is covered whole at `standard` as before.
+/// app marked `pintivMasked = true` is covered whole at `standard` as before. A view with a provider
+/// that this capture didn't ask (it got its provider, or its wrapper found it, while the capture
+/// waited for the answers) has no answer: it is covered whole at every level, `none` included, as one
+/// that didn't answer in time.
+///
+/// A view of a UI toolkit that draws every pixel itself (`selfDrawingHostNames`: Flutter's), with no
+/// provider, is covered whole at `standard` and `secureFieldsOnly`, whatever the app's marks say: the
+/// walk can't see its password fields. At `none` nothing in it is covered. Matched by class name (a
+/// subclass counts too), looked up once per collector: an app without the toolkit has no such class,
+/// and its walk checks nothing more.
 ///
 /// A mask for a view an opaque presented sheet certainly hides (`SheetCover`: drawn behind it and
-/// wholly inside its opaque part, the sheet settled) is left out, so the screen under a sheet
-/// never paints its masks over the sheet. A view only partly covered keeps its whole mask.
+/// inside its opaque part, the sheet settled) is trimmed to the part of the view that can be seen,
+/// and left out when none can, so the screen under a sheet never paints its masks over the sheet.
+/// The part of a view outside the sheet's opaque part (above a medium detent, say) keeps its mask.
 @MainActor
 struct MaskCollector {
     /// Hard cap on views walked per capture. Past it, masking is reported as failed and the capture
@@ -51,9 +61,12 @@ struct MaskCollector {
     let webFields: WebFieldScans
     /// What wrapper SDKs answered for their views before this capture.
     let content: PintivContentAnswers
-    /// The views with a content provider (`PintivContentHook`), for the walk before the question,
-    /// which has no answers yet (so their web views are listed in `webViewsToScan`).
+    /// The views with a content provider (`PintivContentHook`): for the walk before the question,
+    /// which has no answers yet (so their web views are listed in `webViewsToScan`), and for the
+    /// render's walks, where one that `content` didn't ask is covered whole.
     let providedViews: [UIView]
+    /// The self-drawing toolkits' view classes this app has (`selfDrawingHostNames`), empty at `none`.
+    private let selfDrawingHosts: [AnyClass]
 
     private(set) var visitedViews = 0
     /// The web views not covered whole by the level, whose fields the probe looks for, in walk order.
@@ -62,6 +75,8 @@ struct MaskCollector {
     private(set) var failed = false
     /// Masks left out because a sheet hides their view (`SheetCover`), in this collector's walks.
     private(set) var coveredBySheet = 0
+    /// Masks cut down to the part of their view a sheet leaves in sight (`SheetCover.visibleParts`).
+    private(set) var trimmedBySheet = 0
     /// The opaque sheets of the window being walked.
     private var covers: [SheetCover.Cover] = []
 
@@ -74,6 +89,21 @@ struct MaskCollector {
         self.webFields = webFields
         self.content = content
         self.providedViews = providedViews
+        selfDrawingHosts = hiding == .none ? [] : Self.selfDrawingHostClasses()
+    }
+
+    /// The class names of views a UI toolkit draws every pixel of itself, so the walk can't find the
+    /// password fields in them: Flutter's view.
+    nonisolated static let selfDrawingHostNames = ["FlutterView"]
+
+    /// The classes of `selfDrawingHostNames` loaded in this app (none without the toolkit).
+    nonisolated static func selfDrawingHostClasses() -> [AnyClass] {
+        selfDrawingHostNames.compactMap { NSClassFromString($0) }
+    }
+
+    /// Whether `view` is one of `classes`, or a subclass of one.
+    static func isSelfDrawingHost(_ view: UIView, among classes: [AnyClass]) -> Bool {
+        classes.contains { view.isKind(of: $0) }
     }
 
     /// Whether a wrapper SDK answers for `view` in this capture: asked, or about to be.
@@ -105,7 +135,13 @@ struct MaskCollector {
             if Self.drawsNothing(view) { continue }
 
             var kind = Self.maskKind(view, hiding: hiding)
-            if kind != .masked && isProvided(view) { kind = .provided }
+            if kind != .masked && isProvided(view) {
+                kind = .provided
+            } else if !selfDrawingHosts.isEmpty, kind != .masked,
+                      Self.isSelfDrawingHost(view, among: selfDrawingHosts) {
+                // A Flutter view nothing answers for: the walk can't see its password fields.
+                kind = .masked
+            }
             switch kind {
             case .masked:
                 let rect = Self.windowRect(of: view, in: window).intersection(clip)
@@ -208,7 +244,8 @@ struct MaskCollector {
     private mutating func coverContent(of view: UIView, visibleRect: CGRect, in window: UIWindow,
                                        windowFrameOnCanvas: CGRect) -> Bool {
         let isWebView = PintivWebViews.isWebView(view)
-        // Before the question (the walk that lists the web views to scan): nothing to paint yet.
+        // Before the question (the walk that lists the web views to scan): nothing to paint yet. In
+        // the render's walks: a view that got its provider while the capture waited, never asked.
         if !content.wasAsked(view) {
             if isWebView, !webViewsToScan.contains(where: { $0 === view }) { webViewsToScan.append(view) }
             return append(visibleRect, of: view, windowFrameOnCanvas: windowFrameOnCanvas)
@@ -263,15 +300,22 @@ struct MaskCollector {
         return nil
     }
 
-    /// Appends a mask for `view` (window coordinates in, canvas points stored), unless an opaque
-    /// sheet certainly hides it there (`SheetCover.hides`): then it's left out and counted. Returns
-    /// false, and marks the collection failed, when the mask cap is reached.
+    /// Appends a mask for `view` (window coordinates in, canvas points stored), less what opaque
+    /// sheets certainly hide of it (`SheetCover.visibleParts`): left out when they hide all of it,
+    /// cut to the parts in sight when they hide some, each counted. Returns false, and marks the
+    /// collection failed, when the mask cap is reached.
     private mutating func append(_ windowRect: CGRect, of view: UIView, windowFrameOnCanvas: CGRect) -> Bool {
-        if !covers.isEmpty, SheetCover.hides(windowRect, of: view, covers: covers) {
+        guard !covers.isEmpty else { return append(windowRect, windowFrameOnCanvas: windowFrameOnCanvas) }
+        let parts = SheetCover.visibleParts(of: windowRect, of: view, covers: covers)
+        if parts.isEmpty {
             coveredBySheet += 1
             return true
         }
-        return append(windowRect, windowFrameOnCanvas: windowFrameOnCanvas)
+        if parts.count != 1 || parts[0] != windowRect { trimmedBySheet += 1 }
+        for part in parts {
+            guard append(part, windowFrameOnCanvas: windowFrameOnCanvas) else { return false }
+        }
+        return true
     }
 
     /// Appends a mask (window coordinates in, canvas points stored). Returns false, and marks the

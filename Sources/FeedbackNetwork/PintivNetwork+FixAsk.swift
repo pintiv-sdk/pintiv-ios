@@ -69,7 +69,8 @@ extension PintivNetwork {
     /// in memory answers without a request. Off the main thread.
     @_optimize(size) package func fetchFixAsk() async -> FixAskOffer? {
         guard let credentials = credentials(identity: true, session: true) else { return nil }
-        let config = await configStore.load(credentials: credentials, transport: transport)
+        // A fresh copy fetched for someone else (before a sign-in, or without the session) is asked again.
+        let config = await configStore.load(credentials: credentials, transport: transport, forPerson: true)
         return config.flatMap { FixAskOffer($0, scope: credentials.scope) }
     }
 

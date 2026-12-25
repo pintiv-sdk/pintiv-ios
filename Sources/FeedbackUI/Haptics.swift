@@ -59,8 +59,6 @@ enum Haptics {
     static func similarUpvoted() { play(.impact(.light)) }
     /// A long press removed the pin.
     static func pinRemoved() { play(.impact(.light)) }
-    /// A drag in pin mode left the frozen screen to scroll.
-    static func leftToScroll() { play(.selection) }
 
     // MARK: Preparing
 

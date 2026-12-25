@@ -935,6 +935,10 @@ final class SandboxSamplesController: NSObject {
     let callout: SamplePillView
     /// The person's own sent pin the "Your feedback" card points at.
     private weak var ownPin: SentPinView?
+    /// Its comment, for the card shown again (on screen only).
+    private var ownComment = ""
+    /// It landed: the card no longer opens on it (its real thread does).
+    private var ownLanded = false
     private var replyTask: Task<Void, Never>?
     /// The sample reply showed in this pin mode (it shows once).
     private(set) var replyShown = false
@@ -1288,7 +1292,9 @@ final class SandboxSamplesController: NSObject {
         guard !isTornDown, !replyShown, replyTask == nil else { return }
         closeCard()
         ownPin = pin
-        let model = SampleThreadModel(kind: .own(comment: SandboxSamples.shownComment(comment)), appName: context.appName)
+        ownLanded = false
+        ownComment = SandboxSamples.shownComment(comment)
+        let model = SampleThreadModel(kind: .own(comment: ownComment), appName: context.appName)
         showCard(model, as: .own)
         let clock = context.clock
         replyTask = Task { @MainActor [weak self, weak model] in
@@ -1309,6 +1315,46 @@ final class SandboxSamplesController: NSObject {
                 // Cancelled (Undo, the card closed, pin mode ended): nothing more shows.
             }
         }
+    }
+
+    /// Whether a tap on `pin` shows the "Your feedback" card: it's the one the card is for, until it lands.
+    func showsOwnBox(for pin: SentPinView) -> Bool {
+        !isTornDown && ownPin === pin && !ownLanded
+    }
+
+    /// A tap on the person's own sent pin before it lands: the card closes, or shows again (with the
+    /// 🔥 and the sample reply once they showed).
+    @_optimize(size)
+    func toggleOwnBox() {
+        guard !isTornDown, ownPin != nil else { return }
+        if openCard == .own {
+            closeCard()
+            return
+        }
+        closeCard()
+        let model = SampleThreadModel(kind: .own(comment: ownComment), appName: context.appName)
+        if replyShown {
+            model.landFire()
+            model.showReply()
+        }
+        showCard(model, as: .own)
+    }
+
+    /// The person's own sent pin landed: the card goes, and a tap on the pin opens its real thread.
+    /// While its 🔥 and sample reply are still on their way, the card stays for them (only the next
+    /// tap on the pin opens the real thread).
+    func ownPinLanded(_ pin: SentPinView) {
+        guard ownPin === pin else { return }
+        ownLanded = true
+        if openCard == .own, replyTask == nil { closeCard() }
+    }
+
+    /// The person's own sent pin was deleted: its card and the timed 🔥 and reply go.
+    func ownPinGone(_ pin: SentPinView) {
+        guard ownPin === pin else { return }
+        if openCard == .own { closeCard() }
+        cancelReply()
+        ownPin = nil
     }
 
     /// Undo: the comment came back, so its card and the timed 🔥 and reply go (they start again

@@ -104,8 +104,8 @@ package enum UsageEventSpec {
         "pickScreenHintShown": [:],
         "pickScreenCancelled": ["sent": count],
         "launcherMoved": ["side": Prop(.oneOf(["left", "right"]), required: true)],
-        "pinModeLeftToScroll": [:],
-        // The web's scroll under pin mode (sdk-web sends it); iOS doesn't.
+        "pinModeLeftToScroll": [:],  // No longer sent: a drag in pin mode scrolls the app (pinModeScrolled).
+        // The app (or the page) scrolling under pin mode, once it settled.
         "pinModeScrolled": ["axis": Prop(.oneOf(["x", "y"]), required: true)],
         "pinRedropped": ["via": Prop(.oneOf(["swipe_down", "close_button"]), required: true)],
         // The comment sheet's × or grabber, counted at the tap.

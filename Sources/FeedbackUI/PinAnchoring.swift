@@ -103,6 +103,18 @@ struct PinPlacement: Equatable {
     /// Where the pin goes, 0 to 1 of the window (the screenshot). For an edge marker, x is the
     /// target's and y is 0 (above) or 1 (below).
     var normalized: CGPoint
+    /// Where the pin's content is now in the window's points, off screen too (unclamped), when it
+    /// was found by its target or its scroll view; nil for a pin placed by its screenshot position.
+    /// Pin mode orders the stepper by it and scrolls the app to bring the pin to the middle.
+    var point: CGPoint? = nil
+    /// The view the pin was found by (its target, its row's list or its scroll view): the scroll
+    /// views above it are the ones that can bring the pin into view. Held weakly.
+    weak var source: UIView?
+
+    /// Equal by where the pin shows (its kind and spot): the view it was found by isn't compared.
+    static func == (lhs: PinPlacement, rhs: PinPlacement) -> Bool {
+        lhs.kind == rhs.kind && lhs.normalized == rhs.normalized
+    }
 }
 
 enum PinPlacer {
@@ -119,6 +131,7 @@ enum PinPlacer {
     /// containers are then found in it alone, and a pin with an anchor found nowhere in it is
     /// `notHere` (never shown or counted) instead of going by its screenshot position.
     @MainActor
+    @_optimize(size)
     static func place(_ pins: [PinSummary], in window: UIWindow?, scope: UIView? = nil) -> [String: PinPlacement] {
         var result: [String: PinPlacement] = [:]
         let usable: UIWindow? = window.flatMap { window in
@@ -138,6 +151,7 @@ enum PinPlacer {
     }
 
     @MainActor
+    @_optimize(size)
     static func placement(for pin: PinSummary, resolver: PinTargetResolver) -> PinPlacement {
         let screen = PinAnchorMath.screenPoint(pin)
         guard let anchor = pin.anchor else { return PinPlacement(kind: .byScreen, normalized: screen) }
@@ -174,7 +188,8 @@ enum PinPlacer {
         if !isGap, let location = resolver.locate(anchor.target, near: near) {
             let point = PinAnchorMath.point(in: location.frame, offsetX: anchor.offsetX, offsetY: anchor.offsetY)
             let placed = PinAnchorMath.classify(point, visible: location.visible, windowSize: size, onScreen: .anchored)
-            return reachable(placed, point: point, from: location.view, resolver: resolver, screen: screen)
+            return located(reachable(placed, point: point, from: location.view, resolver: resolver, screen: screen),
+                           point: point, view: location.view)
         }
         // 3: the scroll container, by how far it scrolled since the drop: a scroll view, or a wrapper's
         // scrolled content (`content:`, from its last answer: a lazy list's row it let go).
@@ -184,12 +199,24 @@ enum PinPlacer {
         if let scroll = anchor.scroll, let now {
             let point = scrolled(scroll, to: now.offset)
             let placed = PinAnchorMath.classify(point, visible: now.visible, windowSize: size, onScreen: .byScroll)
-            return reachable(placed, point: point, from: now.view, resolver: resolver, screen: screen)
+            return located(reachable(placed, point: point, from: now.view, resolver: resolver, screen: screen),
+                           point: point, view: now.view)
         }
         // Not on the sheet on top: never placed by its screenshot position there.
         if resolver.scope != nil { return PinPlacement(kind: .notHere, normalized: screen) }
         // 4.
         return PinPlacement(kind: .byScreen, normalized: screen)
+    }
+
+    /// `placed` with where its content is (`point`, window points) and the view it was found by,
+    /// unless it fell back to its screenshot position.
+    @_optimize(size) @inline(never)
+    static func located(_ placed: PinPlacement, point: CGPoint, view: UIView?) -> PinPlacement {
+        guard placed.kind != .byScreen, placed.kind != .notHere, point.x.isFinite, point.y.isFinite else { return placed }
+        var result = placed
+        result.point = point
+        result.source = view
+        return result
     }
 
     /// `placed` as is, unless it is an edge marker for a point the scroll views it is in can't bring
@@ -470,6 +497,31 @@ enum PinViewTree {
     @MainActor
     static func exactIdentity(of view: UIView, in window: UIWindow) -> String? {
         identity(of: view, in: window).flatMap { $0.view === view ? $0.target : nil }
+    }
+
+    /// The window's bounds cut to every scroll view (and clipping view) from `start` up: where
+    /// content inside `start` can be seen.
+    @MainActor
+    static func visibleArea(from start: UIView?, in window: UIWindow) -> CGRect {
+        var area = window.bounds
+        var current: UIView? = start
+        var steps = 0
+        while let candidate = current, candidate !== window, steps < PinViewTree.maxDepth {
+            if let scrollView = candidate as? UIScrollView, !(scrollView is UITextView) {
+                // Content under the bars a scroll view insets itself for (a translucent navigation
+                // bar, a tab bar) is behind them: what shows is inside the insets.
+                let inset = scrollView.adjustedContentInset
+                var visible = scrollView.bounds
+                visible.origin.y += max(0, inset.top)
+                visible.size.height = max(0, visible.height - max(0, inset.top) - max(0, inset.bottom))
+                area = area.intersection(candidate.convert(visible, to: window))
+            } else if candidate is UIScrollView || candidate.clipsToBounds {
+                area = area.intersection(candidate.convert(candidate.bounds, to: window))
+            }
+            current = candidate.superview
+            steps += 1
+        }
+        return area.isNull ? .zero : area
     }
 
     @MainActor
@@ -837,17 +889,7 @@ final class PinTargetResolver {
     /// The window's bounds cut to every scroll view (and clipping view) from `start` up: where
     /// content inside `start` can be seen.
     func visibleArea(from start: UIView?) -> CGRect {
-        var area = window.bounds
-        var current: UIView? = start
-        var steps = 0
-        while let candidate = current, candidate !== window, steps < PinViewTree.maxDepth {
-            if candidate is UIScrollView || candidate.clipsToBounds {
-                area = area.intersection(candidate.convert(candidate.bounds, to: window))
-            }
-            current = candidate.superview
-            steps += 1
-        }
-        return area.isNull ? .zero : area
+        PinViewTree.visibleArea(from: start, in: window)
     }
 
     // MARK: Resolving
@@ -885,6 +927,9 @@ final class PinTargetResolver {
     /// written by 0.7.0 and earlier counted UIKit's own views there, which move: `candidates`),
     /// so the readings are walked in order, likeliest first: with `prefer`, the first reading it
     /// takes (of at most `maxReadings`), else the first. Every reading's levels match by class.
+    /// With a `scope`, only readings in it count (`inScope`): one outside it (the screen under a sheet
+    /// with a view at the same path) is passed over, never taken or kept as the first, and the walk
+    /// goes on to the one in it. Roots that can't hold the scope's views aren't walked.
     private func resolvePath(_ target: String, prefer: ((Resolved) -> Bool)? = nil) -> Resolved? {
         guard target.hasPrefix(PinViewTree.pathPrefix) else { return nil }
         let parts = target.dropFirst(PinViewTree.pathPrefix.count).split(separator: "/", omittingEmptySubsequences: false)
@@ -897,8 +942,9 @@ final class PinTargetResolver {
         var chosen: Resolved?
         var readings = 0
         var steps = 0
-        for root in roots(named: String(rootName)) {
+        for root in roots(named: String(rootName)) where mayHoldScope(root) {
             let stopped = walk(components, from: root, steps: &steps) { resolved in
+                guard inScope(resolved) else { return false }
                 readings += 1
                 if first == nil { first = resolved }
                 if let prefer, prefer(resolved) {
@@ -910,6 +956,21 @@ final class PinTargetResolver {
             if stopped || steps >= Self.maxWalkSteps { break }
         }
         return chosen ?? first
+    }
+
+    /// Whether a reading is in `scope` (always, with no scope): its view, or a row's list.
+    private func inScope(_ resolved: Resolved) -> Bool {
+        switch resolved {
+        case let .view(view): return inScope(view)
+        case let .row(container, _): return inScope(container)
+        }
+    }
+
+    /// Whether a walk from `root` can reach a view in `scope`: `root` is in it or holds it (always,
+    /// with no scope).
+    private func mayHoldScope(_ root: UIView) -> Bool {
+        guard let scope else { return true }
+        return inScope(root) || scope.isDescendant(of: root)
     }
 
     /// The visible view with `identifier` in `root`'s subtree (itself included), breadth first,

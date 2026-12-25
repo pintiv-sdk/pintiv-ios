@@ -361,6 +361,10 @@ final class TourCoordinator {
         return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
             || FeedbackTriggers.shared.isShowingBanner
     }
+    /// `Pintiv.holdsPrompts`: the where-to-find tips wait (one on show stays).
+    var isHeld: @MainActor () -> Bool = { PintivStore.shared.read(\.holdsPrompts) }
+    /// The app shows something over its screen, or the person types in it: the tip waits.
+    var isAppBusy: @MainActor () -> Bool = { FixAskCoordinator.appBusy() }
     /// Whether the app is active (in the foreground, taking touches).
     var isAppActive: @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }
     /// Schedules a check (`TourRules.textDelay` for the unanchored tip; every second while a tip
@@ -762,7 +766,7 @@ final class TourCoordinator {
 
     /// Starts the check for the where-to-find tip due now, if any.
     func evaluate() {
-        guard let state, started, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive() else { return }
+        guard let state, started, showingTip == nil, isAllowed(), !isHeld(), !isRemotelyOff, isAppActive() else { return }
         guard let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else {
             cancelCheck()
             return
@@ -798,7 +802,8 @@ final class TourCoordinator {
 
     /// The check itself, on the anchor's frame as it is now.
     private func look() {
-        guard let state, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive(),
+        // Held (`Pintiv.holdsPrompts`): no look until the hold ends (its end looks again).
+        guard let state, showingTip == nil, isAllowed(), !isHeld(), !isRemotelyOff, isAppActive(),
               let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else { return }
         // The unanchored tip never before its 5 seconds in the foreground.
         var wait: TimeInterval = 1
@@ -810,7 +815,7 @@ final class TourCoordinator {
                 early = true
             }
         }
-        if !early, !isPintivUIShowing(), !keyboardShowing, show(tip) { return }
+        if !early, !isPintivUIShowing(), !keyboardShowing, !isAppBusy(), show(tip) { return }
         // Bounded: at most `maxChecksPerActivation` looks per activation (10 minutes); the next
         // activation, anchor or close of feedback starts again.
         checksThisActivation += 1

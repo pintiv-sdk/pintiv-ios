@@ -269,7 +269,8 @@ package enum PintivCapture {
     /// context closes, so a failed render never yields unmasked pixels either. `hiding` sets what is
     /// masked (`MaskCollector`); `webFields`, what the probe found in web views (none: each web view
     /// the level doesn't cover whole is covered whole); `content`, what wrapper SDKs answered for
-    /// their views (`PintivContentHook`: a view asked with no usable answer is covered whole).
+    /// their views (`PintivContentHook`: a view asked with no usable answer, or registered now and
+    /// not asked, is covered whole).
     /// `extraMasks` (canvas points, like the collected masks) are painted too, whatever `hiding` says.
     static func render(windows: [UIWindow], canvasBounds: CGRect, scale: CGFloat, mode: PintivCaptureMode,
                        hiding: ScreenshotHiding = .standard, webFields: WebFieldScans = WebFieldScans(),
@@ -284,11 +285,15 @@ package enum PintivCapture {
         let fullImage = CGRect(origin: .zero, size: pixelSize)
 
         var drawn = true
-        var collector = MaskCollector(hiding: hiding, webFields: webFields, content: content)
+        // The views with a provider now: one that got it while the capture waited wasn't asked, and
+        // is covered whole at every level (`MaskCollector`), as one that didn't answer in time.
+        let providedNow = PintivContentHook.registeredViews(in: windows)
+        var collector = MaskCollector(hiding: hiding, webFields: webFields, content: content, providedViews: providedNow)
         var pixelMasks: [CGRect] = []
 
         // First mask pass, before drawing: where private views are on screen right now.
-        var preDrawCollector = MaskCollector(hiding: hiding, webFields: webFields, content: content)
+        var preDrawCollector = MaskCollector(hiding: hiding, webFields: webFields, content: content,
+                                             providedViews: providedNow)
         for window in windows {
             preDrawCollector.collect(in: window, windowFrameOnCanvas: window.frame)
         }

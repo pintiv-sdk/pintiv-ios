@@ -54,11 +54,6 @@ enum PintivStrings {
     static let pickScreenHintStep1 = "1. Navigate to the screen you want"
     static let pickScreenHintStep2 = "2. Then tap this icon to drop feedback"
     static let pickScreenHint = pickScreenHintStep1 + "\n" + pickScreenHintStep2
-    /// After a drag left pin mode to scroll.
-    static let pickScreenScrollHintStep1 = "1. Scroll or go to the screen you want"
-    static let pickScreenScrollHint = pickScreenScrollHintStep1 + "\n" + pickScreenHintStep2
-    /// Pin mode's VoiceOver action: the same switch as a drag.
-    static let scrollAppFirst = "Scroll the app first"
     static let pickScreenPin = "Send feedback on this screen"
     static let pickScreenPinHint = "Takes a screenshot of the screen on show."
     static let pickScreenClose = "Remove the pin"

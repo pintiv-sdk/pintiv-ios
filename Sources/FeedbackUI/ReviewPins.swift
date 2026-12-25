@@ -1288,7 +1288,10 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
 
     /// The card's height for `width`, laying it out at that width.
     func naturalHeight(width: CGFloat) -> CGFloat {
-        layout(width: width)
+        let height = layout(width: width)
+        // The Reply field may sit docked at the card's bottom: placed again in the next pass.
+        if isViewLoaded { view.setNeedsLayout() }
+        return height
     }
 
     override func viewDidLayoutSubviews() {
@@ -1304,7 +1307,27 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
                 onHeightChange(height)
                 scroll.frame = view.bounds
             }
+            dockReplyField(natural: height)
         }
+    }
+
+    /// A card shorter than its thread: the Reply field (and its retry line) sit whole at its
+    /// bottom, with their padding, and the messages scroll above them. Otherwise they stay at the
+    /// end of the messages, in the scroll view.
+    @_optimize(size)
+    private func dockReplyField(natural: CGFloat) {
+        let bounds = view.bounds
+        let dockTop = field.frame.minY - 10
+        let dockHeight = natural - dockTop
+        let docked = bounds.height + 0.5 < natural && dockHeight > 0 && dockTop > 0
+        for part in [field, retryButton] as [UIView] {
+            let parent: UIView = docked ? view : scroll
+            if part.superview !== parent { parent.addSubview(part) }
+            if docked { part.frame.origin.y += bounds.height - natural }
+        }
+        guard docked else { return }
+        scroll.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - dockHeight))
+        scroll.contentSize = CGSize(width: bounds.width, height: dockTop)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {

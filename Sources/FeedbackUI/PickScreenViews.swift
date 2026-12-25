@@ -48,7 +48,7 @@ final class PickScreenViewController: FloatingButtonViewController {
          entrance: PickScreenEntrance = .none) {
         self.position = position
         self.hintKind = hintKind
-        self.showsHint = hintKind == .navigate || hintKind == .scroll
+        self.showsHint = hintKind == .navigate
         self.entrance = entrance
         super.init(theme: theme, allowsDragging: false)
     }

@@ -33,9 +33,6 @@ enum PickScreenHintKind: Equatable, Sendable {
     case none
     /// "1. Navigate to the screen you want" / "2. Then tap this icon to drop feedback".
     case navigate
-    /// After a drag left pin mode to scroll: "1. Scroll or go to the screen you want" /
-    /// "2. Then tap this icon to drop feedback".
-    case scroll
     /// The tour's after-send tip, once, after the first send: "Sent! You're still giving
     /// feedback…" with "Got it".
     case afterSend
@@ -45,7 +42,6 @@ enum PickScreenHintKind: Equatable, Sendable {
         switch self {
         case .none: return nil
         case .navigate: return PintivStrings.pickScreenHint
-        case .scroll: return PintivStrings.pickScreenScrollHint
         case .afterSend: return TourStrings.afterSend
         }
     }
@@ -57,17 +53,13 @@ enum PickScreenHintKind: Equatable, Sendable {
 struct PickScreenState: Equatable {
     /// Feedback sent while the state was open.
     private(set) var sent = 0
-    /// It opened (or came back) from a drag in pin mode: the hint asks to scroll.
-    var leftToScroll = false
     /// The last feedback session opened from the pin was sent (the after-send tip may show
     /// beside the pin).
     private(set) var justSent = false
 
-    /// The hint for the pin's next showing: the hint until the first send (the scroll wording after
-    /// a drag left pin mode); after a send, the after-send tip when the tour allows it, else
-    /// nothing.
+    /// The hint for the pin's next showing: the hint until the first send; after a send, the
+    /// after-send tip when the tour allows it, else nothing.
     func hintKind(afterSendTip: Bool) -> PickScreenHintKind {
-        if leftToScroll { return .scroll }
         if showsHint { return .navigate }
         return justSent && afterSendTip ? .afterSend : .none
     }
@@ -80,7 +72,6 @@ struct PickScreenState: Equatable {
     mutating func feedbackClosed(sent wasSent: Bool) {
         if wasSent { sent += 1 }
         justSent = wasSent
-        if wasSent { leftToScroll = false }
     }
 }
 

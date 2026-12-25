@@ -153,7 +153,8 @@ extension PintivNetwork {
     /// Asks the API for the config once in the background (a fresh copy, or a request within the
     /// config's bounds). Off the main thread.
     package func fetchConfigForStuckSignals() async {
-        guard let credentials = credentials() else { return }
+        // With the identity token and session, as every config request (the copy is shared).
+        guard let credentials = credentials(identity: true, session: true) else { return }
         _ = await configStore.load(credentials: credentials, transport: transport)
     }
 }

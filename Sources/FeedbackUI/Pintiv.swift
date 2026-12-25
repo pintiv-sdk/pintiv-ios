@@ -240,6 +240,30 @@ public enum Pintiv {
         }
     }
 
+    /// Whether pintiv holds what it shows on its own: while true, no "Is this fixed for you?", no
+    /// where-to-find tip, no screenshot banner and no "saved reports sent" pill. What the person
+    /// opens still opens, the button stays, sending and counts go on, and nothing is deleted; a card
+    /// already open stays open. Set it around a purchase or onboarding screen. False by default,
+    /// for this launch only (never kept); it can be set before `configure`. Set back to false, a
+    /// held "Is this fixed for you?" shows a second later, when nothing else holds it.
+    public static var holdsPrompts: Bool {
+        get { PintivFailSafe.value(.start, fallback: false) { PintivStore.shared.read(\.holdsPrompts) } }
+        set {
+            PintivFailSafe.run(.start) {
+                var was = false
+                PintivStore.shared.update {
+                    was = $0.holdsPrompts
+                    $0.holdsPrompts = newValue
+                }
+                guard was, !newValue else { return }
+                PintivFailSafe.onMain(.other) {
+                    FixAskCoordinator.shared.holdEnded()
+                    TourCoordinator.shared.evaluate()
+                }
+            }
+        }
+    }
+
     /// The name of the screen on show (nil when no named screen is on show; the default). The
     /// name is sent with the feedback left on that screen as its screen ID (`screenId`), so the
     /// app's team can filter by it, and pins are kept per screen by it. It is also what
@@ -986,9 +1010,10 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case feedbackDiscardAsked
     /// "Discard" was chosen: the feedback was dropped and the overlay closed.
     case feedbackDiscarded
-    /// A drag in pin mode (before any pin) left the frozen screen for "Go to the screen", so the
-    /// person can scroll first (or VoiceOver's "Scroll the app first").
-    case pinModeLeftToScroll
+    /// The app scrolled under pin mode (a drag, then its fling, or VoiceOver's scroll), pin mode
+    /// staying on: sent once per scroll, when it has settled (property: `axis`). Never for
+    /// pintiv's own scrolls (the stepper, the edge markers).
+    case pinModeScrolled
     /// An intro tour tip showed (property: `tip`).
     case tourTipShown
     /// An intro tour tip was done: its button ("Got it"), or the step it asks for (property: `tip`).
@@ -1231,6 +1256,9 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// `reporterAskAnswered`: the answer to "Is this fixed for you?" (`fixed` or
     /// `still_happening`). Never what was typed.
     public let answer: String?
+    /// `pinModeScrolled`: the axis the app scrolled along, `x` (across: a carousel, a page) or `y`
+    /// (up and down).
+    public let axis: String?
 
     /// No properties.
     public static let none = PintivEventProperties()
@@ -1242,7 +1270,8 @@ public struct PintivEventProperties: Sendable, Equatable {
          drew: Bool? = nil, updates: Bool? = nil, emoji: String? = nil, from: String? = nil,
          source: String? = nil, via: String? = nil, placementNamed: Bool? = nil, on: Bool? = nil,
          filters: [String]? = nil, target: String? = nil, sample: Int? = nil, size: Int? = nil,
-         answer: String? = nil) {
+         answer: String? = nil, axis: String? = nil) {
+        self.axis = axis
         self.size = size
         self.answer = answer
         self.target = target
@@ -1314,6 +1343,8 @@ final class PintivStore: @unchecked Sendable {
         var projectKey: String?
         var isEnabled = true
         var showsFloatingButton = false
+        /// `Pintiv.holdsPrompts`: memory only.
+        var holdsPrompts = false
         var screen: String?
         /// `excludedScreens` as set (for reading it back), and as a set for lookups.
         var excludedScreenList: [String] = []

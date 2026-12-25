@@ -630,3 +630,86 @@ package final class OutboxStore: @unchecked Sendable {
         }
     }
 }
+
+// MARK: Reports withdrawn from a just-sent pin
+
+/// A report the person deleted from their just-sent pin before it landed: never sent again (after
+/// a relaunch too), and deleted on the server once it lands anyway (`feedbackId`, known from the
+/// answer). Keys only: no text.
+package struct WithdrawnReport: Equatable, Sendable {
+    package var key: String
+    /// The feedback it landed as, while its delete on the server is still to do.
+    package var feedbackId: String?
+}
+
+extension OutboxStore {
+    /// At most this many withdrawn keys are kept.
+    package static let maxWithdrawn = 50
+
+    /// Beside the outbox's folder (`outbox.withdrawn/`), so the folder's own clean-up never sees it:
+    /// one file per key, named by it, holding the feedback ID it landed as (empty until then).
+    private static func withdrawnFolder(_ directory: URL) -> URL {
+        directory.deletingLastPathComponent().appendingPathComponent(directory.lastPathComponent + ".withdrawn",
+                                                                     isDirectory: true)
+    }
+
+    /// The person deleted the report sent under `key` before it landed: the key is kept, and every
+    /// saved report with it is deleted but those in `keeping` (being sent now: their send ends
+    /// and checks the key).
+    package func withdraw(key: String, keeping: Set<String>) {
+        guard OutboxStore.isSafeName(key) else { return }
+        lock.pintivLocked {
+            let folder = Self.withdrawnFolder(directory)
+            guard prepareDirectory(), (try? fileManager.createDirectory(at: folder, withIntermediateDirectories: true)) != nil
+            else { return }
+            try? Data().write(to: folder.appendingPathComponent(key), options: [.atomic])
+            let items = itemsLocked()
+            for item in items where item.idempotencyKey == key && !keeping.contains(item.id) {
+                removeFilesLocked(item.id)
+            }
+            // Bounded: past `maxWithdrawn`, the keys with no delete waiting on the server go (their
+            // saved copies were deleted with them): never this one.
+            let names = (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? []
+            guard names.count > OutboxStore.maxWithdrawn else { return }
+            for name in names where name != key {
+                let file = folder.appendingPathComponent(name)
+                if (try? Data(contentsOf: file))?.isEmpty != false { try? fileManager.removeItem(at: file) }
+            }
+        }
+    }
+
+    /// Whether the report sent under `key` was withdrawn.
+    package func isWithdrawn(_ key: String) -> Bool {
+        OutboxStore.isSafeName(key)
+            && fileManager.fileExists(atPath: Self.withdrawnFolder(directory).appendingPathComponent(key).path)
+    }
+
+    /// A withdrawn report landed as `feedbackId` (nil: deleted on the server, its key is no longer
+    /// needed).
+    package func withdrawnLanded(key: String, feedbackId: String?) {
+        guard isWithdrawn(key) else { return }
+        let file = Self.withdrawnFolder(directory).appendingPathComponent(key)
+        if let feedbackId { try? Data(feedbackId.utf8).write(to: file, options: [.atomic]) } else { try? fileManager.removeItem(at: file) }
+    }
+
+    /// The withdrawn reports that landed and still wait for their delete on the server.
+    package func withdrawnToDelete() -> [WithdrawnReport] {
+        Self.landedWithdrawn(directory)
+    }
+
+    /// Whether a withdrawn report that landed waits for its delete on the server, by reading the
+    /// folder beside `outboxDirectory` alone (the outbox's look before a flush). Off the main thread.
+    package static func withdrawnWaitsForDelete(outboxDirectory directory: URL) -> Bool {
+        !landedWithdrawn(directory).isEmpty
+    }
+
+    private static func landedWithdrawn(_ directory: URL) -> [WithdrawnReport] {
+        let folder = withdrawnFolder(directory)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).prefix(maxWithdrawn).compactMap { key in
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent(key)), (1...128).contains(data.count) else {
+                return nil
+            }
+            return WithdrawnReport(key: key, feedbackId: String(decoding: data, as: UTF8.self))
+        }
+    }
+}

@@ -716,11 +716,22 @@ final class UndoToastView: UIView {
 
 /// A sent comment's pin on the frozen screen: the person's own pin's "Y" disc, filled with the
 /// accent, its ring and "Y" in the edge color (white, or the dark ink on a light accent), as pin
-/// mode draws their pins ("the pin becomes yours"). Not interactive: its thread opens once the
-/// server has it.
+/// mode draws their pins ("the pin becomes yours"). A tap on it (the overlay's) opens its thread at
+/// once, before and after it lands, as any of your pins.
 final class SentPinView: UIView {
-    /// The pin's spot, normalized to the screenshot.
-    let position: CGPoint
+    /// The pin's spot, normalized to the screenshot (moved with its content when the app scrolls
+    /// under pin mode).
+    var position: CGPoint
+    /// Where it is (overlay points) while the app has scrolled it off the screen: hidden until a
+    /// scroll brings it back. Nil: on screen.
+    var awayCenter: CGPoint?
+    var isScrolledAway: Bool { awayCenter != nil }
+    /// What it was sent as (nil: a pin that can't open, as before).
+    var record: SentPin? {
+        didSet { accessibilityTraits = record == nil ? .none : .button }
+    }
+    /// VoiceOver's activate: the overlay opens its thread. False: nothing opened.
+    var onActivate: (() -> Bool)?
     let label = UILabel()
     /// The ring's and the "Y"'s color (`PinEdge`).
     private var edgeColor: UIColor
@@ -747,6 +758,12 @@ final class SentPinView: UIView {
         isAccessibilityElement = true
         accessibilityLabel = DockStrings.yourPin
         accessibilityIdentifier = "pintiv.sentPin"
+    }
+
+    override func accessibilityActivate() -> Bool {
+        var opened = false
+        PintivFailSafe.run(.pins) { opened = onActivate?() ?? false }
+        return opened
     }
 
     @available(*, unavailable)
@@ -795,6 +812,8 @@ final class HeldSend {
     var toastGeneration: Int?
     /// Text only's toast in its own window (SendToastWindow), once feedback closed at commit.
     var windowToastGeneration: Int?
+    /// Its pin, as it works before it lands (nil: no pin was left).
+    var record: SentPin?
     private(set) var isCommitted = false
     private(set) var isUndone = false
     /// The send's outcome, once known.
@@ -871,9 +890,10 @@ final class HeldSend {
         return true
     }
 
-    /// The session dropped it (reset): nothing is sent.
+    /// The session dropped it (reset): nothing is sent, and what waited for its pin to land is told it won't.
     func drop() {
         guard !isCommitted else { return }
+        record?.markDeleted()
         isUndone = true
         timer?.cancel()
         timer = nil

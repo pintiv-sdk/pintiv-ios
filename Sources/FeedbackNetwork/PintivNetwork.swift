@@ -77,6 +77,10 @@ package final class PintivNetwork: @unchecked Sendable {
     /// How many quiet reports flushes have sent (since launch): the outbox's pill leaves them out.
     private var quietSentCount = 0
     package var quietReportsSent: Int { lock.pintivLocked { quietSentCount } }
+    /// The reports that landed since launch, by idempotency key, with the feedback ID they landed as
+    /// (a just-sent pin's thread, Edit, Archive and Delete use it). At most 64 (the oldest go).
+    /// Guarded by `lock`.
+    private var landedKeys: [String: String] = [:]
     private let claimLock = NSLock()
     /// Bumped when the saved reports are deleted (`reset()`, sign-out): a send or flush that
     /// started before neither saves nor sends anything after it.
@@ -351,7 +355,7 @@ package final class PintivNetwork: @unchecked Sendable {
         let transport = transport
         let clock = clock
         return { [weak self] in
-            guard let self, let credentials = self.credentials(identity: true) else { return nil }
+            guard let self, let credentials = self.credentials(identity: true, session: true) else { return nil }
             if let task = store.refresh(credentials: credentials, transport: transport, joinRunning: joinRunning,
                                         placement: placement) {
                 await PintivNetwork.wait(for: task, atMost: PintivNetwork.openConfigWait, clock: clock)
@@ -388,6 +392,10 @@ package final class PintivNetwork: @unchecked Sendable {
         refreshConfig(kind: .moment)
     }
 
+    /// Every config request carries the identity token and the pintiv session kept (the config's
+    /// "Is this fixed for you?" is the person's, whichever request fetched it: a person known only
+    /// by their pintiv sign-in gets theirs too).
+    ///
     /// Asks the API for the config now, in the background, within the bounds of `kind` (the
     /// launch with pintiv on screen, the foreground, an open). The answer
     /// replaces the copy, and the config observer hears of it, so what shows can follow. A
@@ -398,7 +406,7 @@ package final class PintivNetwork: @unchecked Sendable {
     package func refreshConfig(kind: ConfigFetchKind) -> Bool {
         guard let key = projectKey else { return false }
         let scope = sessionScope(key)
-        guard configStore.wouldRefresh(scope: scope, kind: kind), let credentials = credentials(identity: true),
+        guard configStore.wouldRefresh(scope: scope, kind: kind), let credentials = credentials(identity: true, session: true),
               credentials.scope == scope else { return false }
         return configStore.refresh(credentials: credentials, transport: transport, kind: kind) != nil
     }
@@ -408,7 +416,7 @@ package final class PintivNetwork: @unchecked Sendable {
     /// `placement`: the named Send feedback button the open came from (`X-Pintiv-Placement` on
     /// the request, when one is made).
     package func openDecision(placement: ConfigPlacement? = nil) async -> OpenDecision {
-        guard let credentials = credentials(identity: true) else { return .open(excludedScreenIds: []) }
+        guard let credentials = credentials(identity: true, session: true) else { return .open(excludedScreenIds: []) }
         let store = configStore
         let transport = transport
         let fetch = Task.detached(priority: .userInitiated) {
@@ -440,7 +448,7 @@ package final class PintivNetwork: @unchecked Sendable {
     package func refreshConfigInBackground() {
         guard projectKey != nil else { return }
         Task.detached(priority: .utility) { [self] in
-            guard let credentials = self.credentials(identity: true) else { return }
+            guard let credentials = self.credentials(identity: true, session: true) else { return }
             _ = await self.configStore.load(credentials: credentials, transport: self.transport)
         }
     }
@@ -729,17 +737,32 @@ package final class PintivNetwork: @unchecked Sendable {
             drafts.remove(id: draftId)
             reporterMarker.markSent()
             emit(.submitted)
+            if let key = request?.idempotencyKey { landed(key: key, feedbackId: id) }
             return .sent(id)
         case .failure(.cancelled):
             discardPending(pending)
             return .failed(.cancelled)
         case .failure(let failure):
+            // Deleted from its pin while it was on its way: never kept, never sent again.
+            if let key = request?.idempotencyKey, outbox?.isWithdrawn(key) == true {
+                discardPending(pending)
+                drafts.remove(id: draftId)
+                return .failed(.cancelled)
+            }
             if saveOffline, PintivNetwork.isOffline(failure), let request {
                 // Written before it went (kept as it is), or saved now (not written, or gone since).
                 let kept = pending.flatMap { keepPending($0, failure: failure, draftId: draftId, generation: started, epoch: epoch,
                                                          quiet: quiet) }
                     ?? save(request, failure: failure, draftId: draftId, generation: started, epoch: epoch, quiet: quiet)
-                if kept { return PintivNetwork.isRetryLater(failure) ? .savedRetryLater : .saved }
+                if kept {
+                    // Withdrawn while it was being kept: it goes now (`withdraw` left it to this send).
+                    if outbox?.isWithdrawn(request.idempotencyKey) == true {
+                        discardSaved(idempotencyKey: request.idempotencyKey)
+                        drafts.remove(id: draftId)
+                        return .failed(.cancelled)
+                    }
+                    return PintivNetwork.isRetryLater(failure) ? .savedRetryLater : .saved
+                }
             } else {
                 discardPending(pending)
             }
@@ -1077,7 +1100,7 @@ package final class PintivNetwork: @unchecked Sendable {
         case .failure(let failure):
             return (.failure(.from(failure)), saved, pending)
         case .success(let response) where response.isSuccess:
-            return (.success(SubmissionBuilder.submissionId(from: response)), nil, pending)
+            return (.success(SubmissionBuilder.submissionId(from: response)), saved, pending)
         case .success(let response):
             let failure = APIFailure.from(response, now: clock.now())
             if failure.isInvalidSession, let token = credentials.sessionToken {
@@ -1342,6 +1365,8 @@ package final class PintivNetwork: @unchecked Sendable {
         // The app turned pintiv off (`isEnabled = false`, for example consent withdrawn): nothing
         // saved is uploaded until it is on again.
         guard uploadsAllowed else { return 0 }
+        // Pins deleted before they landed, that landed anyway: their deletes on the server, again.
+        deleteWithdrawnLanded(outbox)
         guard let firstUser = outboxUser() else { return 0 }
         // Saved before a reset (the install ID changed since): kept, and sent as their sender
         // (`sendable`), with their own install ID.
@@ -1366,6 +1391,11 @@ package final class PintivNetwork: @unchecked Sendable {
                 guard !sendingIds.contains(id) else { return nil }
                 guard let item = outbox.item(id: id), sendable(item, to: user),
                       !PintivNetwork.isBackingOff(item, now: now) else { return nil }
+                // Deleted from its just-sent pin: never sent.
+                if outbox.isWithdrawn(item.idempotencyKey) {
+                    outbox.remove(id: id)
+                    return nil
+                }
                 flushingItemId = id
                 return item
             }
@@ -1436,6 +1466,9 @@ package final class PintivNetwork: @unchecked Sendable {
                     defer { flushingItemId = nil }
                     return outbox.remove(id: item.id)
                 }
+                // Its pin can be opened, edited or deleted by its ID now (and one deleted while
+                // this sent it is deleted on the server).
+                if response.isSuccess { landed(key: item.idempotencyKey, feedbackId: SubmissionBuilder.submissionId(from: response)) }
                 if let removed, removed.pending == true {
                     // Written by a send the app's end cut short: delivered now, but it was never
                     // a saved report (no "saved" before it), so it isn't counted as one.
@@ -1975,5 +2008,63 @@ extension PintivNetwork {
         guard meta.count <= OutboxStore.maxMetaBytes,
               let object = (try? JSONSerialization.jsonObject(with: meta)) as? [String: Any] else { return false }
         return object["target"] as? String == "screen"
+    }
+}
+
+// MARK: Deleted from a just-sent pin before it landed
+
+extension PintivNetwork {
+    /// The person deleted their just-sent pin before it landed (its report sent under `key`): the
+    /// key is kept on the device, so the report is never sent again (after a relaunch too); a saved
+    /// copy is deleted now (one being sent ends and checks the key); and if it lands anyway, or
+    /// already did, it's deleted on the server. Reads and writes the disk: off the main thread.
+    package func withdraw(idempotencyKey key: String) {
+        guard !key.isEmpty else { return }
+        discardSaved(idempotencyKey: key)
+        if let id = landedId(idempotencyKey: key) { deleteWithdrawn(key: key, feedbackId: id) }
+    }
+
+    /// The feedback ID the report sent under `key` landed as since launch (nil: not known to land).
+    package func landedId(idempotencyKey key: String) -> String? {
+        lock.pintivLocked { landedKeys[key] }
+    }
+
+    /// A report sent under `key` landed (as `feedbackId`, when the answer said): remembered for its
+    /// pin, and deleted on the server when it was withdrawn meanwhile.
+    func landed(key: String, feedbackId: String?) {
+        guard let feedbackId, !feedbackId.isEmpty else { return }
+        lock.pintivLocked {
+            if landedKeys.count >= 64 { landedKeys.remove(at: landedKeys.startIndex) }
+            landedKeys[key] = feedbackId
+        }
+        if outbox?.isWithdrawn(key) == true { deleteWithdrawn(key: key, feedbackId: feedbackId) }
+    }
+
+    /// Keeps `key` as withdrawn and deletes its saved copies but one being sent (its send checks).
+    func discardSaved(idempotencyKey key: String) {
+        guard let outbox else { return }
+        claimLock.pintivLocked { outbox.withdraw(key: key, keeping: sendingIds.union(flushingItemId.map { [$0] } ?? [])) }
+    }
+
+    /// Withdrawn, but it landed as `feedbackId`: kept on the device until the server deleted it (a
+    /// `404`: gone already). Tried now, and again at each flush while it waits.
+    private func deleteWithdrawn(key: String, feedbackId: String) {
+        outbox?.withdrawnLanded(key: key, feedbackId: feedbackId)
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // Bounded: kept for another try only when the server or the connection may let it through.
+            switch await self.deleteFeedback(feedbackId: feedbackId) {
+            case .failure(.network), .failure(.server), .failure(.rateLimited), .failure(.cancelled):
+                PintivNetLog.debug("outbox: a pin deleted before it landed waits for its delete")
+            default: self.outbox?.withdrawnLanded(key: key, feedbackId: nil)
+            }
+        }
+    }
+
+    /// At a flush: the withdrawn reports that landed and whose delete didn't go through yet.
+    private func deleteWithdrawnLanded(_ outbox: OutboxStore) {
+        for report in outbox.withdrawnToDelete().prefix(OutboxStore.maxItems) {
+            if let id = report.feedbackId { deleteWithdrawn(key: report.key, feedbackId: id) }
+        }
     }
 }

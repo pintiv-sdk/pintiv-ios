@@ -249,7 +249,8 @@ final class FeedbackTriggers {
     }
 
     private func showBanner() {
-        guard !isShowingBanner else { return }
+        // Not while the app holds pintiv's own prompts (`Pintiv.holdsPrompts`): dropped, not kept.
+        guard !isShowingBanner, !PintivStore.shared.read(\.holdsPrompts) else { return }
         let presenter = presenterProvider()
         bannerGeneration += 1
         let session = bannerGeneration

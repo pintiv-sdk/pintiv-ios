@@ -260,8 +260,10 @@ final class OutboxCoordinator: ObservableObject {
     var hasWaiting: @Sendable () -> Bool = OutboxCoordinator.defaultHasWaiting
 
     nonisolated static let defaultHasWaiting: @Sendable () -> Bool = {
-        guard let directory = OutboxStore.defaultDirectory(),
-              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return false }
+        guard let directory = OutboxStore.defaultDirectory() else { return false }
+        // A pin deleted before it landed, that landed anyway, waits for its delete on the server.
+        if OutboxStore.withdrawnWaitsForDelete(outboxDirectory: directory) { return true }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return false }
         return names.contains { $0.hasSuffix(".json") }
     }
     /// Whether the app lets pintiv upload saved reports (`Pintiv.isEnabled`).
@@ -433,7 +435,8 @@ final class OutboxCoordinator: ObservableObject {
         if waiting { scheduleRetry() }
         if sent > 0 {
             revision += 1
-            if shown > 0, isAppActive() { showPill(.sent(count: shown)) }
+            // Not while the app holds pintiv's own prompts (`Pintiv.holdsPrompts`): no pill then.
+            if shown > 0, isAppActive(), !PintivStore.shared.read(\.holdsPrompts) { showPill(.sent(count: shown)) }
         }
         if flushAgain {
             // Something was saved (or asked for) while it ran: look again.

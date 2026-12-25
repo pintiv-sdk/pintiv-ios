@@ -166,6 +166,7 @@ enum KMPBridgeValues {
             ("scope", p.scope), ("tool", p.tool), ("side", p.side), ("entry", p.entry), ("tip", p.tip),
             ("reason", p.reason), ("charsBucket", p.charsBucket), ("screenshot", p.screenshot), ("emoji", p.emoji),
             ("from", p.from), ("source", p.source), ("via", p.via), ("target", p.target),
+            ("axis", p.axis),
         ]
         for (key, value) in strings { if let value { out[key] = value } }
         let bools: [(String, Bool?)] = [

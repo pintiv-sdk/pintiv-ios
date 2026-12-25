@@ -36,6 +36,13 @@ protocol FeedbackSending: AnyObject, Sendable {
     /// Whether the person was told "Sent" (online at Send): if the send ends saved for later, its
     /// report is quiet (sent later out of sight, no pill). False clears an earlier mark.
     func setQuiet(draftId: UUID, _ quiet: Bool)
+    /// The person deleted their just-sent pin before it landed: its report (sent under `key`) is
+    /// never sent again, after a relaunch too, and is deleted on the server if it lands anyway.
+    /// Reads and writes the disk: off the main thread.
+    func withdraw(idempotencyKey key: String)
+    /// The feedback ID the report sent under `key` landed as, when known (a quiet retry's later
+    /// send included). Memory only.
+    func landedId(idempotencyKey key: String) -> String?
 }
 
 /// What the sign-in sheet needs from the network. In the app it is `PintivNetwork`.
@@ -67,6 +74,9 @@ extension FeedbackSending {
     /// Fakes: nothing to keep at a reset.
     func setHeld(draftId: UUID, held: Bool) {}
     func setQuiet(draftId: UUID, _ quiet: Bool) {}
+    /// Fakes: nothing kept on the device.
+    func withdraw(idempotencyKey key: String) {}
+    func landedId(idempotencyKey key: String) -> String? { nil }
 
     /// Fakes: the send starts in a task (they read their drafts as they like).
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> {
@@ -105,7 +115,7 @@ extension PintivNetwork: SignInClient {
 struct FeedbackServices {
     var sending: FeedbackSending
     var signIn: SignInClient
-    /// Drives the "Still sending…" and success timers (a fake clock in tests).
+    /// Drives the Undo hold and the toasts' timers (a fake clock in tests).
     var clock: PintivClock
     /// Pins on the screen: the pins routes and the config's pins setup. Nil: pins stay off.
     var pins: PinsClient? = nil

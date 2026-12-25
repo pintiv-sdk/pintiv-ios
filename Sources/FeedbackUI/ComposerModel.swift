@@ -122,6 +122,8 @@ final class ComposerModel: ObservableObject {
 
     private var paintTask: Task<Void, Never>?
     private var hasSent = false
+    /// Brought back by Undo after a scroll: the screen's new screenshot is taken when it comes.
+    private var retaking = false
     private(set) var isClosed = false
 
     // MARK: The dock
@@ -424,6 +426,7 @@ final class ComposerModel: ObservableObject {
     /// pin, anchor or marks; `commentSent` says `removed`), and `screenshotTurnedOff` is counted;
     /// pin mode and the pin on screen stay. On: all of it comes back from memory (the pin where it
     /// is now). False when nothing changed.
+    @_optimize(size)
     @discardableResult
     func setScreenshotSent(_ on: Bool) -> Bool {
         guard !isClosed else { return false }
@@ -483,8 +486,10 @@ final class ComposerModel: ObservableObject {
     /// The masked JPEG finished encoding after the composer opened (the pin was placed while it
     /// was still being encoded): it joins the draft now. With hidden areas from the drawing, the
     /// draft gets it only once they are painted in (Send waits for it meanwhile).
+    @_optimize(size)
     func attachScreenshot(_ attached: ComposerScreenshot, capture: CaptureMetadata?) {
-        guard screenshot == nil, !hasSent, turnedOff == nil else { return }
+        guard screenshot == nil, !hasSent || retaking, turnedOff == nil else { return }
+        retaking = false
         screenshot = attached
         let masks = drawingMasks
         let data: Data? = masks.isEmpty ? attached.baseJPEG : nil
@@ -524,6 +529,27 @@ final class ComposerModel: ObservableObject {
         applyReview(customerMasks: hides + reviewOnly)
     }
 
+    /// The screen froze again after a scroll (its comment brought back by Undo): its screenshot is
+    /// the new one, its pin and anchor the caller's next. Nothing else changes.
+    /// Whether it has a screenshot, or one turned off in What's sent.
+    var holdsScreenshot: Bool { screenshot != nil || turnedOff != nil }
+
+    /// Turned off in What's sent, it stays off, the new capture behind the switch (never the old one).
+    @_optimize(size)
+    func retakeScreenshot(_ attached: ComposerScreenshot, capture: CaptureMetadata?) {
+        guard !isClosed else { return }
+        paintTask?.cancel()
+        isPreparingScreenshot = false
+        if turnedOff != nil {
+            turnedOff = TurnedOffScreenshot(screenshot: attached, jpeg: attached.baseJPEG, capture: capture,
+                                            annotations: [], drawingMasks: [])
+            return
+        }
+        screenshot = nil
+        retaking = true
+        attachScreenshot(attached, capture: capture)
+    }
+
     /// A restored draft's screenshot, decoded after the composer opened. The draft already holds
     /// its JPEG (with the customer's masks): nothing is written back.
     func restoreScreenshot(_ restored: ComposerScreenshot) {
@@ -536,6 +562,7 @@ final class ComposerModel: ObservableObject {
         removeScreenshot(emit: false)
     }
 
+    @_optimize(size)
     private func removeScreenshot(emit: Bool) {
         guard screenshot != nil else {
             pin = nil

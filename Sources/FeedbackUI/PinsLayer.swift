@@ -44,6 +44,8 @@ final class PinsLayerView: UIView {
 /// pin (`PinSummary.fixed`) is a green circle with a white check instead; the person's own shows a
 /// red dot at its top right while the team's reply is new (`newReply`). Its touch target is 44 pt.
 final class NumberedPinView: UIControl {
+    /// Where it was when a scroll's offset-only frames began (nil: it doesn't follow them).
+    var liveStart: CGPoint?
     static let diameter: CGFloat = 28
     static let touchSide: CGFloat = 44
     /// The fixed pin's green (the design's #15803D; white on it reads at 5:1).
@@ -545,6 +547,15 @@ final class PinsModeController: NSObject {
         case reviewPin(String)
     }
 
+    /// The threads loaded ahead (the first few on screen), each with its own model: opening its pin
+    /// shows that model, loaded or loading. At most `InstantPins.prefetchCount`.
+    private var ahead: [PinThreadModel] = []
+    private var aheadAt = Date.distantPast
+    /// A just-sent pin's frame in the layer (the overlay draws it), for its thread's arrow.
+    var sentPinFrame: ((String) -> CGRect?)?
+    /// The just-sent pin whose thread is open.
+    private(set) var openSent: SentPin?
+
     /// What pin mode started with; a fresh config's statuses replace its own (`apply(statuses:)`).
     private(set) var context: Context
     let layer = PinsLayerView()
@@ -568,6 +579,22 @@ final class PinsModeController: NSObject {
     private(set) var versions: [String] = []
     /// The stepper's pin (an index in `pins`).
     private(set) var selectedIndex: Int?
+    /// The pin whose thread just opened (the stepper, a marker or a tap): until its thread has
+    /// loaded and been laid out once, a card cut short where the pin sits makes the app scroll a
+    /// little so the whole thread fits (once; never later, while the thread is being used).
+    private var fitThreadPinId: String?
+    var fitThreadPinIdForTests: String? { fitThreadPinId }
+    /// Frames left that move the pins by the scroll offset alone, and where that started.
+    private var liveSkip = 0
+    private var liveBase: LiveBase?
+    /// The scroll view the offset-only frames follow (held weakly), its offset and the pins' centers then.
+    private struct LiveBase {
+        weak var view: UIScrollView?
+        var offset: CGPoint
+    }
+    /// The pins' IDs in screen order, top to bottom (those above the screen first, those below
+    /// last), as the stepper counts them. Worked out on every placement.
+    private(set) var stepOrder: [String] = []
     /// The queries sent, in order. For tests.
     private(set) var queries: [PinsQuery] = []
     private(set) var threadAnchor: ThreadAnchor?
@@ -579,6 +606,8 @@ final class PinsModeController: NSObject {
     private var threadSizer: ((CGFloat) -> CGFloat)?
     private var threadPopover: PinThreadPopoverView?
     private var threadHeight: CGFloat = 0
+    /// The open thread's natural height, as its view reported it. For tests.
+    var threadNaturalHeightForTests: CGFloat { threadHeight }
     private(set) weak var filtersHost: UIViewController?
     private(set) var filtersModel: PinFiltersModel?
     /// The pins' fetch in flight (cancelled by the next one and at teardown).
@@ -694,6 +723,9 @@ final class PinsModeController: NSObject {
 
     var isThreadOpen: Bool { threadPopover != nil }
 
+    /// The open thread's card, for VoiceOver's focus.
+    var threadCard: UIView? { threadPopover }
+
     /// Pin mode draws something of its own on this screen: a numbered pin (the person's own
     /// included, on screen or behind an edge marker, with the stepper), a review pin, or App
     /// Review's open-a-screen tip. The sandbox samples show only without any of these.
@@ -764,6 +796,8 @@ final class PinsModeController: NSObject {
         let sharedClassPins = sharedClassPage?.pins ?? []
         // A review pin's thread isn't one of these pins: it stays open.
         if case .reviewPin = threadAnchor {} else { closeThread() }
+        // A new page (a reload, the filters): threads fetched for the last one may be older than it.
+        clearAhead()
         let ownIds = Set(page.pins.prefix(PinsPage.maxPins).map(\.id))
         let all = Array(page.pins.prefix(PinsPage.maxPins)) + sharedClassPins.filter { !ownIds.contains($0.id) }
         // One sort: the sheet's own pins by number, then the old key's by number.
@@ -795,6 +829,30 @@ final class PinsModeController: NSObject {
         place()
         if emit { PinsEventLog.emit(PinsEvents.shown(pins.compactMap { placements[$0.id] })) }
         screenContentChanged()
+        prefetchOnScreen()
+    }
+
+    /// The first few threads on screen are loaded ahead, so opening one finds it there.
+    private func prefetchOnScreen() {
+        guard !isTornDown else { return }
+        // The first few on screen, but a new reply (its thread's own load marks it seen) and a pin sent here.
+        for pin in pins where ahead.count < InstantPins.prefetchCount && !(pin.mine && pin.newReply)
+            && !InstantPins.isLocal(pin.id) && placements[pin.id].map({ !Self.isOffscreen($0.kind) }) == true {
+            let model = makeThreadModel(pin: pin, client: client)
+            model.load()
+            ahead.append(model)
+        }
+        aheadAt = Date()
+    }
+
+    /// The threads loaded ahead go (a new page, pin mode's end); `id`: only that pin's.
+    @inline(never)
+    func clearAhead(_ id: String? = nil) {
+        var kept: [PinThreadModel] = []
+        for model in ahead {
+            if id == nil || model.pin.id == id { model.cancel() } else { kept.append(model) }
+        }
+        ahead = kept
     }
 
     /// The screen's pins, review pins or tip changed, or a fetch ended: the overlay rechecks the
@@ -806,14 +864,19 @@ final class PinsModeController: NSObject {
 
     /// Places the pins against the app's window as it is now (on load, and on a size change).
     /// `inLayoutPass`: called from the overlay's layout pass, which lays the pins out next (no
-    /// new pass is asked for).
-    func place(inLayoutPass: Bool = false) {
+    /// new pass is asked for). `reusingViews`: the pins are the same ones, only moved (a scroll
+    /// under pin mode): their views stay, and only those coming on screen or leaving it change.
+    @_optimize(size)
+    func place(inLayoutPass: Bool = false, reusingViews: Bool = false) {
         guard !isTornDown else { return }
         // Keyboard up at open: the window's layout changed since the screenshot; by position.
         let window = context.placeByScreen ? nil : context.appWindow()
         // A sheet on top: only pins anchored on it show (`PinPlacementKind.notHere`).
         let sheet = window.flatMap { ScreenName.topSheetView(appWindow: $0) }
         if !setAside.isEmpty {
+            // The stepper's pin, by ID: its index changes with the merge.
+            let selectedId = selectedIndex.flatMap { pins.indices.contains($0) ? pins[$0].id : nil }
+            defer { selectedIndex = selectedId.flatMap { id in pins.firstIndex { $0.id == id } } }
             // Both lists are in load order: merged back into it.
             var merged: [PinSummary] = []
             var (shown, aside) = (pins[...], setAside[...])
@@ -833,17 +896,22 @@ final class PinsModeController: NSObject {
         }
         placements = pins.isEmpty ? [:] : PinPlacer.place(pins, in: window, scope: sheet)
         dropPinsNotHere()
-        pinViews.forEach { $0.removeFromSuperview() }
+        if !reusingViews {
+            // New views (or new pins): positions kept for the offset-only frames are stale.
+            liveSkip = 0
+            liveBase = nil
+        }
+        stepOrder = Self.screenOrder(pins, placements: placements, windowSize: window?.bounds.size ?? layer.bounds.size)
+        let kept = reusingViews ? pinViews : []
+        let old = pinViews
         pinViews = pins.compactMap { pin in
             guard let placement = placements[pin.id], !Self.isOffscreen(placement.kind) else { return nil }
-            let view = NumberedPinView(pin: pin, theme: theme)
-            view.addTarget(self, action: #selector(pinTapped(_:)), for: .touchUpInside)
-            view.showsHalo = pin.id == highlightedPinId
-            return view
+            return kept.first { $0.pinId == pin.id } ?? makePinView(pin)
         }
+        for view in old where !pinViews.contains(where: { $0 === view }) { view.removeFromSuperview() }
         // Under the controls, the markers and the popover.
-        for view in pinViews { layer.insertSubview(view, at: 0) }
-        placeReviewPins()
+        for view in pinViews where view.superview !== layer { layer.insertSubview(view, at: 0) }
+        if !reusingViews { placeReviewPins() }
         markerAbove.setCount(offscreenPins(above: true).count)
         markerBelow.setCount(offscreenPins(above: false).count)
         updateStepper()
@@ -852,6 +920,15 @@ final class PinsModeController: NSObject {
             layoutRequestsForTests += 1
             overlay?.view.setNeedsLayout()
         }
+    }
+
+    /// A new pin's view, taking taps.
+    @_optimize(size) @inline(never)
+    private func makePinView(_ pin: PinSummary) -> NumberedPinView {
+        let view = NumberedPinView(pin: pin, theme: theme)
+        view.addTarget(self, action: #selector(pinTapped(_:)), for: .touchUpInside)
+        view.showsHalo = pin.id == highlightedPinId
+        return view
     }
 
     /// Takes off the pins that aren't on the sheet on show: those whose anchor isn't on it, and those
@@ -903,6 +980,87 @@ final class PinsModeController: NSObject {
     func offscreenPins(above: Bool) -> [PinSummary] {
         pins.filter { placements[$0.id]?.kind == (above ? .offscreenAbove : .offscreenBelow) }
     }
+
+    /// The pin nearest the screen above it (the lowest of those above) or below it (the highest of
+    /// those below): what "↑ n above" and "↓ n below" bring into view.
+    @_optimize(size)
+    func nearestOffscreenPin(above: Bool) -> PinSummary? {
+        let kind: PinPlacementKind = above ? .offscreenAbove : .offscreenBelow
+        var found: String?
+        for id in stepOrder where placements[id]?.kind == kind {
+            found = id
+            if !above { break }
+        }
+        guard let found else { return nil }
+        return pins.first { $0.id == found }
+    }
+
+    /// The pins in screen order, top to bottom: those above the screen first, then those on it,
+    /// then those below; within each by where their content is (top to bottom, then left to
+    /// right), then by number.
+    @_optimize(size)
+    static func screenOrder(_ pins: [PinSummary], placements: [String: PinPlacement], windowSize: CGSize) -> [String] {
+        func band(_ kind: PinPlacementKind?) -> Int {
+            switch kind {
+            case .offscreenAbove: return 0
+            case .offscreenBelow: return 2
+            default: return 1
+            }
+        }
+        func spot(_ placement: PinPlacement?) -> CGPoint {
+            guard let placement else { return .zero }
+            if let point = placement.point { return point }
+            return CGPoint(x: placement.normalized.x * windowSize.width, y: placement.normalized.y * windowSize.height)
+        }
+        // Sorted as `PinSummary`s (the type pins are already sorted as), keyed on the fly.
+        return pins.sorted { a, b in
+            let (pa, pb) = (placements[a.id], placements[b.id])
+            let (ba, bb) = (band(pa?.kind), band(pb?.kind))
+            if ba != bb { return ba < bb }
+            let (sa, sb) = (spot(pa), spot(pb))
+            if abs(sa.y - sb.y) > 0.5 { return sa.y < sb.y }
+            if abs(sa.x - sb.x) > 0.5 { return sa.x < sb.x }
+            return a.number < b.number
+        }.map(\.id)
+    }
+
+    /// The app scrolled a frame under pin mode: the pins are placed again from the live layout
+    /// (those leaving the screen join the markers, whose counts follow) and laid out at once.
+    /// `driving`: the scroll view being moved. When placing took longer than `liveFrameBudget`
+    /// (an app with a very large view tree), the next few frames only move the pins inside that
+    /// scroll view with its offset, so the main thread stays free for the app's own drawing.
+    @_optimize(size)
+    func followLiveLayout(driving scrollView: UIScrollView? = nil) {
+        guard !isTornDown else { return }
+        if liveSkip > 0, let scrollView, let base = liveBase, base.view === scrollView {
+            liveSkip -= 1
+            let shift = scrollView.pintivContentShift(since: base.offset)
+            for view in pinViews {
+                guard let center = view.liveStart, shift.x.isFinite, shift.y.isFinite else { continue }
+                view.center = CGPoint(x: center.x + shift.x, y: center.y + shift.y)
+            }
+            // A thread kept open (pintiv's nudge to fit it) follows its pin.
+            if isThreadOpen { layoutThread() }
+            return
+        }
+        let began = CACurrentMediaTime()
+        place(inLayoutPass: true, reusingViews: true)
+        relayout()
+        let cost = CACurrentMediaTime() - began
+        let budget = max(Self.liveFrameBudget, 0.0001)
+        liveSkip = cost > budget && cost.isFinite ? min(Self.maxLiveSkip, Int(cost / budget)) : 0
+        liveBase = nil
+        guard liveSkip > 0, let scrollView else { return }
+        for view in pinViews {
+            view.liveStart = placements[view.pinId]?.source?.isDescendant(of: scrollView) == true ? view.center : nil
+        }
+        liveBase = LiveBase(view: scrollView, offset: scrollView.contentOffset)
+    }
+
+    /// The longest a frame's placement may take before the next frames move the pins by the
+    /// offset alone (`followLiveLayout`), and how many frames at most.
+    static var liveFrameBudget: CFTimeInterval = 0.004
+    static let maxLiveSkip = 4
 
     // MARK: Visibility and fading
 
@@ -1048,7 +1206,7 @@ final class PinsModeController: NSObject {
         // The markers: below the strip and above the stepper, at their first pin's x.
         for marker in [markerAbove, markerBelow] {
             let width = min(marker.preferredWidth, band.width)
-            let first = offscreenPins(above: marker.isAbove).first
+            let first = nearestOffscreenPin(above: marker.isAbove)
             let targetX = first.flatMap { placements[$0.id] }.map { geometry.overlayPoint(forNormalized: $0.normalized).x }
                 ?? bounds.midX
             let x = min(max(targetX - width / 2, band.minX), band.maxX - width)
@@ -1136,8 +1294,29 @@ final class PinsModeController: NSObject {
 
     // MARK: The stepper
 
+    /// The person scrolled the app: the stepper counts from what shows (the open pin's place is let go).
+    @_optimize(size)
+    func clearSelection() {
+        selectedIndex = nil
+        updateStepper()
+    }
+
+    /// The place in screen order (from 0) the stepper shows and steps from: the open pin's; at rest,
+    /// the topmost pin on the screen's ("1 of 5", and "2 of 5" once the first is scrolled above);
+    /// nil when none is on screen.
+    var selectedPosition: Int? {
+        if let selectedIndex, pins.indices.contains(selectedIndex) {
+            return stepOrder.firstIndex(of: pins[selectedIndex].id)
+        }
+        return stepOrder.firstIndex { id in
+            guard let kind = placements[id]?.kind else { return false }
+            return !Self.isOffscreen(kind)
+        }
+    }
+
+    @_optimize(size)
     private func updateStepper() {
-        stepper.setValue(selected: selectedIndex.map { $0 + 1 }, total: pins.count)
+        stepper.setValue(selected: selectedPosition.map { $0 + 1 }, total: pins.count)
         stepper.isHidden = isSuppressed || isComposing || isSteppedAside || pins.isEmpty
     }
 
@@ -1145,30 +1324,60 @@ final class PinsModeController: NSObject {
     @objc private func nextTapped() { step(by: 1) }
     @objc private func selectionTouchDown() { Haptics.prepareForSelection() }
 
-    /// Steps to the next (or previous) pin, off-screen ones included, and opens its thread.
-    /// `fromAdjustable`: VoiceOver's swipe on the stepper; focus stays on it (the new value is
-    /// announced) so the next swipe steps again.
+    /// Steps to the next (or previous) pin in screen order, off-screen ones included: the app
+    /// scrolls so it sits near the middle of the screen (as near as the content allows), then its
+    /// thread opens. `fromAdjustable`: VoiceOver's swipe on the stepper; focus stays on it (the new
+    /// value is announced) so the next swipe steps again.
+    @_optimize(size)
     func step(by delta: Int, fromAdjustable: Bool = false) {
         guard !pins.isEmpty, !isSuppressed, !isComposing else { return }
-        let count = pins.count
-        let index: Int
-        if let selectedIndex {
-            index = ((selectedIndex + delta) % count + count) % count
+        if stepOrder.count != pins.count { stepOrder = pins.map(\.id) }
+        let count = stepOrder.count
+        let position: Int
+        if let current = selectedPosition {
+            position = ((current + delta) % count + count) % count
         } else {
-            index = delta >= 0 ? 0 : count - 1
+            position = delta >= 0 ? 0 : count - 1
         }
+        guard let index = pins.firstIndex(where: { $0.id == stepOrder[position] }) else { return }
         // One pin whose thread is already open: nothing changes, so nothing is felt.
         let wasShowing = isThreadOpen && selectedIndex == index
         selectedIndex = index
         updateStepper()
-        let pin = pins[index]
-        let kind = placements[pin.id]?.kind
-        let anchor: ThreadAnchor = kind == .offscreenAbove || kind == .offscreenBelow
-            ? .marker(above: kind == .offscreenAbove) : .pin(pin.id)
-        openThread(for: pin, anchor: anchor, movesFocus: !fromAdjustable)
-        if !wasShowing, isThreadOpen { Haptics.pinStepped() }
-        PinsEventLog.emit(.stepped)
-        UIAccessibility.post(notification: .announcement, argument: stepper.valueLabel.text)
+        bringToMiddleAndOpen(pins[index], movesFocus: !fromAdjustable) { [weak self] in
+            guard let self else { return }
+            if !wasShowing, self.isThreadOpen { Haptics.pinStepped() }
+            PinsEventLog.emit(.stepped)
+            UIAccessibility.post(notification: .announcement, argument: self.stepper.valueLabel.text)
+        }
+    }
+
+    /// Scrolls the app so `pin` sits near the middle of the screen (nothing to scroll: at once),
+    /// then opens its thread, on the pin (or on its marker, when the content can't bring it on
+    /// screen), and calls `then`.
+    @_optimize(size)
+    @_semantics("optimize.sil.specialize.generic.never") @inline(never)
+    private func bringToMiddleAndOpen(_ pin: PinSummary, movesFocus: Bool, then: @escaping () -> Void) {
+        let placement = placements[pin.id]
+        let open = { [weak self] in
+            guard let self, !self.isTornDown, !self.isSuppressed, !self.isComposing,
+                  let index = self.pins.firstIndex(where: { $0.id == pin.id }) else { return }
+            self.selectedIndex = index
+            self.updateStepper()
+            let kind = self.placements[pin.id]?.kind
+            let anchor: ThreadAnchor = kind == .offscreenAbove || kind == .offscreenBelow
+                ? .marker(above: kind == .offscreenAbove) : .pin(pin.id)
+            self.openThread(for: self.pins[index], anchor: anchor, movesFocus: movesFocus)
+            if case .pin = anchor { self.fitThreadPinId = pin.id }
+            then()
+        }
+        guard let overlay else {
+            open()
+            return
+        }
+        // When the app moves, the open thread goes with the frozen screen (`enterAppLive`); the new
+        // one opens where the pin lands.
+        overlay.bringToMiddle(point: placement?.point, source: placement?.source, then: open)
     }
 
     // MARK: Taps
@@ -1182,6 +1391,7 @@ final class PinsModeController: NSObject {
         selectedIndex = index
         updateStepper()
         openThread(for: pins[index], anchor: .pin(sender.pinId))
+        fitThreadPinId = sender.pinId
         PinsEventLog.emit(.opened)
     }
 
@@ -1191,15 +1401,20 @@ final class PinsModeController: NSObject {
         pinTapped(view)
     }
 
+    /// "↑ n above" or "↓ n below": the nearest pin that way comes to the middle of the screen,
+    /// and its thread opens.
+    @_optimize(size)
     @objc private func markerTapped(_ sender: PinsEdgeMarker) {
-        guard let pin = offscreenPins(above: sender.isAbove).first,
+        guard let pin = nearestOffscreenPin(above: sender.isAbove),
               let index = pins.firstIndex(where: { $0.id == pin.id }) else { return }
         let wasShowing = isThreadOpen && selectedIndex == index
         selectedIndex = index
         updateStepper()
-        openThread(for: pin, anchor: .marker(above: sender.isAbove))
-        if !wasShowing, isThreadOpen { Haptics.pinStepped() }
-        PinsEventLog.emit(.opened)
+        bringToMiddleAndOpen(pin, movesFocus: true) { [weak self] in
+            guard let self else { return }
+            if !wasShowing, self.isThreadOpen { Haptics.pinStepped() }
+            PinsEventLog.emit(.opened)
+        }
     }
 
     /// A tap on the screenshot: closes an open thread and groups spread pins again (and says it
@@ -1227,8 +1442,9 @@ final class PinsModeController: NSObject {
 
     // MARK: The thread
 
+    @_optimize(size)
     private func openThread(for pin: PinSummary, anchor: ThreadAnchor, movesFocus: Bool = true) {
-        guard let overlay, !isTornDown else { return }
+        guard overlay != nil, !isTornDown else { return }
         // A step to the pin already open reopens it in place: not another thread opened.
         if threadModel?.pin.id != pin.id {
             CommentEvents.threadOpened(from: .pinMode)
@@ -1245,6 +1461,59 @@ final class PinsModeController: NSObject {
         // A pin outside the spread bubble: it groups again (the pin opened leaves its own bubble).
         if clusters.spread?.contains(.pin(pin.id)) != true { clusters.spread = nil }
         closeThread()
+        // Its model loaded ahead, when it's for this very pin (a new reply, marked seen by the
+        // thread's own load, never is) and fresh; else a new one.
+        let index = ahead.firstIndex { $0.pin == pin }
+        let fresh = Date().timeIntervalSince(aheadAt) <= InstantPins.prefetchFresh
+        // A load ahead that failed is tried again as a new open (its failure stays quiet).
+        let model = index.flatMap { fresh && ahead[$0].loadState != .failed ? ahead.remove(at: $0) : nil }
+            ?? makeThreadModel(pin: pin, client: client)
+        clearAhead(pin.id)
+        presentThread(model, anchor: anchor, movesFocus: movesFocus)
+    }
+
+    /// A just-sent pin's thread, at once from its own words, with Edit, Archive (with My feedback on)
+    /// and Delete (`onDelete` before it lands). `onGone`: it was deleted or archived (its pin goes).
+    func openSentThread(_ sent: SentPin, onDelete: @escaping (SentPin) -> Result<Void, APIFailure>,
+                        onGone: @escaping (SentPin) -> Void) {
+        guard overlay != nil, !isTornDown, !isComposing, sent.opens else { return }
+        if openSent === sent, isThreadOpen { return closeThread() }
+        // As any pin's opening: counted once, as a thread opened in pin mode.
+        CommentEvents.threadOpened(from: .pinMode)
+        PinsEventLog.emit(.opened)
+        clusters.spread = nil
+        closeThread()
+        selectedIndex = nil
+        updateStepper()
+        let model = makeThreadModel(pin: sent.summary, client: client)
+        model.sent = sent
+        model.onDeleteSent = onDelete
+        let gone: (PinSummary) -> Void = { [weak self, weak sent] pin in
+            guard let self, let sent else { return }
+            if self.openSent === sent { self.closeThread() }
+            onGone(sent)
+            // Archived: the toast's Undo brings it back as any of your pins, by its feedback ID.
+            guard sent.state != .deleted, let id = sent.landedId else { return }
+            var landed = pin
+            landed.id = id
+            landed.number = (self.pins.map(\.number).max() ?? 0) + 1
+            self.ownFeedbackArchived(landed)
+        }
+        model.onDeleted = gone
+        model.onArchived = gone
+        // Its own images, from the comment sheet's previews.
+        for (index, image) in sent.images.enumerated() {
+            if let url = InstantPins.localImageURL(sent.key, index: index) { MyFeedbackThumbnails.pinImages.put(image, for: url) }
+        }
+        presentThread(model, anchor: .pin(model.pin.id), movesFocus: true)
+        openSent = sent
+        // Its own words show at once: its one chance to fit, by moving it a little, is this first
+        // frame's (never again when it lands or its thread loads from the server).
+        fitThreadPinId = model.pin.id
+        threadLoadEnded()
+    }
+
+    private func makeThreadModel(pin: PinSummary, client: PinsClient) -> PinThreadModel {
         let model = PinThreadModel(pin: pin, statuses: context.setup.statuses, client: client)
         model.onPickImages = ImagePickerPresenter.threadPicker { [weak overlay] in overlay }
         model.onPinChanged = { [weak self] changed in self?.pinChanged(changed) }
@@ -1267,6 +1536,15 @@ final class PinsModeController: NSObject {
         model.archiveAllowed = context.archiveAllowed
         model.onArchived = { [weak self] pin in self?.ownFeedbackArchived(pin) }
         model.onDeleted = { [weak self] pin in self?.ownFeedbackDeleted(pin) }
+        // Once the thread is in (a run loop later, its height reported), the chance to fit it by
+        // moving the pin has passed: a card that grows later never scrolls the app.
+        model.onLoadEnded = { [weak self] _ in self?.threadLoadEnded() }
+        return model
+    }
+
+    /// Shows `model`'s thread (loading it, unless it was loaded ahead).
+    private func presentThread(_ model: PinThreadModel, anchor: ThreadAnchor, movesFocus: Bool) {
+        guard let overlay else { return }
         let host = UIHostingController(rootView: PinThreadView(model: model, theme: theme, onHeightChange: { [weak self] height in
             guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
             self.threadHeight = height
@@ -1279,7 +1557,10 @@ final class PinsModeController: NSObject {
         presentThread(host, sizer: { [weak host] width in
             host?.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height ?? 0
         }, anchor: anchor, overlay: overlay)
-        model.load()
+        if model.loadState == .loading, !model.isLoading { model.load() }
+        // Loaded ahead: the chance to fit it by moving the pin is this first frame's (a run loop later).
+        if model.loadState != .loading { threadLoadEnded() }
+        model.announceLoadingIfSlow()
         // The open pin never hides in a bubble: the clusters are redone before the card is placed.
         relayoutForThread()
         guard movesFocus, let popover = threadPopover else { return }
@@ -1311,6 +1592,7 @@ final class PinsModeController: NSObject {
     /// finishes and still reports (its events, and the pin's counts through `pinChanged`).
     /// `dropWork`: everything still running is dropped instead (the session ended).
     func closeThread(dropWork: Bool = false) {
+        fitThreadPinId = nil
         guard let popover = threadPopover else { return }
         if dropWork { threadModel?.cancel() } else { threadModel?.close() }
         if dropWork { reviewThreadModel?.cancel() } else { reviewThreadModel?.close() }
@@ -1324,6 +1606,7 @@ final class PinsModeController: NSObject {
         threadModel = nil
         reviewThreadModel = nil
         threadAnchor = nil
+        openSent = nil
         // The tip comes back once no thread is open; the hint pill too.
         if !isTornDown { applyVisibility() }
         overlay?.pinsThreadDidChange()
@@ -1332,6 +1615,7 @@ final class PinsModeController: NSObject {
     /// An upvote or reply result: only what it changed is merged into the list's pin (a late
     /// result never rolls back newer counts with its model's open-time snapshot).
     private func pinChanged(_ change: PinThreadChange) {
+        clearAhead(change.id)
         guard !isTornDown, let index = pins.firstIndex(where: { $0.id == change.id }) else { return }
         pins[index] = change.merged(into: pins[index])
     }
@@ -1357,6 +1641,7 @@ final class PinsModeController: NSObject {
     /// Closes the pin's thread and takes the pin off; returns where it was in the list.
     @discardableResult
     private func removePin(_ id: String) -> Int? {
+        clearAhead(id)
         if threadModel?.pin.id == id { closeThread() }
         guard let index = pins.firstIndex(where: { $0.id == id }) else { return nil }
         pins.remove(at: index)
@@ -1449,7 +1734,8 @@ final class PinsModeController: NSObject {
     private func anchorRect(_ anchor: ThreadAnchor) -> CGRect? {
         switch anchor {
         case .pin(let id):
-            guard let view = pinViews.first(where: { $0.pinId == id }), !view.isHidden else { return nil }
+            // A pin sent in this pin mode is the overlay's (`sentPinFrame`).
+            guard let view = pinViews.first(where: { $0.pinId == id }), !view.isHidden else { return sentPinFrame?(id) }
             return view.circleFrame
         case .marker(let above):
             let marker = above ? markerAbove : markerBelow
@@ -1461,6 +1747,7 @@ final class PinsModeController: NSObject {
     }
 
     /// The popover under its pin (or marker) with the arrow toward it; above when there is no room.
+    @_optimize(size)
     private func layoutThread() {
         guard let popover = threadPopover, let host = threadHost, let anchor = threadAnchor,
               let strip = lastStrip else { return }
@@ -1502,9 +1789,53 @@ final class PinsModeController: NSObject {
         }
         popover.frame = CGRect(x: x.rounded(), y: y.rounded(), width: width, height: height.rounded())
         popover.pointsUp = pointsUp
+        if keyboard <= 0, fitThreadPinId != nil, height + 0.5 < wanted {
+            fitThread(pin: target, wanted: wanted, topLimit: topLimit, bottomLimit: bottomLimit)
+        }
         popover.arrowX = target.midX - popover.frame.minX
         popover.layoutIfNeeded()
         host.view.frame = popover.content.bounds
+    }
+
+    /// The open thread came in: a run loop later (its height reported), the last chance to fit it.
+    @_optimize(size)
+    private func threadLoadEnded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.fitThreadPinId != nil else { return }
+            self.layoutThread()
+            self.fitThreadPinId = nil
+        }
+    }
+
+    /// Where the pin should sit so a card `wanted` tall (arrow included) fits whole beside it:
+    /// below the pin when it can, else above; nil when neither fits with the pin still on screen
+    /// (8 points inside the limits). `pin` is the pin's circle, in the same coordinates.
+    @_optimize(size)
+    static func fittingPinY(pin: CGRect, wanted: CGFloat, topLimit: CGFloat, bottomLimit: CGFloat) -> CGFloat? {
+        guard pin.minY.isFinite, pin.maxY.isFinite, wanted.isFinite, topLimit < bottomLimit else { return nil }
+        // Below: the pin's bottom 4 points above where the card must start.
+        let belowMaxY = bottomLimit - wanted - 4
+        if belowMaxY - pin.height >= topLimit + 8 { return min(pin.midY, belowMaxY - pin.height / 2) }
+        // Above: the pin's top 4 points below where the card must end.
+        let aboveMinY = topLimit + wanted + 4
+        if aboveMinY + pin.height <= bottomLimit - 8 { return max(pin.midY, aboveMinY + pin.height / 2) }
+        return nil
+    }
+
+    /// The stepper's thread is cut short: once, the app scrolls so the pin sits where the whole
+    /// card fits (`fittingPinY`), the card following it.
+    @_optimize(size)
+    private func fitThread(pin target: CGRect, wanted: CGFloat, topLimit: CGFloat, bottomLimit: CGFloat) {
+        guard let id = fitThreadPinId, threadAnchor == .pin(id), let overlay, !overlay.appScroller.isMoving,
+              let y = Self.fittingPinY(pin: target, wanted: wanted, topLimit: topLimit, bottomLimit: bottomLimit),
+              abs(y - target.midY) > 0.5 else { return }
+        // A pin of the screen's, where it was placed; a pin sent here, where its view is in the app.
+        let spot = placements[id].flatMap { placement in placement.point.map { ($0, placement.source) } }
+            ?? overlay.appSpot(under: CGPoint(x: target.midX, y: target.midY))
+        guard let (point, source) = spot else { return }
+        fitThreadPinId = nil
+        // The overlay's points are the app window's here (the screenshot fills the screen, unzoomed).
+        overlay.nudgeApp(point: point, source: source, toY: point.y + (y - target.midY))
     }
 
     // MARK: Filters
@@ -1691,6 +2022,7 @@ final class PinsModeController: NSObject {
         loadTask = nil
         // An upvote or reply in flight is dropped too: no events after the session ended.
         closeThread(dropWork: true)
+        clearAhead()
         reviewLoadTask?.cancel()
         reviewLoadTask = nil
         hideAsk()

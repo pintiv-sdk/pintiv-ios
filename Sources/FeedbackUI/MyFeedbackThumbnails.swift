@@ -75,6 +75,12 @@ final class MyFeedbackThumbnails: ObservableObject {
         start(url)
     }
 
+    /// A just-sent pin's image (`InstantPins.localImageURL`), already drawn: kept as any loaded one.
+    func put(_ image: UIImage, for url: URL) {
+        cache.setObject(image, forKey: url as NSURL, cost: max(1, Int(image.size.width * image.size.height * 4)))
+        version &+= 1
+    }
+
     private func start(_ url: URL) {
         inFlight.insert(url)
         let fetcher = fetcher

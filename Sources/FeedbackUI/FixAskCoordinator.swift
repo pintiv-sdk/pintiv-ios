@@ -9,7 +9,13 @@ import UIKit
 //     becomes active and ends when it goes to the background (a held ask goes with it: the config
 //     offers it again);
 //   - never on top of another pintiv screen (feedback's overlay, the chooser, the screenshot
-//     banner, the intro tour).
+//     banner, the intro tour);
+//   - never while the app holds it (`Pintiv.holdsPrompts`: the change looks again, no polling),
+//     nor while the app shows something over its screen (a view controller it presented, in any
+//     of the scene's app windows) or the person types in it (looked at once a second); once
+//     nothing holds it, it waits one more second, so it never opens between two screens. A held
+//     ask was never shown: the server doesn't count it, and offers it again in a later session.
+//     A card on screen stays when a hold starts.
 // The config is asked for it once the app has been active 3 s (the saved reports' look: never at
 // launch), at most every `minCheckInterval`, and only on an install that sent feedback, or where
 // the app identified a person or a pintiv session is kept. Any config fetched meanwhile (an open's)
@@ -28,6 +34,10 @@ enum FixAskWait: Equatable {
     case pinMode
     /// Another pintiv screen shows.
     case pintivScreen
+    /// The app holds pintiv's prompts (`Pintiv.holdsPrompts`).
+    case held
+    /// The app shows something over its screen, or the person types in it.
+    case appBusy
 }
 
 /// The eligibility rules, as plain values (unit-tested).
@@ -43,11 +53,14 @@ enum FixAskEligibility {
         var sessionSeconds: TimeInterval = 0
         var feedbackOpen = false
         var pintivScreenShowing = false
+        var holdsPrompts = false
+        var appBusy = false
     }
 
     @_optimize(size) static func check(_ ask: FixAsk, _ state: State) -> FixAskWait? {
         if !state.isEnabled || state.failSafeTripped { return .off }
         if !state.appActive { return .inactive }
+        if state.holdsPrompts { return .held }
         // Never less than the task's 5 seconds, whatever a server sends (it may ask for more).
         let minimum = TimeInterval(max(ask.minSessionSeconds, FixAskEligibility.minSessionSeconds))
         if !(state.sessionSeconds >= minimum) {
@@ -57,6 +70,7 @@ enum FixAskEligibility {
         // Pin mode is feedback mode: never then, whatever the rule says (the rule only adds).
         if state.feedbackOpen { return .pinMode }
         if state.pintivScreenShowing { return .pintivScreen }
+        if state.appBusy { return .appBusy }
         return nil
     }
 }
@@ -88,6 +102,8 @@ final class FixAskCoordinator {
         return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
     }
     var isPintivScreenShowing: () -> Bool = { FixAskCoordinator.pintivWindowShowing() }
+    /// The app shows something over its screen, or the person types in it.
+    var isAppBusy: () -> Bool = { FixAskCoordinator.appBusy() }
     var isScreenExcluded: (_ projectExcluded: Set<String>) -> Bool = { projectExcluded in
         let settings = PintivStore.shared.snapshot
         guard let screen = settings.screen else { return false }
@@ -122,6 +138,11 @@ final class FixAskCoordinator {
     /// Bumped when a session ends or the person changes: work started before lands nowhere.
     private var generation = 0
     private var evaluateScheduled = false
+    /// The held ask waited for the app (`.held`, `.appBusy`): one more second once nothing holds it.
+    private var waitedForApp = false
+    private var keyboardObservers: [NSObjectProtocol] = []
+    /// The keyboard is up (its show and hide notifications, observed from `start`).
+    private(set) var keyboardUp = false
     private var flushing = false
     /// The "Still happening" screenshot being taken for the card on screen.
     private var captureTask: Task<Void, Never>?
@@ -133,6 +154,22 @@ final class FixAskCoordinator {
     /// (The saved reports' observers call `becameActive` and `enteredBackground`.)
     @_optimize(size) func start() {
         if isAppActive(), sessionStart == nil { sessionStart = now() }
+        guard keyboardObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        for (name, up) in [(UIResponder.keyboardWillShowNotification, true), (UIResponder.keyboardWillHideNotification, false)] {
+            keyboardObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.keyboardUp = up }
+            })
+        }
+    }
+
+    /// `Pintiv.holdsPrompts` was set back to false: a held ask looks again (and, as it waited, a
+    /// second later shows).
+    @_optimize(size) func holdEnded() {
+        guard held != nil else { return }
+        // Held, even if no look saw it: the second's wait comes first.
+        waitedForApp = true
+        scheduleEvaluate(after: 0)
     }
 
     @_optimize(size) func becameActive() {
@@ -146,6 +183,7 @@ final class FixAskCoordinator {
     @_optimize(size) func enteredBackground() {
         sessionStart = nil
         held = nil
+        waitedForApp = false
         generation &+= 1
     }
 
@@ -153,6 +191,7 @@ final class FixAskCoordinator {
     @_optimize(size) func forget() {
         generation &+= 1
         held = nil
+        waitedForApp = false
         shownOffer = nil
         lastCheck = nil
         handled = []
@@ -252,7 +291,8 @@ final class FixAskCoordinator {
         let elapsed = sessionStart.map { now() - $0 } ?? 0
         return FixAskEligibility.State(isEnabled: settings.isEnabled, failSafeTripped: PintivFailSafe.isTripped,
                                        appActive: isAppActive(), sessionSeconds: elapsed,
-                                       feedbackOpen: isFeedbackOpen(), pintivScreenShowing: isPintivScreenShowing())
+                                       feedbackOpen: isFeedbackOpen(), pintivScreenShowing: isPintivScreenShowing(),
+                                       holdsPrompts: settings.holdsPrompts, appBusy: isAppBusy())
     }
 
     /// Shows the held ask when the rules allow it now; otherwise looks again when they might.
@@ -273,8 +313,20 @@ final class FixAskCoordinator {
             scheduleEvaluate(after: remaining)
         case .pinMode?, .pintivScreen?:
             scheduleEvaluate(after: Self.busyRecheck)
+        case .held?:
+            // No polling: `holdEnded` looks again.
+            waitedForApp = true
+        case .appBusy?:
+            waitedForApp = true
+            scheduleEvaluate(after: Self.busyRecheck)
         case nil:
-            show(offer)
+            if waitedForApp {
+                // Nothing holds it now: once more in a second, never between two screens.
+                waitedForApp = false
+                scheduleEvaluate(after: Self.busyRecheck)
+            } else {
+                show(offer)
+            }
         }
     }
 
@@ -554,6 +606,85 @@ final class FixAskCoordinator {
         }
     }
 
+    // MARK: The app's own screens
+
+    /// Whether the app shows something over its screen (a view controller it presented: a sheet,
+    /// a full-screen cover, an alert, SwiftUI's too, in any of the scene's app windows) or the
+    /// person types in it (a text field or an editable text view of the app's has the focus, or
+    /// another text input with the keyboard up). Main thread; a few reads.
+    @_optimize(size) static func appBusy() -> Bool {
+        guard let scene = PintivCapture.preferredScene() else { return false }
+        if shared.appScreenShowing(in: scene.windows) { return true }
+        PintivFirstResponder.found = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.pintivReportFirstResponder), to: nil, from: nil, for: nil)
+        defer { PintivFirstResponder.found = nil }
+        guard let view = PintivFirstResponder.found as? UIView, let window = view.window, !isPintivWindow(window) else {
+            return false
+        }
+        if view is UITextField { return true }
+        if let text = view as? UITextView { return text.isEditable }
+        return shared.keyboardUp && view is UITextInput
+    }
+
+    /// How long a full-screen presented view controller stays up, unchanged, in active use before
+    /// it counts as the app's own screen (an app whose main screen is itself presented).
+    static let ownScreenSeconds: TimeInterval = 180
+
+    /// A full-screen presented view controller the looks saw, and its seconds up in active use.
+    private struct FullScreen {
+        weak var controller: UIViewController?
+        var seconds: TimeInterval
+        var last: TimeInterval
+    }
+
+    /// Those seen in the last look only (bounded by what is on screen).
+    private var fullScreens: [FullScreen] = []
+
+    /// `appBusy()`'s presented view controller, for these windows: in one of the app's windows on
+    /// show, its root presents one. A full-screen one (`coversWindow`) up, unchanged,
+    /// `ownScreenSeconds` in active use is the app's own screen: what it presents counts instead.
+    /// Sheets, alerts and anything not full screen count for as long as they're up. Active use: the
+    /// time between two looks (once a second while something waits to show), 2 seconds at most
+    /// each, so time in the background or with nothing waiting doesn't count. Every full-screen one
+    /// in a stack counts its time at each look, so stacked ones end their 3 minutes together.
+    @_optimize(size) func appScreenShowing(in windows: [UIWindow]) -> Bool {
+        let time = now()
+        var seen: [FullScreen] = []
+        var busy = false
+        for window in windows where !window.isHidden && window.alpha > 0.01 && !Self.isPintivWindow(window) {
+            var below = window.rootViewController
+            while let shown = below?.presentedViewController {
+                below = shown
+                guard Self.coversWindow(shown, window) else {
+                    busy = true
+                    continue
+                }
+                var entry = fullScreens.first { $0.controller === shown } ?? FullScreen(controller: shown, seconds: 0, last: time)
+                entry.seconds += min(max(time - entry.last, 0), 2)
+                entry.last = time
+                seen.append(entry)
+                if entry.seconds < Self.ownScreenSeconds { busy = true }
+            }
+        }
+        fullScreens = seen
+        return busy
+    }
+
+    /// Whether a presented view controller is full screen: presented `.fullScreen`, or its view
+    /// covers the whole window with an opaque background (a custom transition's main UI). A dimmed
+    /// or see-through one (a custom alert or bottom sheet) isn't.
+    @_optimize(size) static func coversWindow(_ controller: UIViewController, _ window: UIWindow) -> Bool {
+        if controller.modalPresentationStyle == .fullScreen { return true }
+        guard let view = controller.viewIfLoaded, view.window === window,
+              let color = view.backgroundColor?.resolvedColor(with: view.traitCollection),
+              color.cgColor.alpha > 0.99 else { return false }
+        return view.convert(view.bounds, to: window).contains(window.bounds)
+    }
+
+    @_optimize(size) static func isPintivWindow(_ window: UIWindow) -> Bool {
+        window is PintivOverlayWindow || window is PintivPassThroughWindow || window is FixAskWindow
+    }
+
     // MARK: Tests
 
     /// For tests: the session started `seconds` ago.
@@ -573,8 +704,23 @@ final class FixAskCoordinator {
         flushing = false
         flushScheduled = false
         evaluateScheduled = false
+        waitedForApp = false
+        keyboardUp = false
+        fullScreens = []
         captureTask?.cancel()
         captureTask = nil
         generation &+= 1
+    }
+}
+
+/// The first responder `FixAskCoordinator.appBusy()` asked for (cleared after each look).
+@MainActor enum PintivFirstResponder {
+    static weak var found: UIResponder?
+}
+
+extension UIResponder {
+    /// The first responder answers `appBusy()`'s action sent to nobody in particular.
+    @objc @MainActor func pintivReportFirstResponder() {
+        PintivFirstResponder.found = self
     }
 }

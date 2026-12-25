@@ -96,6 +96,12 @@ extension Pintiv {
     ///   `offline=1` they fail as with no network, so the answer waits on the device).
     /// - `threadDelay=2` (with `pins=1`): seconds a pin's thread takes to answer (default 0.15, as
     ///   every pins route), so the thread's first frame (the pin list's entry alone) can be seen.
+    /// - `anchoredPins=1` (with `pins=1`): each fixture pin is anchored to what the app's window
+    ///   shows at its spot when the screen's pins are first fetched (as a pin dropped there would
+    ///   be), so the pins move with the content when the app scrolls under pin mode; all five are on
+    ///   the running version, so all five show.
+    /// - `threadFails=N` (with `pins=1`): the first N thread loads answer `503` (a failed load shows
+    ///   nothing the first time; the next action tries again).
     /// - `longComment=1` (with `pins=1`): the first fixture pin's comment is longer than the list's
     ///   preview (which, as the server's, is the comment's first 140 code points, cut wherever that
     ///   falls), so its thread opens on the cut preview.
@@ -331,8 +337,12 @@ struct StubScript: Sendable {
     var keepSent = false
     /// `threadDelay=`: seconds a pin's thread takes (nil: as every pins route).
     var threadDelay: TimeInterval?
+    /// `threadFails=N`: the first N thread loads answer `503`.
+    var threadFails = 0
     /// `longComment=1`: the first fixture pin's comment is longer than the preview.
     var longComment = false
+    /// `anchoredPins=1`: the fixture pins are anchored to what shows at their spot.
+    var anchoredPins = false
 
     init(_ text: String) {
         for pair in text.split(separator: ";") {
@@ -410,8 +420,12 @@ struct StubScript: Sendable {
                 names = parts[1] == "1"
             case "threadDelay":
                 if let seconds = TimeInterval(parts[1]), seconds.isFinite { threadDelay = min(30, max(0, seconds)) }
+            case "threadFails":
+                threadFails = min(10, max(0, Int(parts[1]) ?? 0))
             case "longComment":
                 longComment = parts[1] == "1"
+            case "anchoredPins":
+                anchoredPins = parts[1] == "1"
             case "ownPin":
                 ownPin = parts[1] == "1" || parts[1] == "2"
                 ownPinOpen = parts[1] == "2"
@@ -457,6 +471,8 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
     private let script: StubScript
     private let lock = NSLock()
     private var submissionCount = 0
+    /// Thread loads answered so far (`threadFails`).
+    private var threadLoads = 0
     private var idempotencyKeys: [String] = []
     private let pinsStub: StubPins
     private let featuresStub: StubFeatures
@@ -469,7 +485,7 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
         let archive = StubArchive()
         let pinsStub = StubPins(names: script.names, ownPin: script.ownPin, ownPinOpen: script.ownPinOpen,
                                 archive: archive, answers: script.answers, fixedIn: script.fixedIn,
-                                longComment: script.longComment)
+                                longComment: script.longComment, anchored: script.anchoredPins)
         self.pinsStub = pinsStub
         archive.preview = { [weak pinsStub] id in pinsStub?.ownPreview(id) }
         fixAskStub = StubFixAsks(legacy: script.fixAskLegacy)
@@ -580,6 +596,16 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             let seconds = isThread ? (script.threadDelay ?? 0.15) : 0.15
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             if script.pinsOff { return .success(StubPins.featureOff) }
+            if isThread {
+                let fails: Bool = lock.pintivLocked {
+                    threadLoads += 1
+                    return threadLoads <= script.threadFails
+                }
+                if fails {
+                    return .success(HTTPResponse(status: 503, headers: json,
+                                                 body: Data(#"{"error":{"code":"internal","message":"stub"}}"#.utf8)))
+                }
+            }
             return .success(pinsStub.answer(request))
         case (.post, "/v1/submissions"):
             let status: Int = lock.pintivLocked {
@@ -589,9 +615,11 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
                 return script.submissions[max(0, index)]
             }
             if script.delay > 0 { try? await Task.sleep(nanoseconds: UInt64(script.delay * 1_000_000_000)) }
-            if script.pins, (200..<300).contains(status) { pinsStub.remember(request) }
+            // As the server: the submission's ID is its pin's (a just-sent pin opens its thread by it).
+            let pinId = script.pins && (200..<300).contains(status) ? pinsStub.remember(request) : nil
             if script.keepSent, (200..<300).contains(status) { StubSentSubmissions.keep(request) }
-            let body = (200..<300).contains(status) ? #"{"id":"sub_stub"}"# : #"{"error":{"code":"internal","message":"stub"}}"#
+            let body = (200..<300).contains(status) ? #"{"id":"\#(pinId ?? "sub_stub")"}"#
+                : #"{"error":{"code":"internal","message":"stub"}}"#
             return .success(HTTPResponse(status: status, headers: json, body: Data(body.utf8)))
         case (.post, "/v1/sdk/events") where script.keepSent:
             // As the server: every event accepted. The batch's headers are kept.
@@ -717,6 +745,8 @@ final class StubPins: @unchecked Sendable {
     private var screenOrder: [String] = []
     private var mineOrder: [String] = []
     private var rememberedKeys: Set<String> = []
+    /// Each remembered submission's pin, by its key (a resend under it answers the same ID).
+    private var rememberedIds: [String: String] = [:]
     private let now: () -> Date
     private let currentVersion: String
     /// `names=1`: the fixtures' comments are by someone the app identified.
@@ -736,6 +766,12 @@ final class StubPins: @unchecked Sendable {
     private let fixedInScript: String?
     /// `longComment=1`: the first fixture's comment is longer than the list's preview.
     private let longComment: Bool
+    /// `anchoredPins=1`: the fixtures are anchored to what the app shows at their spot.
+    private let anchored: Bool
+    /// The anchors read for each new screen's fixtures (`anchoredPins=1`), with the lock held.
+    private var pendingAnchors: [String: [PinAnchor?]] = [:]
+    /// The fixture pins' spots (0 to 1 of the screen).
+    static let fixtureSpots: [(Double, Double)] = [(0.26, 0.22), (0.72, 0.34), (0.42, 0.56), (0.78, 0.71), (0.50, 0.93)]
     /// The first fixture's comment with `longComment=1`: its first 140 code points end mid-word.
     static let longFixtureComment = "Hidden answers should stay hidden until I tap them. So when choosing to reveal it "
         + "unlocks the whole set at once, which spoils the next thirteen questions before I get to them."
@@ -743,8 +779,9 @@ final class StubPins: @unchecked Sendable {
     init(now: @escaping () -> Date = Date.init,
          currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0",
          names: Bool = false, ownPin: Bool = false, ownPinOpen: Bool = false, archive: StubArchive? = nil,
-         answers: Bool = false, fixedIn: String? = nil, longComment: Bool = false) {
+         answers: Bool = false, fixedIn: String? = nil, longComment: Bool = false, anchored: Bool = false) {
         self.longComment = longComment
+        self.anchored = anchored
         self.answers = answers
         self.fixedInScript = fixedIn
         self.names = names
@@ -811,6 +848,10 @@ final class StubPins: @unchecked Sendable {
             Set((value(name) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty })
         }
         guard let screen = value("screen"), !screen.isEmpty else { return Self.badRequest }
+        // `anchoredPins=1`: read from the app's window before the lock is taken (on the main thread).
+        let anchors = anchored && lock.pintivLocked({ screens[screen] == nil })
+            ? Self.fixtureSpots.map { Self.liveAnchor(x: $0.0, y: $0.1) } : nil
+        if let anchors { lock.pintivLocked { pendingAnchors[screen] = anchors } }
         let mineOnly = value("scope") == "mine"
         let versions = values("versions"), statuses = values("status"), types = values("type")
         let current = now()
@@ -997,8 +1038,9 @@ final class StubPins: @unchecked Sendable {
     /// Keeps a submission sent with a pin as one of `mine` on its screen (once per idempotency key).
     /// Its `image` parts (up to 3, any other part ignored) come back on its thread; `type` may be
     /// missing or null.
-    func remember(_ request: APIRequest) {
-        guard let boundary = Self.boundary(request), let body = request.body else { return }
+    @discardableResult
+    func remember(_ request: APIRequest) -> String? {
+        guard let boundary = Self.boundary(request), let body = request.body else { return nil }
         let parts = Multipart.parse(body, boundary: boundary)
         let images = parts.filter { $0.name == "image" && ImageSignature.contentType(of: $0.data) != nil }
             .prefix(APIRequests.maxImages).map { Self.image(for: $0.data) }
@@ -1006,12 +1048,12 @@ final class StubPins: @unchecked Sendable {
               let meta = (try? JSONSerialization.jsonObject(with: metaPart.data)) as? [String: Any],
               let annotation = meta["annotation"] as? [String: Any],
               let x = (annotation["x"] as? NSNumber)?.doubleValue, let y = (annotation["y"] as? NSNumber)?.doubleValue,
-              let screen = meta["screenId"] as? String, !screen.isEmpty else { return }
+              let screen = meta["screenId"] as? String, !screen.isEmpty else { return nil }
         let key = request.headers["Idempotency-Key"] ?? UUID().uuidString
         let comment = DeviceInfo.prefix(meta["comment"] as? String ?? "", scalars: 5000)
         let version = (meta["appVersion"] as? String).map { String($0.prefix(64)) } ?? currentVersion
-        lock.pintivLocked {
-            guard !rememberedKeys.contains(key) else { return }
+        return lock.pintivLocked { () -> String? in
+            guard !rememberedKeys.contains(key) else { return rememberedIds[key] }
             rememberedKeys.insert(key)
             var pins = pinsLocked(screen: screen)
             let pin = Pin(id: UUID().uuidString.lowercased(), screen: screen, number: (pins.map(\.number).max() ?? 0) + 1,
@@ -1022,10 +1064,13 @@ final class StubPins: @unchecked Sendable {
             pins.append(pin)
             screens[screen] = pins
             mineOrder.append(pin.id)
+            rememberedIds[key] = pin.id
             if mineOrder.count > Self.maxMine {
                 let dropped = mineOrder.removeFirst()
                 for (name, list) in screens { screens[name] = list.filter { $0.id != dropped } }
+                rememberedIds = rememberedIds.filter { $0.value != dropped }
             }
+            return pin.id
         }
     }
 
@@ -1083,7 +1128,9 @@ final class StubPins: @unchecked Sendable {
 
     private func fixtures(screen: String) -> [Pin] {
         let older = Self.olderVersions(than: currentVersion)
-        let versions = [currentVersion, currentVersion] + older + Array(repeating: older.last ?? currentVersion, count: 3)
+        // `anchoredPins=1` (the scroll's evidence): every fixture on the running version, so all five show.
+        let versions = anchored ? Array(repeating: currentVersion, count: 5)
+            : [currentVersion, currentVersion] + older + Array(repeating: older.last ?? currentVersion, count: 3)
         let day: TimeInterval = 86_400
         let current = now()
         let samples: [(Double, Double, String, FeedbackType, Double, Int, String)] = [
@@ -1125,9 +1172,24 @@ final class StubPins: @unchecked Sendable {
             return Pin(id: Self.fixtureId(screen: screen, index: index + 1), screen: screen, number: index + 1, x: x, y: y,
                        statusId: status, type: type, version: versions[index], createdAt: current.addingTimeInterval(-age * day),
                        mine: own, upvotes: upvotes, upvoted: false, comment: comment, author: own ? .you : .tester,
-                       identifiedName: names ? Self.identifiedName : nil, anchor: nil,
+                       identifiedName: names ? Self.identifiedName : nil, anchor: anchored ? pendingAnchors[screen].flatMap { $0.indices.contains(index) ? $0[index] : nil } : nil,
                        replies: replies, reactionCounts: [.eyes: index % 3, .heart: (index + 1) % 4, .tada: index == 1 ? 2 : 0])
         })
+    }
+
+    /// The anchor a pin dropped at `x`, `y` (0 to 1) of the app's window would get now (`anchoredPins=1`).
+    /// Read on the main thread (the stub answers off it).
+    private static func liveAnchor(x: Double, y: Double) -> PinAnchor? {
+        let work = { () -> PinAnchor? in
+            MainActor.assumeIsolated {
+                let windows = PintivCapture.preferredScene()?.windows ?? []
+                guard let window = windows.first(where: {
+                    !($0 is PintivOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal && !$0.pintivExcludedFromCapture
+                }) else { return nil }
+                return PinAnchorCapture.capture(atNormalized: CGPoint(x: x, y: y), in: window)
+            }
+        }
+        return Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
     }
 
     // MARK: JSON

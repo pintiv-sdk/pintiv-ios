@@ -3,6 +3,103 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.9.0] - 2026-12-25
+
+Scrolling in pin mode, pins that send, open and delete at once, and prompts that wait for a good
+moment (`holdsPrompts`, and "Is this fixed for you?" waiting by itself), with private areas staying
+masked under a sheet and a Flutter view that can't be read covered whole. New public API:
+`Pintiv.holdsPrompts`, `PintivEvent.pinModeScrolled` and `PintivEventProperties.axis`. Removed:
+`PintivEvent.pinModeLeftToScroll`, with the drag that left pin mode. New on the device: the keys of
+feedback deleted from a pin just sent before it landed (`Application Support/pintiv/outbox.withdrawn`);
+the README's "Privacy" section lists it, and says that pin mode captures the screen again after each
+scroll, each capture masked in memory. No new permission, Info.plist key or background mode, and no
+change to the data types the privacy manifest declares; still iOS 15.1 or later.
+
+**Scrolling in pin mode:**
+
+- In pin mode, a drag scrolls the app under it, pin mode staying on, instead of leaving
+  pin mode for "Go to the screen". Whatever scrolls under the finger scrolls as it would without
+  pintiv: lists, pages, horizontal carousels (UIKit and SwiftUI scroll views, React Native's). A drag
+  is a finger that moves past the touch slop: a tap still drops a pin, and a drag never does. The
+  tint stays, × and the pins' controls stay, and the pins move with what they point at, frame by
+  frame; a pin that leaves the screen joins "↑ n above" or "↓ n below", which count live. The hint
+  hides from the touch until the scroll has settled (after any fling); then the screen freezes
+  again where it is, with a new screenshot masked in memory as before, so the next pin and its
+  screenshot are of what shows now. While a pin waits for its comment (its sheet open, or lifted to
+  drop again), a drag doesn't scroll; nor with drawings or areas hidden on the frozen screen.
+  VoiceOver's three-finger scroll scrolls the app the same way, in place of the "Scroll the app
+  first" action.
+- The stepper counts the pins in screen order, top to bottom (a pin on another screen,
+  or on a sheet not on show, isn't counted). ‹ and › scroll the app so that pin sits near the
+  middle of the screen (or as near as the content lets it), smoothly, or at once with Reduce Motion,
+  then open its thread. "↑ n above" and "↓ n below" do the same for the nearest pin that way.
+  When a thread opened this way, or by a tap, would be cut short where its pin sits, and moving the
+  pin a little off the middle lets the whole thread fit with the pin still on screen, the app scrolls
+  that much more, the thread staying open.
+- Fixed: a long thread's Reply field (with Send and its padding) always shows whole at the card's
+  bottom, the messages scrolling above it, however the thread opened (the stepper, a marker, a tap)
+  and on App Review's review pins too. It used to scroll with the messages and could be cut off.
+- Usage counts: `pinModeScrolled` once per scroll of the person's in pin mode, once it has settled,
+  with `axis`: `x` (across) or `y` (up and down). The stepper's and the markers' own scrolls aren't
+  counted. `pinModeLeftToScroll` is no longer sent.
+
+**Pins that send, open and delete at once:**
+
+- A pin sent in pin mode looks like any of the person's own pins at once, and its upload and quiet
+  retries run out of sight (no "Sending…"). A tap on it, during Undo's seconds or the upload, opens
+  its thread from its own words, with Edit, Archive (with My feedback on) and Delete; what they do
+  waits for it to land. Delete during Undo's seconds is Undo (nothing is sent); during the upload, or
+  while it waits on the device, the pin goes at once, the report is never sent again (after a relaunch
+  too) and, if it lands anyway, it's deleted on the server.
+- When the app scrolls under pin mode, a pin just sent follows its content (Undo and Delete still
+  work, and Undo brings the comment back with the screenshot on show now).
+- Any pin's thread opens at once from what the pin already has, with no spinner or "Loading"
+  (VoiceOver still hears it); the replies and reactions fill in when they come, and the first three
+  pins on screen have theirs fetched as pin mode opens. A load that fails shows nothing until the
+  person acts on the thread, which tries once more quietly; only a second failure shows "Couldn't load
+  this thread." with Try again.
+
+**Prompts that wait for a good moment:**
+
+- `Pintiv.holdsPrompts` (true or false, false by default, for this launch only; it can be set
+  before `configure`): while it's true, pintiv shows nothing on its own ("Is this fixed for you?",
+  the tour's where-to-find tip, the screenshot banner, the "saved reports sent" pill). What the
+  person opens still opens, the button stays, sending and usage counts go on, nothing is deleted,
+  and a card already open stays open. Set back to false, a held "Is this fixed for you?" shows a
+  second later.
+- "Is this fixed for you?" (and the tour's where-to-find tip) waits, with no code in the app, while the app presents a view controller
+  over its screen (a sheet, a full-screen cover, an alert, SwiftUI's too, in any of the scene's
+  windows) or the person is typing in it; once nothing holds it, it waits one more second, so it
+  never opens between two screens. A view controller presented full screen that stays up,
+  unchanged, for 3 minutes of active use counts as the app's own screen (an app whose main screen
+  is itself presented); `holdsPrompts` is the sure way to hold a paywall. A held ask isn't reported
+  shown, so it comes back in a later session.
+- Every project settings request carries the identity token and the pintiv sign-in session, when
+  there are any, and the check for "Is this fixed for you?" asks again when its copy was fetched for
+  someone else (before a sign-in, or stripped after a change of person): a person known only by
+  their pintiv sign-in no longer misses their ask.
+
+**Screenshot privacy:**
+
+- Private areas stay masked under a sheet: a mask for a view under an opaque, settled sheet is drawn
+  only over the part of the view that can be seen, and not at all when the sheet hides all of it; a
+  view under a see-through sheet, a sheet still moving or a sheet's rounded corner keeps its mask there.
+- Screenshot privacy with a Flutter view that pintiv's Flutter package doesn't answer for (an app
+  built with Flutter without the package): the view is covered whole at Hide sensitive fields and at
+  Hide passwords and card details only, even with `pintivMasked = false`, since the SDK can't see the
+  password fields Flutter draws. At "Hide nothing" nothing Flutter draws in it is covered (native
+  password fields in or over it still are). It is found by its class
+  name, with no new dependency: an app without Flutter sees no change.
+
+**Fixed:**
+
+- A pin on a sheet is no longer lost when the screen under the sheet has a view at the same place in
+  its view tree: only the sheet's views are looked at for it.
+- A view that got its content provider (pintiv's Flutter package's Flutter view, the Capacitor
+  plugin's web view) while a screenshot waited for another view's answer, or that its package found
+  only then, wasn't asked, and was captured by the SDK's own rules, so at "Hide nothing" nothing in
+  it was masked. It is now covered whole at every level, as a view that doesn't answer in time.
+
 ## [0.8.0] - 2026-12-24
 
 "Is this fixed for you?", the new comment sheet (images, and "Discard your comment?"), "Sent" with
