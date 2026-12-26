@@ -36,14 +36,16 @@ struct ThreadEditField: View {
                 if model.editState != .closed {
                     Button(action: model.saveEdit) {
                         ZStack {
-                            pill(OwnFeedbackStrings.save, fill: theme.primary, text: theme.onPrimary)
+                            pill(OwnFeedbackStrings.save, fill: theme.primary, text: theme.onPrimary, edged: true)
                                 .opacity(saving ? 0 : 1)
                             if saving {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: Color(theme.onPrimary)))
                                     .scaleEffect(0.7)
                                     .padding(.horizontal, 20)
-                                    .background(Capsule().fill(Color(theme.primary)).frame(height: 32))
+                                    .background(Capsule().fill(Color(theme.primary))
+                                        .modifier(AccentEdge(shape: Capsule(), fill: theme.primary, surface: theme.surface))
+                                        .frame(height: 32))
                             }
                         }
                         .opacity(model.canSaveEdit || saving ? 1 : 0.38)
@@ -67,8 +69,9 @@ struct ThreadEditField: View {
         .accessibilityIdentifier("pintiv.thread.editor")
     }
 
-    /// A 32-point capsule in a 44-point tap area: 14 pt medium text, 14 pt each side.
-    private func pill(_ title: String, fill: UIColor, text: UIColor) -> some View {
+    /// A 32-point capsule in a 44-point tap area: 14 pt medium text, 14 pt each side. `edged`: an
+    /// accent fill, with its ink edge where it has under 3:1 on the card.
+    private func pill(_ title: String, fill: UIColor, text: UIColor, edged: Bool = false) -> some View {
         Text(title)
             .pinsFont(14, .medium, .subheadline)
             .foregroundColor(Color(text))
@@ -76,6 +79,8 @@ struct ThreadEditField: View {
             .padding(.horizontal, 14)
             .frame(minHeight: 32)
             .background(Capsule().fill(Color(fill)))
+            // Save (the accent) on the card: its ink edge where it has under 3:1 there.
+            .modifier(AccentEdge(shape: Capsule(), fill: fill, surface: theme.surface, shown: edged))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
     }

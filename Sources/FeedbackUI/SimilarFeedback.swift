@@ -49,6 +49,9 @@ final class SimilarLookup {
     private var isPaused = false
     /// The project and host the lookup was made under: its answers and items belong to them.
     private let scope: Scope
+    /// Whether the app lets pintiv upload now (`Pintiv.isEnabled`), asked right before each
+    /// request: off, the text never leaves the device.
+    var uploadsAllowed: () -> Bool = { PintivStore.shared.read(\.isEnabled) }
 
     private struct Scope: Equatable {
         var projectKey: String?
@@ -181,6 +184,8 @@ final class SimilarLookup {
             queued = text
             return
         }
+        // Turned off (consent withdrawn) while the person typed: nothing is asked.
+        guard uploadsAllowed() else { return }
         inFlight = text
         let client = client
         let screen = screen

@@ -51,17 +51,31 @@ package final class StuckSignalsFlagStore: @unchecked Sendable {
     package func save(on: Bool, day: String, scope: String, excludedScreens: Set<String>? = nil) {
         let id = BrandingStore.scopeID(scope)
         let value = ["scope": id, "on": on ? "1" : "0", "day": String(day.prefix(10))]
-        lock.pintivLocked {
+        let changed: Bool = lock.pintivLocked {
             let previous = loadedLocked()
             // Sorted first: the same as filtering first, without a set's own filter.
             let excluded = excludedScreens.map { Set($0.sorted().filter { $0.count <= 200 }.prefix(Self.maxExcluded)) }
                 ?? (previous?["scope"] == id ? storedExcluded : [])
-            guard previous != value || excluded != storedExcluded else { return }
+            guard previous != value || excluded != storedExcluded else { return false }
             stored = value
             storedExcluded = excluded
-            let written: [String: Any] = ["scope": id, "on": on ? "1" : "0", "day": String(day.prefix(10)), "excluded": excluded.sorted()]
-            defaults.set(written, forKey: Self.defaultsKey)
+            return true
         }
+        guard changed else { return }
+        // Written with no lock held (the defaults' change notifications run the app's code): what
+        // memory holds, again if another save changed it meanwhile.
+        PintivSettingsWrite.settle({ lock.pintivLocked { Kept(fields: stored, excluded: storedExcluded) } }, write: { kept in
+            guard let fields = kept.fields else { return }
+            var written: [String: Any] = fields
+            written["excluded"] = kept.excluded.sorted()
+            defaults.set(written, forKey: Self.defaultsKey)
+        })
+    }
+
+    /// What is kept, as memory holds it.
+    private struct Kept: Equatable {
+        var fields: [String: String]?
+        var excluded: Set<String>
     }
 
     /// Turns the kept flag off for `scope` (the API refused a batch with `403`), until a config

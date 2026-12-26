@@ -34,8 +34,9 @@ enum BuildReviewGate {
     /// The build to save screens for, or nil: the config (fetched in this launch, the project's
     /// off switch not on) says `capture`, `isEnabled` is on, pintiv's fail-safe hasn't tripped,
     /// the build is a tester build (Debug, TestFlight or internal; never `store`, whatever an
-    /// identity token says: the server refuses store builds too), and the app's version and build
-    /// number are valid.
+    /// identity token says: the server refuses store builds too; App Store, ad hoc and enterprise
+    /// installs are `store`, even on the staging host: see `BuildFacts`), and the app's version and
+    /// build number are valid.
     static func ref(config: RemoteConfig?, isEnabled: Bool, isTripped: Bool, buildKind: BuildKind,
                     app: AppBuild?) -> BuildReviewRef? {
         guard let config, config.enabled, config.buildReview.capture, isEnabled, !isTripped,
@@ -218,6 +219,11 @@ final class BuildReviewRecorder {
     var isLowData: @MainActor () -> Bool = { PintivReachability.shared.isConstrained }
     /// Whether the person is scrolling or dragging (the main run loop is tracking): no image then.
     var isScrolling: @MainActor () -> Bool = { RunLoop.main.currentMode == .tracking }
+    /// The view controller on top of the app's window (nil: none), to tell after an image is taken
+    /// that the same screen was on show the whole time, even when its name didn't change yet.
+    var topScreen: @MainActor (UIWindow?) -> ObjectIdentifier? = { BuildReviewRecorder.liveTopScreen($0) }
+    /// Whether a screen is coming or going (a push, a pop, a sheet presented or dismissed): no image then.
+    var isTransitioning: @MainActor (UIWindow?) -> Bool = { BuildReviewRecorder.liveIsTransitioning($0) }
     /// Whether the app may record now: active, feedback not open.
     var isQuiet: @MainActor () -> Bool = {
         UIApplication.shared.applicationState == .active && !FeedbackSession.shared.isOpen
@@ -367,6 +373,43 @@ final class BuildReviewRecorder {
         if let outbox { diskQueue.async { outbox.removeAll() } }
     }
 
+    /// `isEnabled` was set (any thread): turned off, every waiting App Review image is deleted, off
+    /// the main thread (after any save already queued).
+    nonisolated static func enabledChanged(_ isEnabled: Bool) {
+        guard !isEnabled else { return }
+        PintivFailSafe.onMain(.capture) { BuildReviewRecorder.shared.deleteWaitingImages() }
+    }
+
+    /// The launch check that also deletes old kept drafts (any thread): App Review images older
+    /// than 7 days go, whatever the build; in an App Store build, or with pintiv turned off, they
+    /// all go (none can ever be sent from it).
+    nonisolated static func launchCheck() {
+        PintivFailSafe.onMain(.capture) {
+            BuildReviewRecorder.shared.launchCheck(buildKind: NetworkBridge.currentBuildKind,
+                                                   isEnabled: PintivStore.shared.read(\.isEnabled))
+        }
+    }
+
+    func launchCheck(buildKind: BuildKind, isEnabled: Bool) {
+        guard let outbox else { return }
+        if buildKind == .store || !isEnabled {
+            deleteWaitingImages()
+            return
+        }
+        // Listing the items drops those past `BuildReviewOutbox.maxAge`.
+        diskQueue.async { _ = outbox.items() }
+    }
+
+    /// Deletes every waiting App Review image, off the main thread.
+    func deleteWaitingImages() {
+        if let outbox { diskQueue.async { outbox.removeAll() } }
+    }
+
+    /// Waits for the queued disk work (tests).
+    func waitForDiskForTests() {
+        diskQueue.sync {}
+    }
+
     private func startObserving() {
         let timer = Timer(timeInterval: Self.tickInterval, repeats: true) { _ in
             // Default run-loop mode only: no ticks while the person scrolls.
@@ -499,13 +542,28 @@ final class BuildReviewRecorder {
             // Mid-scroll: not now. The screen is asked about again on a later quiet tick.
             return
         }
-        guard isQuiet(), screenKey(appWindow()) == key else {
+        let window = appWindow()
+        guard !isTransitioning(window) else {
+            // A screen coming or going: its name may still be the previous screen's. Asked again
+            // on a later quiet tick.
+            return
+        }
+        guard isQuiet(), screenKey(window) == key else {
             emit(.buildReviewCaptureSkipped, PintivEventProperties(reason: BuildReviewSkipReason.screenChanged.rawValue))
             return
         }
+        let topBefore = topScreen(window)
         lastCaptureAt = now()
         let jpeg = await capture(Self.captureOptions(config: session.config, keyboardFrame: keyboardFrame))
         guard started == generation else { return }
+        // Checked again after the image: the same name, the same top screen, still not excluded and
+        // no transition under way. Otherwise the image is dropped, never kept or sent.
+        let windowAfter = appWindow()
+        guard isQuiet(), !isTransitioning(windowAfter), screenKey(windowAfter) == key,
+              topScreen(windowAfter) == topBefore, !isExcluded(key, session.config) else {
+            emit(.buildReviewCaptureSkipped, PintivEventProperties(reason: BuildReviewSkipReason.screenChanged.rawValue))
+            return
+        }
         guard let jpeg else {
             markHandled(key, ref: ref)
             emit(.buildReviewCaptureSkipped, PintivEventProperties(reason: BuildReviewSkipReason.captureFailed.rawValue))
@@ -753,6 +811,36 @@ final class BuildReviewRecorder {
 
     // MARK: Tests
 
+    /// The view controller on top of `window` (nil: none, or one of pintiv's windows).
+    static func liveTopScreen(_ window: UIWindow?) -> ObjectIdentifier? {
+        guard let root = ScreenName.appRoot(window) else { return nil }
+        return ObjectIdentifier(ScreenName.topViewController(from: root))
+    }
+
+    /// Whether any view controller from `window`'s root to its top is in a transition: a push or
+    /// pop animating, a sheet being presented or dismissed. A few pointer reads, bounded.
+    static func liveIsTransitioning(_ window: UIWindow?) -> Bool {
+        guard let root = ScreenName.appRoot(window) else { return false }
+        var current = root
+        for _ in 0..<ScreenName.maxDepth {
+            if current.transitionCoordinator != nil || current.isBeingPresented || current.isBeingDismissed
+                || current.isMovingToParent || current.isMovingFromParent {
+                return true
+            }
+            if let presented = current.presentedViewController {
+                if presented.isBeingPresented || presented.isBeingDismissed { return true }
+                current = presented
+            } else if let navigation = current as? UINavigationController, let top = navigation.topViewController {
+                current = top
+            } else if let tabs = current as? UITabBarController, let selected = tabs.selectedViewController {
+                current = selected
+            } else {
+                return false
+            }
+        }
+        return false
+    }
+
     /// `key` is excluded, or, while a sheet with no name of its own is up, the name of the screen
     /// under it is (`ScreenName.nameUnderSheet`): a sheet over an excluded screen has a key of its
     /// own and stays excluded, as before it had one.
@@ -783,6 +871,8 @@ final class BuildReviewRecorder {
         isAllowed = { PintivStore.shared.read(\.isEnabled) && !PintivFailSafe.isTripped }
         hasOpened = { FeedbackSession.shared.hasAskedToOpen }
         isScrolling = { RunLoop.main.currentMode == .tracking }
+        topScreen = { BuildReviewRecorder.liveTopScreen($0) }
+        isTransitioning = { BuildReviewRecorder.liveIsTransitioning($0) }
         lastFlushAt = -.infinity
         emit = { event, properties in PintivStore.shared.emit(event, properties: properties) }
         usesTimer = true

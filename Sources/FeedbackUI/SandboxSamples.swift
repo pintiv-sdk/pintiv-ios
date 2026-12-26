@@ -206,7 +206,7 @@ final class SamplePinView: UIControl {
     private let number: UILabel
     private let tagView: UIView
     private let tagLabel: UILabel
-    private let theme: PintivTheme
+    private var theme: PintivTheme
 
     /// Its thread is open.
     var isOpen = false { didSet { if isOpen != oldValue { applyState() } } }
@@ -275,6 +275,12 @@ final class SamplePinView: UIControl {
     /// The disc and the tag, in the superview's coordinates (what a thread card points at).
     var visibleFrame: CGRect {
         CGRect(x: frame.minX, y: frame.midY - Self.diameter / 2, width: frame.width, height: Self.diameter)
+    }
+
+    /// A fresh config's Branding: the disc, its ring and number in the new accent and edge color.
+    func apply(theme: PintivTheme) {
+        self.theme = theme
+        applyState()
     }
 
     private func applyState() {
@@ -361,16 +367,21 @@ final class SamplePillView: UIView {
     static func callout(theme: PintivTheme) -> SamplePillView {
         let view = SamplePillView(text: SandboxSamplesStrings.callout, identifier: "pintiv.sampleThread.callout",
                                   lineHeight: nil, insets: UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14))
-        view.backgroundColor = theme.primaryContainer
+        applyCalloutColors(view, theme: theme)
         view.layer.cornerRadius = 12
         view.layer.shadowColor = UIColor(red: 5 / 255, green: 8 / 255, blue: 56 / 255, alpha: 1).cgColor
         view.layer.shadowOpacity = 0.08
         view.layer.shadowRadius = 6
         view.layer.shadowOffset = CGSize(width: 0, height: 4)
         view.label.font = SampleCardFonts.font(14, .semibold, .subheadline)
-        view.label.textColor = theme.onPrimaryContainer
         view.label.numberOfLines = 0
         return view
+    }
+
+    /// The callout's colors: the accent's tint, with its readable text.
+    static func applyCalloutColors(_ view: SamplePillView, theme: PintivTheme) {
+        view.backgroundColor = theme.primaryContainer
+        view.label.textColor = theme.onPrimaryContainer
     }
 
     @available(*, unavailable)
@@ -923,7 +934,7 @@ final class SandboxSamplesController: NSObject {
     let label: SamplePillView
     private(set) var pinViews: [SamplePinView] = []
     private let context: Context
-    private let theme: PintivTheme
+    private(set) var theme: PintivTheme
     private weak var overlay: OverlayViewController?
     private(set) var openCard: OpenCard?
     private(set) var cardModel: SampleThreadModel?
@@ -1236,8 +1247,28 @@ final class SandboxSamplesController: NSObject {
         return true
     }
 
+    /// A fresh config's Branding while the samples show: the pins and the callout take the new
+    /// colors at once, and an open card is made again in them, in place (its reply goes on).
+    func apply(theme: PintivTheme) {
+        self.theme = theme
+        pinViews.forEach { $0.apply(theme: theme) }
+        SamplePillView.applyCalloutColors(callout, theme: theme)
+        guard let model = cardModel, let card = openCard, let popover = cardPopover else { return }
+        let offset = cardScroll?.contentOffset
+        // VoiceOver's focus was in the card: it goes to the new card, not somewhere else.
+        let hadFocus = UIAccessibility.isVoiceOverRunning
+            && (UIAccessibility.focusedElement(using: .notificationVoiceOver) as? UIView)?.isDescendant(of: popover) == true
+        popover.removeFromSuperview()
+        showCard(model, as: card, announce: false)
+        if let offset, let scroll = cardScroll {
+            let maxY = max(0, scroll.contentSize.height - scroll.bounds.height)
+            scroll.contentOffset = CGPoint(x: 0, y: min(max(0, offset.y), maxY))
+        }
+        if hadFocus, let fresh = cardPopover { UIAccessibility.post(notification: .layoutChanged, argument: fresh) }
+    }
+
     @_optimize(size)
-    private func showCard(_ model: SampleThreadModel, as card: OpenCard) {
+    private func showCard(_ model: SampleThreadModel, as card: OpenCard, announce: Bool = true) {
         guard let overlay else { return }
         let view = SampleThreadCardView(model: model, theme: theme)
         view.onClose = { [weak self] in self?.closeCard() }
@@ -1261,6 +1292,7 @@ final class SandboxSamplesController: NSObject {
         cardPopover = popover
         openCard = card
         layoutCard()
+        guard announce else { return }
         overlay.sampleCardDidToggle()
         UIAccessibility.post(notification: .layoutChanged, argument: popover)
     }

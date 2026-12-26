@@ -138,10 +138,31 @@ enum ScreenName {
         let top = topViewController(from: root)
         // Only a presented sheet is keyed by its content; any other screen keeps its class name.
         guard topPresentedScreen(from: root) != nil else {
+            hintIfHostingName(top)
             let name = className(of: top)
             return name.isEmpty ? nil : PintivLimits.clampedScreenName(name)
         }
         return key(of: top)
+    }
+
+    #if DEBUG
+    /// Debug builds: the hint about unnamed SwiftUI screens was logged in this launch.
+    static var loggedHostingHint = false
+    /// How many times the hint was logged (tests read it).
+    static var hostingHintCount = 0
+    #endif
+
+    /// Debug builds, once per launch: the screen's name is falling back to a SwiftUI hosting
+    /// controller's class name, which every SwiftUI screen shares, so the app is told to name its
+    /// screens. Release builds: nothing.
+    @MainActor
+    static func hintIfHostingName(_ controller: UIViewController) {
+        #if DEBUG
+        guard !loggedHostingHint, StuckSignalsCoordinator.isHosting(controller) else { return }
+        loggedHostingHint = true
+        hostingHintCount += 1
+        PintivUILog.debug("this screen has no name, so its SwiftUI hosting controller's class name stands in, one name for every SwiftUI screen (pins, excluded screens and App Review can't tell them apart). Name each screen: set Pintiv.screen when it appears.")
+        #endif
     }
 
     /// A presented sheet's key when no name was given: its content's (`SheetContentKey`: a SwiftUI

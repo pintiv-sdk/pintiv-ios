@@ -129,9 +129,6 @@ enum CommentEvents {
     /// comment kept or not, pin mode on or not, for pintiv's usage counts (the app's handlers get
     /// the event with `via`). A re-drop afterwards is `pinRedropped`.
     static func commentSheetClosed(via: PinRedropVia, kept: Bool, pinModeOn: Bool) {
-        #if DEBUG
-        sheetClosedForTests?(via, kept, pinModeOn)
-        #endif
         PintivStore.shared.emit(.commentSheetClosed, properties: PintivEventProperties(via: via.rawValue),
                                 usage: sheetClosedUsage(kept: kept, pinModeOn: pinModeOn))
     }
@@ -149,11 +146,6 @@ enum CommentEvents {
     static func discardPromptAnswered(keep: Bool) {
         PintivStore.shared.emit(.discardPromptAnswered, usage: ["answer": .string(keep ? "keep" : "discard")])
     }
-
-    #if DEBUG
-    /// Tests: what the last close said (how, kept, pin mode on).
-    static var sheetClosedForTests: ((PinRedropVia, Bool, Bool) -> Void)?
-    #endif
 
     /// A comment from the field was sent (Undo's time ran out, or it was committed early).
     static func sent(chars: Int, screenshot: CommentScreenshotState, images: Int, drew: Bool, updates: Bool) {

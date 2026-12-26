@@ -68,8 +68,11 @@ extension PintivNetwork {
     /// is where a due "Is this fixed for you?" comes from), within the config's bounds: a fresh copy
     /// in memory answers without a request. Off the main thread.
     @_optimize(size) package func fetchFixAsk() async -> FixAskOffer? {
-        guard let credentials = credentials(identity: true, session: true) else { return nil }
+        // Nothing while the app has pintiv off (`isEnabled`), checked right before the request as
+        // on every other route: off since the caller looked sends nothing.
+        guard uploadsAllowedNow, let credentials = credentials(identity: true, session: true) else { return nil }
         // A fresh copy fetched for someone else (before a sign-in, or without the session) is asked again.
+        // And again before each request the load starts after a wait (off meanwhile: none).
         let config = await configStore.load(credentials: credentials, transport: transport, forPerson: true)
         return config.flatMap { FixAskOffer($0, scope: credentials.scope) }
     }
@@ -177,6 +180,8 @@ extension PintivNetwork {
             _ = store.remove(id: item.id)
             return .dropped
         }
+        // The app turned pintiv off while it was read: it waits (not sent, not dropped).
+        guard uploadsAllowedNow else { return .saved(retryLater: true) }
         let failure: APIFailure
         switch await transport.send(request) {
         case .success(let response) where response.isSuccess:

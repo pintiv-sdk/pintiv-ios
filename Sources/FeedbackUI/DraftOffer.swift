@@ -3,10 +3,11 @@ import UIKit
 
 // "Continue your comment?". A comment closed before Send (×, Esc, a
 // call, the app going to the background or being ended) is kept for 24 hours, on disk too. The
-// next time pin mode opens within them, a card offers it back: its text and its screen's name,
-// with Discard and Continue. Continue puts the pin and the field back as they were (on the draft's
-// own masked screenshot); on another screen it says "Go to <screen> to continue" and keeps the
-// draft. Discard deletes it. A project switch or `reset()` drops it (it is never offered there).
+// next time pin mode opens within them, a card offers it back: its text (never its screen's name,
+// which may be one the app didn't set, such as a view controller's class name), with Discard and
+// Continue. Continue puts the pin and the field back as they were (on the draft's
+// own masked screenshot); on another screen it says to go back to that screen (never naming it)
+// and keeps the draft. Discard deletes it. A project switch or `reset()` drops it (it is never offered there).
 // Counts only: `draftOffered`, `draftRestored`, `draftDiscarded`.
 
 enum DraftOfferStrings {
@@ -15,21 +16,19 @@ enum DraftOfferStrings {
     static let continueTitle = "Continue"
     static let discardHint = "Deletes the comment you didn't send."
     static let continueHint = "Puts the pin and your comment back."
-    /// The card's second line: “The total doesn't include my coupon.” · Checkout
+    /// The card's second line, the comment's first line: “The total doesn't include my coupon.”
+    /// The screen's name stays out: without a name from the app it would be a class name.
     @_optimize(size)
-    static func detail(comment: String, screen: String?) -> String {
+    static func detail(comment: String) -> String {
         let line = comment.split(whereSeparator: \.isNewline).first.map(String.init) ?? comment
-        let quoted = "“\(line.trimmingCharacters(in: .whitespaces))”"
-        guard let screen, !screen.isEmpty else { return quoted }
-        return "\(quoted) · \(screen)"
+        return "“\(line.trimmingCharacters(in: .whitespaces))”"
     }
-    /// Continue on another screen: "Go to Checkout to continue".
-    @_optimize(size)
-    static func goTo(_ screen: String) -> String { "Go to \(screen) to continue" }
+    /// Continue on another screen. The screen isn't named: its name may be one the app didn't set
+    /// (a view controller's class name).
+    static let goBack = "Go back to the screen where you wrote it to continue"
 }
 
-/// The card at the bottom of pin mode: title, the draft's first line and screen, Discard and
-/// Continue.
+/// The card at the bottom of pin mode: title, the draft's first line, Discard and Continue.
 final class DraftOfferCard: UIView {
     let titleLabel = UILabel()
     let detailLabel = UILabel()
@@ -85,6 +84,8 @@ final class DraftOfferCard: UIView {
         button.layer.cornerCurve = .continuous
         button.layer.borderWidth = filled ? 0 : 1
         button.layer.borderColor = theme.outlineVariant.resolvedColor(with: traitCollection).cgColor
+        // Filled with the accent on the card: the ink edge where it has under 3:1 there.
+        if filled { AccentButtonEdge.attach(to: button, fill: theme.primary, surface: theme.surface) }
         button.titleLabel?.adjustsFontForContentSizeCategory = true
         button.accessibilityHint = hint
         button.accessibilityIdentifier = identifier
@@ -108,8 +109,8 @@ final class DraftOfferCard: UIView {
     }
 
     @_optimize(size)
-    func configure(comment: String, screen: String?) {
-        detailLabel.text = DraftOfferStrings.detail(comment: comment, screen: screen)
+    func configure(comment: String) {
+        detailLabel.text = DraftOfferStrings.detail(comment: comment)
         setNeedsLayout()
     }
 
@@ -168,7 +169,7 @@ extension FeedbackSession {
               !draft.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let session = generation
         let id = draft.id
-        controller.showDraftOffer(comment: draft.comment, screen: draft.screenId, onDiscard: { [weak self] in
+        controller.showDraftOffer(comment: draft.comment, onDiscard: { [weak self] in
             guard let self, self.generation == session else { return }
             self.discardOffered(id, services: services)
         }, onContinue: { [weak self] in
@@ -199,7 +200,7 @@ extension FeedbackSession {
         if let screen = draft.screenId, !screen.isEmpty, let here, here != screen {
             // Another screen: it says where, and the draft stays for the next time.
             controller.hideDraftOffer()
-            controller.showNoticeToast(DraftOfferStrings.goTo(screen))
+            controller.showNoticeToast(DraftOfferStrings.goBack)
             return
         }
         PintivStore.shared.emit(.draftRestored)

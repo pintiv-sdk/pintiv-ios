@@ -14,8 +14,11 @@ import Foundation
 package final class DraftFile: @unchecked Sendable {
     /// The format of `draft.json`.
     static let version = 1
-    /// A `draft.json` above this isn't read (it can't be one of ours).
-    static let maxMetaBytes = 64 * 1024
+    /// A `draft.json` above this isn't read (it can't be one of ours), and none above it is ever
+    /// written. The drawing is kept thinned as the upload sends it (at most
+    /// `DrawAnnotations.maxPoints` points), so a full drawing with the longest comment fits well
+    /// within it.
+    static let maxMetaBytes = 256 * 1024
     /// The screenshot's largest size kept (the API's own limit is lower).
     static let maxScreenshotBytes = 10 * 1024 * 1024
 
@@ -126,7 +129,11 @@ package final class DraftFile: @unchecked Sendable {
             for index in stride(from: draft.images.count + 1, through: APIRequests.maxImages, by: 1) {
                 try? fileManager.removeItem(at: imageURL(index))
             }
-            let json = try JSONSerialization.data(withJSONObject: Self.jsonObject(draft))
+            guard let json = Self.encodedJSON(draft) else {
+                PintivNetLog.debug("draft: too large, not saved")
+                removeAll()
+                return
+            }
             try json.write(to: jsonURL, options: .atomic)
         } catch {
             PintivNetLog.debug("draft: not saved")
@@ -212,7 +219,23 @@ package final class DraftFile: @unchecked Sendable {
 
     // MARK: The JSON
 
-    /// The draft's fields (its screenshot and images go in their own files, by size here).
+    /// `draft.json`'s bytes, never more than `maxMetaBytes` (which the reader would reject): nil
+    /// when even without its drawing the draft is over it.
+    @_optimize(size)
+    static func encodedJSON(_ draft: Draft) -> Data? {
+        if let json = try? JSONSerialization.data(withJSONObject: jsonObject(draft)), json.count <= maxMetaBytes {
+            return json
+        }
+        // Over the limit (it can't be with the thinned drawing): the text is kept without the drawing.
+        var plain = draft
+        plain.annotations = []
+        guard let json = try? JSONSerialization.data(withJSONObject: jsonObject(plain)),
+              json.count <= maxMetaBytes else { return nil }
+        return json
+    }
+
+    /// The draft's fields (its screenshot and images go in their own files, by size here). The
+    /// drawing is stored thinned, as the upload sends it.
     @_optimize(size)
     static func jsonObject(_ draft: Draft) -> [String: Any] {
         var object: [String: Any] = [
@@ -231,7 +254,8 @@ package final class DraftFile: @unchecked Sendable {
         if let pin = draft.pin { object["pin"] = [pin.x, pin.y] }
         if draft.wholeScreen { object["wholeScreen"] = true }
         if let anchor = draft.anchor { object["anchor"] = anchor.jsonObject() }
-        if !draft.annotations.isEmpty { object["annotations"] = draft.annotations.map { $0.jsonObject() } }
+        let annotations = DrawAnnotations.sendable(draft.annotations)
+        if !annotations.isEmpty { object["annotations"] = annotations.map { $0.jsonObject() } }
         if let type = draft.type { object["type"] = type.rawValue }
         if let capture = draft.capture {
             var value: [String: Any] = [

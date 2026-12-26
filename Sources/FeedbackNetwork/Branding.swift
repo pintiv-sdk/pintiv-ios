@@ -105,22 +105,37 @@ package final class BrandingStore: @unchecked Sendable {
             fields["accentColorDark"] = branding.accentColorDark
             value = fields
         }
-        lock.pintivLocked {
-            guard loadedLocked() != value else { return }
+        let changed: Bool = lock.pintivLocked {
+            guard loadedLocked() != value else { return false }
             entry = value
-            if let value { defaults.set(value, forKey: BrandingStore.defaultsKey) } else {
-                defaults.removeObject(forKey: BrandingStore.defaultsKey)
-            }
+            return true
         }
+        if changed { store() }
     }
 
     /// Forgets the kept Branding (`Pintiv.reset()`).
     package func clear() {
+        forgetInMemory()
+        store()
+    }
+
+    /// `clear()`'s memory part (callable under other locks): `store()` then removes the stored
+    /// entry, once no lock is held.
+    package func forgetInMemory() {
         lock.pintivLocked {
             loaded = true
             entry = nil
-            defaults.removeObject(forKey: BrandingStore.defaultsKey)
         }
+    }
+
+    /// Writes the memory copy to the defaults with no lock held (the defaults' change
+    /// notifications run the app's code).
+    package func store() {
+        PintivSettingsWrite.settle({ lock.pintivLocked { entry } }, write: { value in
+            if let value { defaults.set(value, forKey: BrandingStore.defaultsKey) } else {
+                defaults.removeObject(forKey: BrandingStore.defaultsKey)
+            }
+        })
     }
 
     /// The stored entry (read from the defaults once), the lock held. Anything malformed reads as

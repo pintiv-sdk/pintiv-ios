@@ -47,6 +47,12 @@ enum StuckChangeProbe {
                         requests: StuckRequestProbe.count)
     }
 
+    /// An opacity to the nearest 5 % (0...20). An app's layer can hold NaN or an infinite
+    /// opacity (a fade worked out from a height that is still 0): read as 0 or 1, never a crash.
+    static func opacityStep(_ opacity: Float) -> Int {
+        PintivNumber.int(PintivNumber.unitFraction(opacity) * 20, rounding: .toNearestOrAwayFromZero, in: 0...20)
+    }
+
     /// Adds `root`'s layer tree (depth first, the model values only: never what it shows) to
     /// `hasher`; false past `maxLayers`.
     @MainActor
@@ -58,7 +64,7 @@ enum StuckChangeProbe {
             hasher.combine(ObjectIdentifier(layer))
             hasher.combine(layer.isHidden)
             // To the nearest 5 %: a dimmed or faded view is a change.
-            hasher.combine(Int((layer.opacity * 20).rounded()))
+            hasher.combine(opacityStep(layer.opacity))
             let bounds = layer.bounds
             // The origin too: a scroll view's offset.
             hasher.combine(bounds.origin.x)

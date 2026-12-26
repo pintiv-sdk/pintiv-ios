@@ -243,6 +243,19 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         return true
     }
 
+    func restylePin(theme: PintivTheme, animated: Bool) {
+        guard let window = pinWindow else { return }
+        Self.restyle(window, theme: theme, animated: animated)
+    }
+
+    /// The pin's window and its controller in `theme`.
+    static func restyle(_ window: UIWindow, theme: PintivTheme, animated: Bool) {
+        guard let controller = window.rootViewController as? PickScreenViewController else { return }
+        window.applyPintivAppearance(theme)
+        // No crossfade with Reduce Motion, nor out of sight (as the floating button).
+        controller.apply(theme: theme, animated: animated && LiveConfig.animates && !window.isHidden)
+    }
+
     func hidePin() {
         guard let window = pinWindow else { return }
         window.isHidden = true

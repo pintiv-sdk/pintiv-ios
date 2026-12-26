@@ -95,6 +95,9 @@ protocol EntryCancellable: AnyObject {
 /// own windows (`EntryWindowPresenter`); tests give a fake.
 @MainActor
 protocol EntryPresenting: AnyObject {
+    /// A fresh config's Branding while the pick-a-screen pin waits: the pin (and its hint) take the
+    /// new colors at once. Nothing when no pin shows.
+    func restylePin(theme: PintivTheme, animated: Bool)
     /// Shows the chooser sheet; false when it can't (no foreground scene).
     func showChooser(_ content: ChooserContent, scene: UIWindowScene?, theme: PintivTheme,
                      onPick: @escaping @MainActor (Int) -> Void, onDismiss: @escaping @MainActor () -> Void) -> Bool
@@ -134,6 +137,10 @@ protocol EntryPresenting: AnyObject {
     func hidePin()
     /// Removes everything at once, silently.
     func tearDownAll()
+}
+
+extension EntryPresenting {
+    func restylePin(theme: PintivTheme, animated: Bool) {}
 }
 
 extension EntryPresenting {
@@ -429,6 +436,12 @@ final class EntryCoordinator {
     private func myFeedbackFinished(session: Int) {
         guard session == generation, state == .myFeedback else { return }
         finish()
+    }
+
+    /// A fetched config changed what shows (`LiveConfig`): the waiting pin takes its Branding now,
+    /// like every other pin.
+    func freshConfig(animated: Bool) {
+        presenter?.restylePin(theme: brandedTheme(), animated: animated)
     }
 
     /// The app's theme with the cached config's branding, from memory only.

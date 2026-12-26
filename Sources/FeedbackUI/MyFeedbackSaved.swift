@@ -115,7 +115,7 @@ final class SavedReportsModel: ObservableObject {
     nonisolated static func age(_ date: Date, now: Date, spoken: Bool = false) -> String {
         let seconds = now.timeIntervalSince(date)
         guard seconds >= 60 else { return PintivStrings.justNow }
-        let minutes = Int(seconds / 60)
+        let minutes = PintivNumber.int(seconds / 60)
         if minutes < 60 { return spoken ? PintivStrings.minutesAgoSpoken(minutes) : PintivStrings.minutesAgo(minutes) }
         let hours = minutes / 60
         if hours < 24 { return spoken ? PintivStrings.hoursAgoSpoken(hours) : PintivStrings.hoursAgo(hours) }

@@ -228,16 +228,52 @@ package enum NetworkEvent: String, Sendable, CaseIterable {
     case signInFailed
 }
 
+/// Why a send failed (`submitFailed`'s `reason`). A small closed set, no text from the answer.
+package enum SubmitFailureReason: String, Sendable, CaseIterable {
+    /// `401`: the project key, the identity token or the sign-in session was refused (and the
+    /// comment couldn't be kept for a newer one).
+    case unauthorized
+    /// Refused for good for what it holds (`400` and any other refusal).
+    case refused
+    /// Too large (`413`, or over the project's upload limit before sending).
+    case tooLarge
+    /// A type the server doesn't take (`415`).
+    case unsupported
+    /// Feedback is off: the project turned it off (`403`), the feature is off, or the app turned
+    /// pintiv off (`isEnabled = false`).
+    case disabled
+    /// No answer on every try, and it couldn't be kept on the device.
+    case network
+    /// The server couldn't take it now (`408`, `429`, `5xx`) on every try, and it couldn't be kept.
+    case server
+
+    package init(_ failure: APIFailure) {
+        switch failure {
+        case .unauthorized: self = .unauthorized
+        case .payloadTooLarge: self = .tooLarge
+        case .unsupportedMediaType: self = .unsupported
+        case .feedbackDisabled, .featureOff, .notConfigured: self = .disabled
+        case .network, .cancelled: self = .network
+        case .server, .rateLimited, .unexpected(status: 408): self = .server
+        case .invalidRequest, .invalidCode, .signInMethodUnavailable, .conflict, .editClosed, .invalidResponse,
+             .unexpected: self = .refused
+        }
+    }
+}
+
 /// Sends a request, retrying it as `RetryPolicy` says (each retry reports `retried`).
 package struct RetryingSender: Sendable {
     package var transport: HTTPTransporting
     package var clock: PintivClock
     package var policy: RetryPolicy
     package var onRetry: @Sendable () -> Void
+    /// Asked right before each try, the first included: false stops it (`cancelled`), nothing sent.
+    package var mayContinue: @Sendable () -> Bool = { true }
 
     package func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure> {
         var retries = 0
         while true {
+            guard mayContinue() else { return .failure(.cancelled) }
             let outcome = await transport.send(request)
             if Task.isCancelled { return .failure(.cancelled) }
             switch policy.decide(outcome, retriesSoFar: retries, now: clock.now()) {

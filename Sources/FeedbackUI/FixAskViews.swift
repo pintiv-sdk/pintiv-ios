@@ -298,9 +298,13 @@ final class FixAskViewController: UIViewController, UITextFieldDelegate {
         let text = label(title, 16, filled || outlined ? .semibold : .medium, .body)
         text.textAlignment = .center
         text.textColor = filled ? theme.onPrimary : outlined ? ink.text : ink.muted
-        return control(text, id: id, action: action, minHeight: 50, insets: UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16),
-                       fill: filled ? theme.primary : outlined ? ink.card : nil, border: outlined ? ink.outline : nil,
-                       label: title)
+        let button = control(text, id: id, action: action, minHeight: 50,
+                             insets: UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16),
+                             fill: filled ? theme.primary : outlined ? ink.card : nil, border: outlined ? ink.outline : nil,
+                             label: title)
+        // Filled with the accent on the card: the ink edge where it has under 3:1 there.
+        if filled { AccentButtonEdge.attach(to: button, fill: theme.primary, surface: ink.card) }
+        return button
     }
 
     /// A tappable control around `content` (pinned inside `insets`), read by VoiceOver as one button.

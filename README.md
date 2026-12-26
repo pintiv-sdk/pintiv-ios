@@ -257,8 +257,8 @@ In the comment sheet, "Remove" under the screenshot's thumbnail sends text only 
 and any drawing). Dragging the sheet's handle down lowers it to a bar, so the whole screenshot shows
 and the pin can be moved; Continue, a tap on the bar or a drag up brings it back as it was. × with
 a comment typed closes at once and keeps the comment for 24 hours: the next time pin mode opens,
-"Continue your comment?" offers it back (Continue, or "Go to <screen> to continue" on another
-screen) or Discards it. While the comment is open, the dropped pin can be dragged to a nearby
+"Continue your comment?" offers it back (Continue, or "Go back to the screen where you wrote it to continue" on
+another screen) or Discards it. While the comment is open, the dropped pin can be dragged to a nearby
 element (VoiceOver: "Move pin"), with a dashed outline around the element under it.
 
 **Scroll in pin mode.** While no pin waits for its comment, a drag scrolls the app under pin mode (lists,
@@ -276,7 +276,15 @@ sheet is open offline, a note above Send says so. No connection means no answer 
 a timeout, a lost connection). When the server answers `408`, `429` or `5xx` once the retries are
 spent, the device is online: the person was told "Sent" at Send, so the feedback is saved the same way
 and retried quietly, with no message (nor a "sent" pill when it goes). After a `429` it isn't tried again before the server's
-`Retry-After` (30 seconds to an hour). Any other refusal shows the usual error and is never saved.
+`Retry-After` (30 seconds to an hour). A `401` for the identity token (expired or invalid) saves it
+the same way, for that person, and it goes when your app gives a new token for the same person
+(`identify(token:)`). A `401` for an ended pintiv sign-in session sends it again at once, signed out
+of pintiv. Any other refusal is never saved: "Couldn't send. It's kept for the next time you open
+feedback." shows in the comment's toast or, once feedback has closed, in the pill at the bottom of
+the screen (VoiceOver reads it too); the comment is offered back at the next open, even when a newer
+comment was started (then once that one is sent or discarded, in the same launch); and the event
+hook gets `submitFailed` with a `reason` (`unauthorized`, `refused`, `tooLarge`, `unsupported`,
+`disabled`, `network` or `server`).
 
 No feedback is lost mid-upload. Just before the upload starts, Send writes it to the saved feedback
 exactly as it is sent, and removes it once the send ends without needing it (sent, refused
@@ -342,7 +350,14 @@ false, and when the project has feedback turned off.
 
 - `Pintiv.isEnabled` (true by default) turns feedback off in the app: while it is false, nothing
   opens, the floating button is hidden, the screenshot feedback prompt and shake do nothing, and no saved
-  feedback is sent (so an app can use it when consent is withdrawn).
+  feedback is sent (so an app can use it when consent is withdrawn). Turning it off also closes
+  feedback that is open (a comment being written, or one still in its Undo seconds, is kept on the
+  device unsent and offered back the next time feedback opens) and any intro tour tip on screen,
+  and stops every upload, each checked right before it goes: feedback, saved feedback, replies,
+  edits, reactions, upvotes, similar-feedback lookups, App Review, usage counts and pintiv's own
+  error reports. It is kept in memory only and is true again at every launch: an app that keeps a
+  consent choice sets `Pintiv.isEnabled` before `configure` at each launch, so pintiv is never on
+  in between.
 - `Pintiv.excludedScreens` keeps screenshots off the screens it lists (see "Excluding screens").
 - `Pintiv.theme` holds the colors of pintiv's UI (every `PintivTheme` color has a default, so pass
   only the ones to change); pintiv uses the system font, so its text follows Dynamic Type.
@@ -375,7 +390,10 @@ and with pins, similar feedback and shake off. In the dashboard each feature is 
   button narrows them (Show All or Mine, app version, when, status and type). A pin the person drops
   remembers the view it points at (its accessibility identifier, else its place in the view tree),
   so it stays on it as the screen scrolls: give the views people point at stable accessibility
-  identifiers with no user data in them.
+  identifiers with no user data in them. **SwiftUI apps name their screens:** set `Pintiv.screen`
+  when each screen appears (for example `.onAppear { Pintiv.screen = "Cart" }`). Without a name,
+  every SwiftUI screen shares one hosting controller's class name, so pins left on one screen
+  show on all of them; a Debug build logs a hint once per launch when this happens.
 - **Drawing.** The comment field's Draw puts the keyboard down and opens the tools: the color button
   first (red, orange, yellow, green, blue, black, white or "Custom color…", iOS's color picker),
   then arrow, box, pen, highlight and hide, with undo, and Done back to the field. Each mark is sent
@@ -401,8 +419,10 @@ and with pins, similar feedback and shake off. In the dashboard each feature is 
   on (App settings › Privacy's "Save screens from tester builds": on for every new app, off for older apps unless
   turned on, also from App Review's Turn on capture; paid plans), the SDK saves each screen once per
   build and the tap that led to the next screen, so your team can click through the build in
-  pintiv's web app. No code: it starts after feedback was first opened in a launch, if the
-  project's settings say so for this build. Each image is always masked at least at Screenshot privacy's default level, Hide sensitive fields, whatever the project's level says (secure, password, one-time code
+  pintiv's web app. No setup line: it starts after feedback was first opened in a launch, if the
+  project's settings say so for this build. Screens are told apart by their `Pintiv.screen` name,
+  so SwiftUI apps name each screen (see "Pins on the screen"): without names, App Review saves one
+  image for all of a SwiftUI app's screens. Each image is always masked at least at Screenshot privacy's default level, Hide sensitive fields, whatever the project's level says (secure, password, one-time code
   and card fields and your marked views always; web views unless you opted them out, and in a web
   view pintiv's Capacitor plugin answers for, the fields and elements it lists),
   with the keyboard left out and painted over, at most 1,600 pixels on its longest edge. Screens
@@ -670,6 +690,14 @@ The token is an HS256 JWT signed with one of the project's identity secrets, wit
 `email` and `tester` are optional. Make it on your backend, never in the app, and give the SDK a
 new one before it expires. The SDK keeps it in memory only.
 
+If the token has expired (or is invalid), the server refuses the comment (`401`). It isn't lost and
+no error shows: it is saved on the device for that person and sent as soon as your app calls
+`identify(token:)` with a new token for the same person (the same `sub`); never with another
+person's token, and deleted after 7 days if that person isn't identified again. Feedback opened
+before your app calls `identify(token:)` (while it fetches the token, for example) doesn't offer the
+person's kept draft and leaves it on the device: it comes back once that person is identified, and
+is deleted only when another person is.
+
 **Getting the identity secret.** In pintiv, open App settings › Privacy › User identification
 and choose Generate identity secret (owners and admins). pintiv makes the secret (`pis_…`) and shows it
 once: copy it to your server (for example as `PINTIV_IDENTITY_SECRET`), never into the app.
@@ -715,7 +743,14 @@ and is deleted at 7 days if they aren't; one made in a pintiv sign-in session go
 person's session, or signed out of pintiv. None is listed to the next person, in My feedback or
 anywhere else. A send under way when `reset()` runs, or a comment still in its Undo seconds, keeps
 its feedback as saved feedback of its sender. Signing out of pintiv keeps it too. To
-withdraw consent, set `isEnabled = false`: no feedback, saved feedback included, is uploaded.
+withdraw consent, set `isEnabled = false`: nothing is uploaded, saved feedback and pintiv's own
+error reports included, and feedback that is open closes. Set it before `configure` at each launch
+(it is kept in memory only and starts as true).
+
+When `identify(token:)` names another person or nobody, or `configure` gets another project key or
+host, a comment still in its Undo seconds is kept as saved feedback of its sender (as on
+`reset()`), and then feedback that is open closes: the comment being written is dropped, never
+offered to the next person or project.
 
 `reset()` does nothing only when nothing was set since the last `reset()` (no `identify(token:)`,
 no non-empty `context` and no pintiv sign-in) and this install sent or saved no feedback

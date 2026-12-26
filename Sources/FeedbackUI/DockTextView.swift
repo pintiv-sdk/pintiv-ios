@@ -29,6 +29,13 @@ struct DockTextView: UIViewRepresentable {
 
         init(_ parent: DockTextView) { self.parent = parent }
 
+        /// Measures the field for its width (a field made with its text has none yet, so its first
+        /// measure is skipped; it measures again once layout gives it one).
+        func measure(_ view: UITextView) {
+            measuredWidth = view.bounds.width
+            DockTextView.updateHeight(view, binding: parent.$height)
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             var value = textView.text ?? ""
             if value.count > parent.limit {
@@ -45,6 +52,12 @@ struct DockTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> DockFieldView {
         let view = DockFieldView()
         view.delegate = context.coordinator
+        // A text put back in a new field (a kept draft, Undo) is measured once the field has its width,
+        // not only when the person types: SwiftUI may give it the width without updating it again.
+        view.onWidthChange = { [weak coordinator = context.coordinator] field in
+            guard let coordinator, coordinator.measuredWidth != field.bounds.width else { return }
+            coordinator.measure(field)
+        }
         view.backgroundColor = .clear
         // 16 pt at the default text size, padded 14/16 as the comment sheet's frames draw it.
         view.font = DockMetrics.uiFont()
@@ -74,8 +87,7 @@ struct DockTextView: UIViewRepresentable {
         // Measured again only when the text was set here or the width changed (typing measures
         // in `textViewDidChange`).
         if changed || coordinator.measuredWidth != view.bounds.width {
-            coordinator.measuredWidth = view.bounds.width
-            DockTextView.updateHeight(view, binding: $height)
+            coordinator.measure(view)
         }
         // Another composer in the same field (the next comment, a kept draft): its first request
         // always counts, as a new field's does.
@@ -127,7 +139,12 @@ struct DockTextView: UIViewRepresentable {
         let fitted = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         let height = min(maxHeight, max((line + insets).rounded(.up), fitted.rounded(.up)))
         let scrolls = fitted > maxHeight
-        if view.isScrollEnabled != scrolls { view.isScrollEnabled = scrolls }
+        if view.isScrollEnabled != scrolls {
+            view.isScrollEnabled = scrolls
+            // Its natural size changes with scrolling (the whole text's height, or none): the
+            // layout reads it again, so a long text never keeps its full height over the buttons.
+            view.invalidateIntrinsicContentSize()
+        }
         if abs(binding.wrappedValue - height) > 0.5 {
             DispatchQueue.main.async { binding.wrappedValue = height }
         }
@@ -144,6 +161,10 @@ final class DockFieldView: UITextView {
     /// An event's try is waiting (one at a time).
     private var eventTryScheduled = false
     private var editingObservers: [NSObjectProtocol] = []
+    /// Called in layout when the field's width changed since the last layout (the field measures its
+    /// height for it).
+    var onWidthChange: ((DockFieldView) -> Void)?
+    private var lastLaidOutWidth: CGFloat = -1
 
     deinit {
         editingObservers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -190,6 +211,11 @@ final class DockFieldView: UITextView {
     override func layoutSubviews() {
         super.layoutSubviews()
         scheduleEventTry()
+        let width = bounds.width
+        if width != lastLaidOutWidth {
+            lastLaidOutWidth = width
+            if width > 0 { onWidthChange?(self) }
+        }
     }
 
     override func resignFirstResponder() -> Bool {

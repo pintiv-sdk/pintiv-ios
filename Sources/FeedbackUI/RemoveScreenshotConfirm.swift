@@ -93,7 +93,8 @@ final class RemoveScreenshotConfirmViewController: UIViewController {
                   background: theme.surfaceContainer, identifier: "pintiv.removeConfirm.hidePart",
                   action: #selector(hidePartTapped))
         configure(keepButton, title: RemoveConfirmStrings.keep, weight: .semibold, foreground: theme.onPrimary,
-                  background: theme.primary, identifier: "pintiv.removeConfirm.keep", action: #selector(keepTapped))
+                  background: theme.primary, edged: true, identifier: "pintiv.removeConfirm.keep",
+                  action: #selector(keepTapped))
 
         let actions = UIStackView(arrangedSubviews: [removeButton, hidePartButton, keepButton])
         actions.axis = .vertical
@@ -145,11 +146,16 @@ final class RemoveScreenshotConfirmViewController: UIViewController {
     }
 
     private func configure(_ button: UIButton, title: String, weight: UIFont.Weight, foreground: UIColor,
-                           background: UIColor?, identifier: String, action: Selector) {
+                           background: UIColor?, edged: Bool = false, identifier: String, action: Selector) {
         var configuration = background == nil ? UIButton.Configuration.plain() : UIButton.Configuration.filled()
         configuration.title = title
         configuration.baseForegroundColor = foreground
         if let background { configuration.baseBackgroundColor = background }
+        if let background, edged {
+            // Keep it, filled with the accent on the card: the ink edge where it has under 3:1 there.
+            configuration.background.strokeColor = AccentButtonEdge.color(fill: background, surface: theme.surface)
+            configuration.background.strokeWidth = AccentButtonEdge.width
+        }
         configuration.cornerStyle = .fixed
         configuration.background.cornerRadius = Self.buttonCornerRadius
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)

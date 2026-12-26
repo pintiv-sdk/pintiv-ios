@@ -181,10 +181,7 @@ extension Pintiv {
             network.setBuildKindProvider { NetworkBridge.currentBuildKind }
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
             LiveConfig.observe(network)
-            network.setEventSink { event in
-                guard let mapped = PintivEvent(event) else { return }
-                PintivMain.run { PintivStore.shared.emit(mapped) }
-            }
+            network.setEventSink(withReason: NetworkBridge.eventSink)
             var policy = RetryPolicy()
             policy.maxRetries = 0
             network.retryPolicy = policy
@@ -594,7 +591,7 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
         case (_, let path) where script.pins && (path == "/v1/sdk/pins" || path.hasPrefix("/v1/sdk/feedback/")):
             let isThread = request.method == .get && path.hasSuffix("/thread")
             let seconds = isThread ? (script.threadDelay ?? 0.15) : 0.15
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: PintivNumber.nanoseconds(seconds))
             if script.pinsOff { return .success(StubPins.featureOff) }
             if isThread {
                 let fails: Bool = lock.pintivLocked {
@@ -614,7 +611,7 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
                 if let key = request.headers["Idempotency-Key"] { idempotencyKeys.append(key) }
                 return script.submissions[max(0, index)]
             }
-            if script.delay > 0 { try? await Task.sleep(nanoseconds: UInt64(script.delay * 1_000_000_000)) }
+            if script.delay > 0 { try? await Task.sleep(nanoseconds: PintivNumber.nanoseconds(script.delay)) }
             // As the server: the submission's ID is its pin's (a just-sent pin opens its thread by it).
             let pinId = script.pins && (200..<300).contains(status) ? pinsStub.remember(request) : nil
             if script.keepSent, (200..<300).contains(status) { StubSentSubmissions.keep(request) }
@@ -650,20 +647,33 @@ final class StubSecureStore: SecureStoring, @unchecked Sendable {
     private let memory = InMemorySecureStoreForDebug()
     private static let defaultsKey = "pintivDebugStubOutboxKey"
 
+    /// The defaults are written on this queue, never on the caller's thread: the network calls
+    /// the secure store holding a lock of its own, and a write runs the app's observers of the
+    /// defaults. Reads wait for the writes queued before them.
+    private static let queue: DispatchQueue = {
+        let queue = DispatchQueue(label: "pintiv.debug-stub-secure-store", qos: .utility)
+        queue.setSpecific(key: onQueue, value: true)
+        return queue
+    }()
+    /// Set on `queue`: an app observer run by one of its writes may read again from there.
+    private static let onQueue = DispatchSpecificKey<Bool>()
+
     func read(account: String) -> String? {
-        account == PintivNetwork.outboxKeyAccountForDebug
-            ? UserDefaults.standard.string(forKey: Self.defaultsKey) : memory.read(account: account)
+        guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.read(account: account) }
+        let read = { UserDefaults.standard.string(forKey: Self.defaultsKey) }
+        // Already on the queue (an observer of a write it made): read at once, never wait for itself.
+        return DispatchQueue.getSpecific(key: Self.onQueue) == true ? read() : Self.queue.sync(execute: read)
     }
 
     func write(_ value: String, account: String) -> Bool {
         guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.write(value, account: account) }
-        UserDefaults.standard.set(value, forKey: Self.defaultsKey)
+        Self.queue.async { UserDefaults.standard.set(value, forKey: Self.defaultsKey) }
         return true
     }
 
     func delete(account: String) -> Bool {
         guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.delete(account: account) }
-        UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+        Self.queue.async { UserDefaults.standard.removeObject(forKey: Self.defaultsKey) }
         return true
     }
 

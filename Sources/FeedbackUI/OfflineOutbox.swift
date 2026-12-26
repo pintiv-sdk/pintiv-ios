@@ -282,7 +282,13 @@ final class OutboxCoordinator: ObservableObject {
     private var flushAgain = false
     /// One timer for the soonest saved report backing off (a server that couldn't take it):
     /// with the app in front and online, nothing else would send it when its wait is over.
-    private var retryTimer: Task<Void, Never>?
+    private var retryTimer: OutboxGateCancellable?
+    /// When `retryTimer` fires.
+    private var retryAt: Date?
+    /// Bumped by each look for the soonest wait: only the newest one's answer sets the timer.
+    private var retryLookups = 0
+    /// The retry timer's clock (tests give a fake).
+    var retryScheduler: OutboxGateScheduler = MainQueueGateScheduler()
     /// Reports saved in this process (so a stale "nothing waits" never stops the monitor).
     private var saves = 0
     /// The background task a flush holds, ended once (when the flush ends, or when iOS says the
@@ -364,6 +370,7 @@ final class OutboxCoordinator: ObservableObject {
         // even if feedback never opens again. Off the main thread, with the same look.
         let network = self.network()
         Task.detached(priority: .utility) { network.pruneExpiredDraft() }
+        BuildReviewRecorder.launchCheck() // App Review images past 7 days (all in an App Store build).
         // "Where people get stuck" starts (or sends its finished days) with the same look.
         PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.gateLooked() }
         // "Is this fixed for you?": its saved answers go, and a due ask is looked for.
@@ -382,7 +389,9 @@ final class OutboxCoordinator: ObservableObject {
         flush()
     }
 
-    private func flush() {
+    /// `fromTimer`: the retry timer's flush, which holds back the reports still waiting after no
+    /// answer (any other trigger is an outside event, and tries them).
+    private func flush(fromTimer: Bool = false) {
         guard uploadsAllowed() else { return }
         guard flushing == nil else {
             flushAgain = true
@@ -404,7 +413,7 @@ final class OutboxCoordinator: ObservableObject {
             // at once (iOS would end the app otherwise) and the flush stops after this report.
             self.beginBackgroundTask(network)
             let quietBefore = network.quietReportsSent
-            let sent = await Task.detached(priority: .utility) { await network.flushOutbox() }.value
+            let sent = await Task.detached(priority: .utility) { await network.flushOutbox(liftingNetworkWaits: !fromTimer) }.value
             let quiet = network.quietReportsSent - quietBefore
             let still = await Task.detached(priority: .utility) { network.hasSavedReports }.value
             self.endBackgroundTask()
@@ -447,32 +456,57 @@ final class OutboxCoordinator: ObservableObject {
         }
     }
 
-    /// A flush when the soonest saved report's backoff is over (read off the main thread; at most
-    /// the longest backoff away), if the app is in front then. One timer at a time.
+    /// A flush when the soonest saved report's backoff is over (read off the main thread; always
+    /// a moment still to come, at most the longest backoff away), if the app is in front then.
+    /// One timer at a time, moved earlier when a sooner wait appears; none when nothing a timer
+    /// could send waits (another person's reports, another project's, pintiv off: only an
+    /// outside event changes those).
     func scheduleRetry() {
-        guard retryTimer == nil else { return }
         let network = network()
-        retryTimer = Task { [weak self] in
+        retryLookups += 1
+        let lookup = retryLookups
+        Task { [weak self] in
             let next = await Task.detached(priority: .utility) { network.nextRetryDate() }.value
-            guard let next else {
-                self?.retryTimer = nil
-                return
-            }
-            let wait = min(max(next.timeIntervalSince(network.clock.now()), 0), PintivNetwork.maxBackoff) + 1
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            self.retryTimer = nil
-            if self.isAppActive() { self.flushIfWaiting() }
+            // A newer look's answer wins.
+            guard let self, lookup == self.retryLookups else { return }
+            self.setRetryTimer(at: next, now: network.clock.now())
         }
     }
 
+    private func setRetryTimer(at next: Date?, now: Date) {
+        guard let next, next > now else {
+            // Nothing a timer can send: no timer.
+            retryTimer?.cancel()
+            retryTimer = nil
+            retryAt = nil
+            return
+        }
+        // One as soon (or sooner) already runs.
+        if retryTimer != nil, let at = retryAt, at <= next { return }
+        retryTimer?.cancel()
+        retryAt = next
+        let wait = min(next.timeIntervalSince(now), PintivNetwork.maxBackoff) + 1
+        retryTimer = retryScheduler.schedule(after: wait) { [weak self] in
+            guard let self else { return }
+            self.retryTimer = nil
+            self.retryAt = nil
+            guard self.isAppActive(), self.gate.isOpen else { return }
+            self.flush(fromTimer: true)
+        }
+    }
+
+    /// When the retry timer fires (nil: none runs).
+    var retryAtForTests: Date? { retryTimer == nil ? nil : retryAt }
+
     /// A report was saved (the composer's, or one whose sheet closed while it was sending): the
-    /// list is read again and the path watched, so it goes when the connection is back.
+    /// list is read again and the path watched, so it goes when the connection is back, and the
+    /// retry timer is set (or moved earlier) for its wait.
     func savedInBackground() {
         saves += 1
         revision += 1
         if flushing != nil { flushAgain = true }
         PintivReachability.shared.start("outbox")
+        scheduleRetry()
     }
 
     /// The saved reports changed under My feedback (sent, discarded, deleted): the list is read
@@ -497,6 +531,9 @@ final class OutboxCoordinator: ObservableObject {
     func resetForTests() {
         retryTimer?.cancel()
         retryTimer = nil
+        retryAt = nil
+        retryLookups += 1
+        retryScheduler = MainQueueGateScheduler()
         flushing?.cancel()
         flushing = nil
         flushAgain = false
@@ -550,14 +587,23 @@ struct OutboxPill: View {
         case sent(count: Int)
         /// "Yes, it's fixed" (the thanks toast): "Thanks! The team will see that it's fixed.", 3 seconds.
         case fixConfirmed
+        /// A comment refused once feedback had closed: "Couldn't send. It's kept for the next time
+        /// you open feedback." (`kept`), else "Couldn't send your earlier comment."
+        case notSent(kept: Bool)
 
         var text: String {
             switch self {
+            case .notSent(let kept): return kept ? DockStrings.notSent : DockStrings.notSentGone
             case .saved: return PintivStrings.savedOffline
             case .savedRetryLater: return PintivStrings.savedRetryLater
             case .sent(let count): return PintivStrings.savedReportsSent(count)
             case .fixConfirmed: return FixAskStrings.thanks
             }
+        }
+
+        var isNotSent: Bool {
+            if case .notSent = self { return true }
+            return false
         }
 
         /// How long it stays.
@@ -590,6 +636,10 @@ struct OutboxPill: View {
                     .pinsFont(18, .regular, .subheadline)
                     .symbolRenderingMode(.palette)
                     .foregroundStyle(Color.white, Color(theme.primary))
+            case .notSent:
+                Image(systemName: "exclamationmark.circle")
+                    .pinsFont(15, .medium, .subheadline)
+                    .foregroundColor(Color(theme.onInverseSurface))
             }
             Text(kind.text)
                 .pinsFont(14, .medium, .subheadline)
@@ -604,7 +654,8 @@ struct OutboxPill: View {
         .accessibilityLabel(kind.text)
         .accessibilityIdentifier(kind == .saved ? "pintiv.outbox.savedPill"
                                  : kind == .savedRetryLater ? "pintiv.outbox.savedLaterPill"
-                                 : kind == .fixConfirmed ? "pintiv.fixAsk.toast" : "pintiv.outbox.sentPill")
+                                 : kind == .fixConfirmed ? "pintiv.fixAsk.toast"
+                                 : kind.isNotSent ? "pintiv.outbox.notSentPill" : "pintiv.outbox.sentPill")
     }
 }
 

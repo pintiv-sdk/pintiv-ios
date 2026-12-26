@@ -91,6 +91,8 @@ final class DiscardPromptView: UIView {
                   hint: DiscardPromptStrings.keepHint, identifier: "pintiv.discardPrompt.keep")
         configure(discardButton, title: DiscardPromptStrings.discard, fill: Self.discardFill, text: Self.discardText,
                   hint: DiscardPromptStrings.discardHint, identifier: "pintiv.discardPrompt.discard")
+        // Keep it on the card: the ink edge where the accent has under 3:1 there (`AccentButtonEdge`).
+        AccentButtonEdge.attach(to: keepButton, fill: palette.send, surface: Self.cardFill)
         keepButton.addTarget(self, action: #selector(keepTapped), for: .touchUpInside)
         discardButton.addTarget(self, action: #selector(discardTapped), for: .touchUpInside)
         content.showsHorizontalScrollIndicator = false
@@ -111,6 +113,7 @@ final class DiscardPromptView: UIView {
         keepButton.backgroundColor = palette.send
         keepButton.setTitleColor(palette.sendIcon, for: .normal)
         keepButton.setTitleColor(palette.sendIcon.withAlphaComponent(0.7), for: .highlighted)
+        AccentButtonEdge.attach(to: keepButton, fill: palette.send, surface: Self.cardFill)
     }
 
     private func configure(_ button: UIButton, title: String, fill: UIColor, text: UIColor, hint: String,

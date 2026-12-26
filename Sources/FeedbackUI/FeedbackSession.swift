@@ -42,6 +42,10 @@ final class FeedbackSession {
         case sent
         /// The draft went away under the composer (`Pintiv.reset()`).
         case dropped
+        /// The app turned pintiv off (`isEnabled = false`): nothing more is sent. The comment being
+        /// written, or one still in its Undo seconds, is kept on the device as the kept draft (as
+        /// a close before Send keeps it), and offered back the next time feedback opens.
+        case turnedOff
     }
 
     private(set) var phase: Phase = .idle
@@ -919,8 +923,8 @@ final class FeedbackSession {
         if kind == .dropped { SendToastWindow.shared.hide() }
         guard phase != .idle else {
             // Nothing on screen, but an open may be waiting for its config: a drop (`reset()`, a
-            // host switch) drops it too, so it never opens afterwards.
-            if kind == .dropped {
+            // host switch, pintiv turned off) drops it too, so it never opens afterwards.
+            if kind == .dropped || kind == .turnedOff {
                 generation += 1
                 // So a new open isn't turned away while the dropped one's wait runs out.
                 isWaitingForConfig = false
@@ -932,12 +936,22 @@ final class FeedbackSession {
             heldUpvote = nil
             held.finish()
         }
-        // A comment held for Undo: sent now (the person moved on), or dropped with a reset.
+        // A comment held for Undo: sent now (the person moved on), dropped with a reset, or kept
+        // on the device unsent when the app turned pintiv off.
+        var keptHeld: KeptState?
         if let held = heldSend {
             heldSend = nil
             if kind == .dropped {
                 held.drop()
                 held.model.services.sending.removeDraft(id: held.draftId)
+                held.model.invalidate()
+            } else if kind == .turnedOff {
+                // Still waiting: taken back, never sent, and kept as the kept draft. Already on its
+                // way: the network's own check stops it before it goes.
+                if held.undo() {
+                    held.record?.markDeleted()
+                    keptHeld = keep(held.model, sending: held.model.services.sending)
+                }
                 held.model.invalidate()
             } else {
                 held.commit()
@@ -961,16 +975,18 @@ final class FeedbackSession {
         // Sent, for "Go to the screen": a comment sent from the dock in this session and not
         // undone (its send may still run in the network layer). A drop (`reset()`, a host switch)
         // never counts.
-        let delivered = deliveredCount > 0 && kind != .dropped
+        let delivered = deliveredCount > 0 && kind != .dropped && kind != .turnedOff
         deliveredCount = 0
         sentInSession = false
         sessionHiddenAreas = []
         refreezeGeneration += 1
+        // The comment taken back from its Undo seconds is the one kept (no other is being written).
+        if let keptHeld, composer == nil { keptScreenshot = keptHeld }
         if let model = composer {
             defer { model.invalidate() }
             let sending = model.services.sending
             switch kind {
-            case .cancelled, .appLeft:
+            case .cancelled, .appLeft, .turnedOff:
                 // Closed before Send (×, Esc, the app leaving): a comment is kept for 24 hours, on
                 // disk too, and offered back the next time pin mode opens.
                 if model.trimmedComment.isEmpty {
@@ -1558,13 +1574,22 @@ extension FeedbackSession: OverlaySentDelegate {
         case .failed:
             // Refused for good: the only notice after the fact. Kept for 24 hours, in memory and
             // written to disk (`keepDraft`, off the main thread), so the next open offers it back,
-            // even after the app was ended; unless a newer draft took its place: then it is only
-            // said that it didn't go.
+            // even after the app was ended. When a newer draft took its place, the refused text
+            // was set aside in memory (never written over the newer one) and is offered back once
+            // nothing newer is open.
             let sending = held.model.services.sending
-            let kept = sending.liveDraft()?.id == held.draftId
-            if kept { sending.keepDraft(id: held.draftId) }
+            let live = sending.liveDraft()?.id == held.draftId
+            if live { sending.keepDraft(id: held.draftId) }
+            let kept = live || sending.isSetAside(draftId: held.draftId)
             // Only this session's count (a late failure from a closed session never lowers the next's).
             if generation == session, !held.showedOffline, deliveredCount > 0 { deliveredCount -= 1 }
+            // The app turned pintiv off (its comment kept, as above), or holds pintiv's prompts with
+            // feedback closed: nothing of pintiv's shows over the app.
+            guard PintivStore.shared.read(\.isEnabled),
+                  isOpen || !PintivStore.shared.read(\.holdsPrompts) else {
+                if let toast { overlayController?.hideSendToast(generation: toast) }
+                return
+            }
             Haptics.sendFailed()
             let text = kept ? DockStrings.notSent : DockStrings.notSentGone
             if let toast { overlayController?.hideSendToast(generation: toast) }
@@ -1579,8 +1604,13 @@ extension FeedbackSession: OverlaySentDelegate {
                     try? await clock.sleep(seconds: Self.notSentWindowSeconds)
                     SendToastWindow.shared.hide(generation: notice)
                 }
-            } else {
+            } else if generation == session, isOpen {
+                // This session is still open, a newer comment's toast on show: only announced.
                 PintivAccessibility.announce(text)
+            } else {
+                // Feedback has closed (or another session is open): said on screen, in the pill
+                // that floats over the app (VoiceOver reads it too).
+                OutboxPillPresenter.shared.show(.notSent(kept: kept))
             }
         }
     }

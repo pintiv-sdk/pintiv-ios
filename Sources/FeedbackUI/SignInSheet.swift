@@ -587,6 +587,9 @@ private struct SignInButtonStyle: ButtonStyle {
             .frame(maxWidth: .infinity, minHeight: kind == .text ? 48 : 56)
             .background(background(shape))
             .overlay(kind == .outlined ? shape.strokeBorder(Color(theme.outlineVariant), lineWidth: 1) : nil)
+            // Filled with the accent on the sheet: the ink edge where it has under 3:1 there.
+            .modifier(AccentEdge(shape: shape, fill: theme.primary, surface: DockPalette(theme: theme).sheet,
+                                 shown: kind == .filled && enabled))
             .overlay(configuration.isPressed ? shape.fill(Color(theme.onSurface).opacity(0.1)) : nil)
             .contentShape(shape)
     }

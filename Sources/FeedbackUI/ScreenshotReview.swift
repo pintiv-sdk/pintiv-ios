@@ -94,7 +94,7 @@ struct ReviewMaskList: Equatable {
 /// callback, and the presenter dismisses it.
 @MainActor
 final class ScreenshotReviewViewController: UIViewController, UIGestureRecognizerDelegate {
-    private let theme: PintivTheme
+    private(set) var theme: PintivTheme
     private let image: UIImage
     private let pin: CGPoint?
     private let appMasks: [CGRect]
@@ -369,6 +369,25 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
         previewView?.setNeedsLayout()
     }
 
+    /// A fresh config's Branding while the review shows: the pin takes the new accent and edge
+    /// color at once, with the buttons, the masks' outlines and the text.
+    func apply(theme: PintivTheme) {
+        self.theme = theme
+        pinView.color = theme.primary
+        guard isViewLoaded else { return }
+        view.backgroundColor = theme.surface
+        closeButton.tintColor = theme.onSurface
+        titleLabel.textColor = theme.onSurface
+        noteLabel.textColor = theme.onSurfaceVariant
+        card.layer.borderColor = theme.outlineVariant.resolvedColor(with: traitCollection).cgColor
+        for mask in appMaskViews + customerMaskViews { mask.theme = theme }
+        previewView?.theme = theme
+        applyButtonStyles()
+    }
+
+    /// The pin's color (for tests).
+    var pinColor: UIColor { pinView.color }
+
     private func updateActionAxis() {
         actionRow?.axis = traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? .vertical : .horizontal
     }
@@ -396,6 +415,9 @@ final class ScreenshotReviewViewController: UIViewController, UIGestureRecognize
         hide.baseBackgroundColor = isHiding ? theme.primary : theme.primaryContainer
         hide.baseForegroundColor = isHiding ? theme.onPrimary : theme.onPrimaryContainer
         hide.cornerStyle = .capsule
+        // While hiding it's filled with the accent: the ink edge where that has under 3:1 on the surface.
+        hide.background.strokeColor = isHiding ? AccentButtonEdge.color(fill: theme.primary, surface: theme.surface) : .clear
+        hide.background.strokeWidth = AccentButtonEdge.width
         hide.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
         hide.titleTextAttributesTransformer = font(.subheadline)
         hide.titleAlignment = .center
@@ -670,7 +692,7 @@ final class ReviewMaskView: UIView {
 
     private let label = UILabel()
     private let border = CAShapeLayer()
-    private let theme: PintivTheme
+    var theme: PintivTheme { didSet { setNeedsLayout() } }
 
     init(kind: Kind, theme: PintivTheme) {
         self.kind = kind

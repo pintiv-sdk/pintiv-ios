@@ -12,6 +12,31 @@ enum WhatsSentStrings {
     static let line = "With your comment: this screenshot, the screen\u{2019}s name, the app version and the device."
     static let screenshot = "Screenshot"
     static let note = "Hidden before it leaves your phone: passwords, card fields and anything the app marks private."
+    /// The note at "Hide passwords and card details only": the app's private views show.
+    static let noteSecureFieldsOnly = "Hidden before it leaves your phone: passwords and card fields."
+    /// The note at "Hide nothing": only passwords and one-time codes are still hidden.
+    static let noteNone = "Hidden before it leaves your phone: passwords and one-time codes."
+
+    /// The note for the privacy level the screenshot was taken with.
+    static func note(for hiding: ScreenshotHiding) -> String {
+        switch hiding {
+        case .standard: return note
+        case .secureFieldsOnly: return noteSecureFieldsOnly
+        case .none: return noteNone
+        }
+    }
+
+    /// The line above the image: what goes with the comment, with the details of what the pin
+    /// points at and the app's own details when those are sent.
+    static func line(sendsPinTarget: Bool, sendsContext: Bool) -> String {
+        var parts = ["this screenshot", "the screen\u{2019}s name"]
+        if sendsPinTarget { parts.append("what the pin points at") }
+        parts.append("the app version")
+        parts.append("the device")
+        if sendsContext { parts.append("details the app adds") }
+        guard let last = parts.popLast() else { return line }
+        return "With your comment: " + parts.joined(separator: ", ") + " and " + last + "."
+    }
     static let done = "Done"
     /// VoiceOver: the image.
     static let imageLabel = "The screenshot sent with your comment"
@@ -27,6 +52,12 @@ final class WhatsSentModel: ObservableObject {
     let jpeg: Data
     /// The pin, normalized to the image; nil: none (a whole-screen comment).
     let pin: CGPoint?
+    /// The privacy level the screenshot was taken with: the note says what it hid.
+    let hiding: ScreenshotHiding
+    /// The line above the image, from what goes with the comment.
+    let line: String
+    /// The note under the switch, for `hiding`.
+    var note: String { WhatsSentStrings.note(for: hiding) }
     /// The switch: the screenshot is sent.
     @Published private(set) var isOn: Bool
     /// `jpeg` decoded (downsampled) off the main thread; nil until then.
@@ -42,8 +73,11 @@ final class WhatsSentModel: ObservableObject {
     static let maxPreviewPixels: CGFloat = 1400
 
     init(jpeg: Data, pin: CGPoint?, isOn: Bool, onToggle: @escaping (Bool) -> Bool, onDone: @escaping () -> Void,
-         onOpenReview: (() -> Void)?) {
+         onOpenReview: (() -> Void)?, hiding: ScreenshotHiding = .standard, sendsPinTarget: Bool = false,
+         sendsContext: Bool = false) {
         self.jpeg = jpeg
+        self.hiding = hiding
+        self.line = WhatsSentStrings.line(sendsPinTarget: sendsPinTarget, sendsContext: sendsContext)
         self.pin = pin.flatMap { $0.x.isFinite && $0.y.isFinite ? $0 : nil }
         self.isOn = isOn
         self.onToggle = onToggle
@@ -76,7 +110,8 @@ final class WhatsSentModel: ObservableObject {
 /// its note, and Done.
 struct WhatsSentSheetView: View {
     @ObservedObject var model: WhatsSentModel
-    let theme: PintivTheme
+    /// Set again when a fresh config changes the Branding.
+    var theme: PintivTheme
 
     @Environment(\.sizeCategory) private var sizeCategory
     @ScaledMetric(relativeTo: .title3) private var titleSize: CGFloat = 19
@@ -101,7 +136,7 @@ struct WhatsSentSheetView: View {
                         .font(.system(size: titleSize, weight: .semibold))
                         .foregroundColor(Color(theme.onSurface))
                         .accessibilityAddTraits(.isHeader)
-                    Text(WhatsSentStrings.line)
+                    Text(model.line)
                         .font(.system(size: lineSize))
                         .lineSpacing(lineSize * 0.3)
                         .foregroundColor(Color(theme.onSurfaceVariant))
@@ -195,7 +230,7 @@ struct WhatsSentSheetView: View {
             // The label turns it too (a bigger target than the small switch).
             .contentShape(Rectangle())
             .onTapGesture { model.setOn(!model.isOn) }
-            Text(WhatsSentStrings.note)
+            Text(model.note)
                 .font(.system(size: noteSize))
                 .lineSpacing(noteSize * 0.3)
                 .foregroundColor(Color(theme.onSurfaceVariant))
@@ -212,6 +247,7 @@ struct WhatsSentSheetView: View {
                 .padding(.horizontal, 14)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(Capsule().fill(Color(theme.primary)))
+                .modifier(AccentEdge(shape: Capsule(), fill: theme.primary, surface: theme.surface))
                 .contentShape(Capsule())
         }
         .buttonStyle(PressableStyle())
@@ -283,6 +319,15 @@ final class WhatsSentHostingController: UIHostingController<WhatsSentSheetView>,
 
     @available(*, unavailable)
     @MainActor required dynamic init?(coder aDecoder: NSCoder) { nil }
+
+    /// A fresh config's Branding while the sheet shows: its pin, switch and Done take the new
+    /// colors at once.
+    func apply(theme: PintivTheme) {
+        var root = rootView
+        root.theme = theme
+        rootView = root
+        view.backgroundColor = theme.surface
+    }
 
     override func accessibilityPerformEscape() -> Bool {
         PintivFailSafe.value(.sheet, fallback: false) {

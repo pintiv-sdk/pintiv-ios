@@ -43,6 +43,9 @@ protocol FeedbackSending: AnyObject, Sendable {
     /// The feedback ID the report sent under `key` landed as, when known (a quiet retry's later
     /// send included). Memory only.
     func landedId(idempotencyKey key: String) -> String?
+    /// Whether the refused comment `draftId` was set aside because a newer draft had taken its
+    /// place (offered back once nothing newer is open). Memory only.
+    func isSetAside(draftId: UUID) -> Bool
 }
 
 /// What the sign-in sheet needs from the network. In the app it is `PintivNetwork`.
@@ -77,6 +80,7 @@ extension FeedbackSending {
     /// Fakes: nothing kept on the device.
     func withdraw(idempotencyKey key: String) {}
     func landedId(idempotencyKey key: String) -> String? { nil }
+    func isSetAside(draftId: UUID) -> Bool { false }
 
     /// Fakes: the send starts in a task (they read their drafts as they like).
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> {
@@ -101,6 +105,7 @@ extension PintivNetwork: FeedbackSending {
     func updateDraft(id: UUID, _ change: (inout Draft) -> Void) -> Draft? { drafts.update(id: id, change) }
     func keepDraft(id: UUID) { drafts.keep(id: id, sender: { [weak self] in self?.draftSender() }) }
     func removeDraft(id: UUID) { drafts.remove(id: id) }
+    func isSetAside(draftId: UUID) -> Bool { drafts.isSetAside(id: draftId) }
 }
 
 extension PintivNetwork: SignInClient {

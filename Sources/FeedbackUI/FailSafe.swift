@@ -159,7 +159,10 @@ enum PintivFailSafe {
                     let settings = PintivStore.shared.snapshot
                     guard let key = settings.projectKey, !key.isEmpty else { return nil }
                     return (key, NetworkBridge.loadedBase ?? settings.apiHost.base)
-                })
+                },
+                // Nothing goes while the app has pintiv turned off (`isEnabled`), checked right
+                // before each send.
+                allowed: { PintivStore.shared.read(\.isEnabled) })
             state.reporter = reporter
             return reporter
         }

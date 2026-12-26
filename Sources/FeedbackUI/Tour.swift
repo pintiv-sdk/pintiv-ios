@@ -725,6 +725,14 @@ final class TourCoordinator {
         cancelCheck()
     }
 
+    /// The app turned pintiv off (`isEnabled = false`): a where-to-find tip on show goes, with no
+    /// event, and none shows while it stays off (`isAllowed`).
+    func turnedOff() {
+        anchorTouchedAt = nil
+        hideWhereToFind()
+        cancelCheck()
+    }
+
     /// Feedback is opening: a where-to-find tip on show goes (it was seen).
     func feedbackWillOpen() {
         // The anchor was touched just before: the tap on it opened feedback, so the tip is done.

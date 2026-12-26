@@ -215,6 +215,13 @@ extension PintivNetwork {
                               expecting status: Int, started: PinsGeneration) async -> Result<PinsAnswer, APIFailure> {
         guard let request = build(credentials) else { return .failure(.invalidRequest) }
         guard pinsGeneration == started else { return .failure(.cancelled) }
+        // The app turned pintiv off (`isEnabled = false`, for example consent withdrawn): nothing
+        // goes, checked right before the request (replies, edits, reactions, upvotes, similar
+        // feedback, the lists). Quietly, as a cancel.
+        guard uploadsAllowedNow else {
+            PintivNetLog.debug("\(request.operationId) not sent (pintiv is off)")
+            return .failure(.cancelled)
+        }
         let outcome = await transport.send(request)
         guard pinsGeneration == started else {
             PintivNetLog.debug("\(request.operationId) answer dropped (reset or host switch)")

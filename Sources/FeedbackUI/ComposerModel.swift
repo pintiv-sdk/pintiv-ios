@@ -422,6 +422,16 @@ final class ComposerModel: ObservableObject {
         return liveDraft?.screenshot
     }
 
+    /// The privacy level the screenshot What's sent shows was taken with (the project's setting
+    /// at capture; `standard` when it wasn't recorded, as the capture reads a missing value).
+    func sentScreenshotHiding() -> ScreenshotHiding {
+        let capture = turnedOff.map(\.capture) ?? liveDraft?.capture
+        return ScreenshotHiding(serverValue: capture?.screenshotHiding)
+    }
+
+    /// Whether the comment sends the details of what its pin points at (its anchor).
+    var sendsPinTarget: Bool { !wholeScreen && liveDraft?.anchor != nil }
+
     /// What's sent's switch. Off: the draft is text only, as after Remove (no screenshot, capture,
     /// pin, anchor or marks; `commentSent` says `removed`), and `screenshotTurnedOff` is counted;
     /// pin mode and the pin on screen stay. On: all of it comes back from memory (the pin where it

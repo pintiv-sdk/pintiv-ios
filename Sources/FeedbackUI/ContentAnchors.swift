@@ -115,13 +115,16 @@ enum ContentAnchoring {
     /// Every content scroll container of the last answers of the wrapper views in `window`, with its
     /// offset now. A container whose anchors disagree (two lists on one route and axis, scrolled
     /// apart, or in two views) is left out: which one the pin was in can't be told, so the pin goes by
-    /// its screenshot position, as before.
+    /// its screenshot position, as before. With a `scope` (the sheet on top), only the wrapper views in
+    /// it count: the screen under the sheet, with a list on the same route and axis, never makes the
+    /// sheet's container ambiguous.
     @MainActor
     @_optimize(size)
-    static func scrollIndex(in window: UIWindow, answers: PintivContentAnswers) -> [String: ScrollLocated] {
+    static func scrollIndex(in window: UIWindow, answers: PintivContentAnswers,
+                            scope: UIView? = nil) -> [String: ScrollLocated] {
         var index: [String: ScrollLocated] = [:]
         var ambiguous: Set<String> = []
-        for (view, answer) in answers.validEntries() where view.window === window {
+        for (view, answer) in answers.validEntries() where view.window === window && isView(view, in: scope) {
             for candidate in answer.anchors {
                 guard let container = scrollContainer(route: candidate.route, axis: candidate.scrollAxis),
                       !ambiguous.contains(container),
@@ -152,11 +155,11 @@ enum ContentAnchoring {
         guard container.hasPrefix(prefix) else { return nil }
         let index: [String: ScrollLocated]
         if let answers {
-            index = scrollIndex(in: window, answers: answers)
+            index = scrollIndex(in: window, answers: answers, scope: resolver.scope)
         } else if let kept = resolver.contentScrolls {
             index = kept
         } else {
-            index = scrollIndex(in: window, answers: PintivContentHook.lastAnswers)
+            index = scrollIndex(in: window, answers: PintivContentHook.lastAnswers, scope: resolver.scope)
             resolver.contentScrolls = index
         }
         guard let found = index[container], found.stems.contains(stem(of: target)), let view = found.view,
@@ -172,12 +175,14 @@ enum ContentAnchoring {
     }
 
     /// Every `content:` target of the last answers of the wrapper views in `window`, the first answer's
-    /// rect for a target listed twice.
+    /// rect for a target listed twice. With a `scope` (the sheet on top), only the wrapper views in it
+    /// count: a target the screen under the sheet also lists is never taken from there.
     @MainActor
     @_optimize(size)
-    static func targetIndex(in window: UIWindow, answers: PintivContentAnswers) -> [String: Located] {
+    static func targetIndex(in window: UIWindow, answers: PintivContentAnswers,
+                            scope: UIView? = nil) -> [String: Located] {
         var index: [String: Located] = [:]
-        for (view, answer) in answers.validEntries() where view.window === window {
+        for (view, answer) in answers.validEntries() where view.window === window && isView(view, in: scope) {
             for candidate in answer.anchors {
                 guard let rect = candidate.box.rect,
                       let target = target(route: candidate.route, id: candidate.id, source: candidate.source),
@@ -198,11 +203,11 @@ enum ContentAnchoring {
         guard target.hasPrefix(prefix) else { return nil }
         let index: [String: Located]
         if let answers {
-            index = targetIndex(in: window, answers: answers)
+            index = targetIndex(in: window, answers: answers, scope: resolver.scope)
         } else if let kept = resolver.contentTargets {
             index = kept
         } else {
-            index = targetIndex(in: window, answers: PintivContentHook.lastAnswers)
+            index = targetIndex(in: window, answers: PintivContentHook.lastAnswers, scope: resolver.scope)
             resolver.contentTargets = index
         }
         guard let found = index[target], let view = found.view, view.window === window, resolver.inScope(view) else {
@@ -211,6 +216,13 @@ enum ContentAnchoring {
         let viewFrame = view.convert(view.bounds, to: window)
         let visible = resolver.visibleArea(from: view).intersection(viewFrame)
         return PinTargetResolver.Location(frame: view.convert(found.rect, to: window), visible: visible.isNull ? .zero : visible)
+    }
+
+    /// Whether `view` is `scope` or inside it (always, with no scope), as `PinTargetResolver.inScope`.
+    @MainActor
+    private static func isView(_ view: UIView, in scope: UIView?) -> Bool {
+        guard let scope else { return true }
+        return view === scope || view.isDescendant(of: scope)
     }
 
     /// The most id levels kept (the route takes one, a source other than `key` another: 24 in all).

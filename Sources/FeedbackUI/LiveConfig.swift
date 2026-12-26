@@ -92,6 +92,8 @@ final class LiveConfig {
                                            tourChanged: before?.tour != look.tour || before?.enabled != look.enabled
                                                || before?.features != look.features)
         FeedbackSession.shared.freshConfig(animated: true)
+        // The pick-a-screen pin waits outside feedback (the session isn't open then).
+        EntryCoordinator.shared.freshConfig(animated: true)
     }
 
     // MARK: The moments

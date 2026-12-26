@@ -181,6 +181,176 @@ enum PinEdge {
     }
 }
 
+/// The button visibility rule, inside pintiv's own UI: a button filled with the accent (Send, Save,
+/// Keep it, "Show N pins") keeps an edge where its fill can hardly be told from the surface it sits
+/// on (WCAG contrast, compared unrounded), 1.5 pt wide, inside the button's own shape:
+/// - on a light surface, the dark ink #040838 when the fill has under 3:1 with it;
+/// - on a dark surface (light or dark mode alike, the navy banner too), never the ink, which can't
+///   be seen there: white at 40% when the fill has under 1.5:1 with it, else none, so pintiv's own
+///   blue looks as it always has.
+/// A surface is dark when white has more contrast with it than the ink. No edge otherwise. Each
+/// appearance (light, dark, and the surface's base and elevated levels) is decided on its own. Pure
+/// math, unit-tested.
+enum AccentButtonEdge {
+    typealias RGB = StatusChipContrast.RGB
+    /// The edge's width, in points.
+    static let width: CGFloat = 1.5
+    /// On a light surface: the least contrast between the fill and the surface that needs no edge.
+    static let minimumContrast: CGFloat = 3
+    /// On a dark surface: the same, for the soft white edge.
+    static let minimumContrastOnDark: CGFloat = 1.5
+    /// The soft white edge's opacity on a dark surface.
+    static let whiteEdgeAlpha: CGFloat = 0.4
+
+    /// What edge a button gets.
+    enum Edge: Equatable {
+        case none
+        /// The ink #040838, on a light surface.
+        case ink
+        /// White at 40%, on a dark surface.
+        case softWhite
+    }
+
+    /// Whether `surface` is dark: white has more contrast with it than the ink.
+    static func isDark(_ surface: RGB) -> Bool {
+        let ink = RGB(PinEdge.inkColor, traits: PintivBranding.lightTraits)
+        return StatusChipContrast.contrast(.white, surface) > StatusChipContrast.contrast(ink, surface)
+    }
+
+    /// The edge for a button in `fill` on `surface`.
+    static func edge(fill: RGB, surface: RGB) -> Edge {
+        let contrast = StatusChipContrast.contrast(fill, surface)
+        if isDark(surface) { return contrast < minimumContrastOnDark ? .softWhite : .none }
+        return contrast < minimumContrast ? .ink : .none
+    }
+
+    /// Whether a button in `fill` on `surface` gets an edge at all.
+    static func needsEdge(fill: RGB, surface: RGB) -> Bool { edge(fill: fill, surface: surface) != .none }
+
+    /// An edge's color (clear for none).
+    static func color(of edge: Edge) -> UIColor {
+        switch edge {
+        case .none: return .clear
+        case .ink: return PinEdge.inkColor
+        case .softWhite: return UIColor.white.withAlphaComponent(whiteEdgeAlpha)
+        }
+    }
+
+    /// The edge color for a button in `fill` on `surface` (either may be dynamic), per appearance.
+    static func color(fill: UIColor, surface: UIColor) -> UIColor {
+        UIColor { traits in color(of: edge(fill: RGB(fill, traits: traits), surface: RGB(surface, traits: traits))) }
+    }
+
+    /// The edge's width for `fill` on `surface` resolved for `traits`: `width`, or 0 without one.
+    static func width(fill: UIColor, surface: UIColor, traits: UITraitCollection) -> CGFloat {
+        needsEdge(fill: RGB(fill, traits: traits), surface: RGB(surface, traits: traits)) ? width : 0
+    }
+
+    /// Gives a UIKit button its edge for `fill` on `surface`, as the button's own layer border (so
+    /// it follows the button's corner exactly), kept in step with the appearance by an invisible
+    /// `AccentEdgeView` inside it (made once, then updated). Call it again with new colors (a fresh
+    /// config). Only for buttons that draw no border of their own while filled.
+    @discardableResult
+    static func attach(to button: UIView, fill: UIColor, surface: UIColor, shown: Bool = true) -> AccentEdgeView {
+        let edge = button.subviews.lazy.compactMap { $0 as? AccentEdgeView }.first ?? {
+            let view = AccentEdgeView(frame: .zero)
+            button.addSubview(view)
+            return view
+        }()
+        edge.set(fill: fill, surface: surface, shown: shown)
+        return edge
+    }
+}
+
+/// Keeps a UIKit button's edge (`AccentButtonEdge`) in step with its appearance: an empty view
+/// inside the button that takes no touches and isn't read by VoiceOver; when the appearance changes
+/// it paints the button's own layer border, so the edge follows the button's corner exactly.
+final class AccentEdgeView: UIView {
+    private(set) var fill: UIColor = .clear
+    private(set) var surface: UIColor = .clear
+    /// False while the button isn't filled with the accent (disabled, say): no edge.
+    private(set) var shown = true
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        accessibilityElementsHidden = true
+        backgroundColor = .clear
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func set(fill: UIColor, surface: UIColor, shown: Bool = true) {
+        self.fill = fill
+        self.surface = surface
+        self.shown = shown
+        applyColors()
+    }
+
+    /// Whether the button shows an edge now (for tests).
+    var showsEdge: Bool { (superview?.layer.borderWidth ?? 0) > 0 }
+
+    private func applyColors() {
+        guard let button = superview else { return }
+        let traits = button.traitCollection
+        button.layer.borderWidth = shown ? AccentButtonEdge.width(fill: fill, surface: surface, traits: traits) : 0
+        button.layer.borderColor = AccentButtonEdge.color(fill: fill, surface: surface).resolvedColor(with: traits).cgColor
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        applyColors()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        applyColors()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyColors()
+    }
+}
+
+/// The avatar visibility rule: an avatar's circle in the accent or its tint (`primary`,
+/// `primaryContainer`) that can't be told from the card it sits on (under 1.2:1 there, which a white
+/// or very pale accent gives, or a near-black one on a black card) takes the neutral surface color
+/// (`surfaceContainer`) instead, so the circle still shows; only where the neutral color stands out
+/// more than the accent's own (pintiv's own pale tint keeps itself). Decided in each appearance on
+/// its own.
+enum AvatarCircle {
+    typealias RGB = StatusChipContrast.RGB
+    /// The least contrast with the card at which the circle still shows.
+    static let minimumContrast: CGFloat = 1.2
+
+    /// Whether a circle in `color` vanishes on `card`: strictly under 1.2:1.
+    static func vanishes(_ color: RGB, on card: RGB) -> Bool {
+        StatusChipContrast.contrast(color, card) < minimumContrast
+    }
+
+    /// The circle for `color` on `card`: `color`, or `neutral` where `color` vanishes and `neutral`
+    /// has more contrast with the card.
+    static func fill(_ color: RGB, on card: RGB, neutral: RGB) -> RGB {
+        guard vanishes(color, on: card),
+              StatusChipContrast.contrast(neutral, card) > StatusChipContrast.contrast(color, card) else { return color }
+        return neutral
+    }
+
+    /// The circle's fill for an avatar in `color` (the accent or its tint) on `card`, in `theme`
+    /// (dynamic colors, resolved per appearance).
+    static func fill(_ color: UIColor, on card: UIColor, theme: PintivTheme) -> UIColor {
+        let neutral = theme.surfaceContainer
+        return UIColor { traits in
+            let own = RGB(color, traits: traits)
+            let chosen = fill(own, on: RGB(card, traits: traits), neutral: RGB(neutral, traits: traits))
+            return chosen == own ? color.resolvedColor(with: traits) : neutral.resolvedColor(with: traits)
+        }
+    }
+}
+
 extension UIWindow {
     /// pintiv's own windows take the branding's style (`.unspecified` follows the app, as
     /// before) and its accent as their tint (system alerts, menus and text cursors in them). The

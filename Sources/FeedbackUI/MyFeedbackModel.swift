@@ -172,7 +172,7 @@ final class MyFeedbackModel: ObservableObject {
     var archivedKeptDays: Int? {
         for item in archivedItems {
             guard let archivedAt = item.archivedAt, let until = item.listUntil else { continue }
-            let days = Int((until.timeIntervalSince(archivedAt) / 86_400).rounded())
+            let days = PintivNumber.int(until.timeIntervalSince(archivedAt) / 86_400, rounding: .toNearestOrAwayFromZero)
             if days > 0 { return min(days, 3650) }
         }
         return nil

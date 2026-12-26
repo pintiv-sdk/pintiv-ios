@@ -60,6 +60,10 @@ package struct OutboxItem: Sendable, Equatable {
     /// sight, not counted for the "saved reports sent" pill (its events still go). Nil: told it
     /// was saved.
     package var quiet: Bool? = nil
+    /// Why it waits (`OutboxWait`'s raw value), when its wait can end early: no answer at all
+    /// (the network coming back ends it) or a refused identity token or session (a new token or
+    /// sign-in ends it). Nil: a server that couldn't take it, or no wait.
+    package var waitReason: String? = nil
 
     /// The version this SDK writes. 1: 0.4.0 and before (no `version` field). 2: `version`,
     /// `failures` and `notBefore`.
@@ -89,7 +93,8 @@ extension OutboxItem {
                   imageBytes: json.optionalIntArray("imageBytes"), customerHash: json.optionalString("customerHash"),
                   version: json.optionalInt("version"), failures: json.optionalInt("failures"),
                   notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"),
-                  keyRefusals: json.optionalInt("keyRefusals"), quiet: json.optionalBool("quiet"))
+                  keyRefusals: json.optionalInt("keyRefusals"), quiet: json.optionalBool("quiet"),
+                  waitReason: json.optionalString("waitReason"))
         if json.failed { return nil }
     }
 
@@ -110,8 +115,19 @@ extension OutboxItem {
         if let pending { object["pending"] = pending }
         if let keyRefusals { object["keyRefusals"] = keyRefusals }
         if let quiet { object["quiet"] = quiet }
+        if let waitReason { object["waitReason"] = waitReason }
         return try StoredJSONWriter.data(object)
     }
+}
+
+/// What a saved report's wait is for, when something outside the timer can end it early.
+package enum OutboxWait: String, Sendable, CaseIterable {
+    /// No answer at all (offline, a timeout, DNS, TLS, Low Data Mode): the network coming back
+    /// (or leaving Low Data Mode) ends the wait.
+    case network
+    /// The identity token or the pintiv session was refused (`401`): a new token or a sign-in
+    /// ends the wait.
+    case auth
 }
 
 /// How a send from the composer ended.
@@ -389,10 +405,11 @@ package final class OutboxStore: @unchecked Sendable {
 
     /// Records a failed resend of `id` on disk (its `failures` and `notBefore`), so the backoff
     /// holds across launches. Nothing when it's gone or can't be read.
-    package func recordFailure(id: String, failures: Int, notBefore: Date) {
+    package func recordFailure(id: String, failures: Int, notBefore: Date, waitReason: String? = nil) {
         update(id: id) {
             $0.failures = failures
             $0.notBefore = notBefore
+            $0.waitReason = waitReason
         }
     }
 

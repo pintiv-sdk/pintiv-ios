@@ -104,7 +104,13 @@ public enum Pintiv {
                                          usageAnalytics: Bool?, diagnostics: Bool?) {
         let key = PintivLimits.clampedKey(projectKey)
         ProjectKeyCheck.warnIfSandboxKeyInRelease(key)
-        let (switched, _): (Bool, Bool) = configureLock.pintivLocked {
+        // Another project or host: a comment still in its Undo seconds (its person was told
+        // "Sent") is read with its sender now, before the key changes, and kept for them below.
+        // Read outside the lock (it may read the install ID from the app's defaults).
+        let earlier = PintivStore.shared.snapshot
+        let held = earlier.projectKey != nil && (earlier.projectKey != key || earlier.apiHost != apiHost)
+            ? NetworkBridge.loadedNetwork?.heldForSender() : nil
+        let (switched, hadProject): (Bool, Bool) = configureLock.pintivLocked {
             // Another project or host: the usage events waiting were the old one's, and go before
             // the new key is stored (a send then never carries them with it).
             let before = PintivStore.shared.snapshot
@@ -129,20 +135,35 @@ public enum Pintiv {
             // reports or usage counts on after the app's opt-out.
             PintivFailSafe.setDiagnostics(diagnosticsOn)
             UsageAnalytics.settingsChanged()
-            // "Where people get stuck": off (its unsent counts dropped) when usage counts are, or
-            // for another project or API; otherwise nothing until the saved reports' look.
-            let stuckProjectChanged = switched && before.projectKey != nil
-            PintivFailSafe.onMain(.other) {
-                if stuckProjectChanged {
-                    StuckSignalsCoordinator.shared.projectChanged()
-                    // The unsent comment was the old project's: never offered after a switch.
-                    // Its file is deleted off the main thread.
-                    NetworkBridge.network.discardDraft()
-                    FeedbackSession.shared.forgetKeptDraft()
-                }
-                StuckSignalsCoordinator.shared.settingsChanged()
+            return (switched, before.projectKey != nil)
+        }
+        let stuckProjectChanged = switched && hadProject
+        // "Where people get stuck": off (its unsent counts dropped) when usage counts are, or
+        // for another project or API; otherwise nothing until the saved reports' look. After the
+        // lock: on the main thread this runs at once, and no pintiv lock is held while the
+        // session's code (and anything of the app's it reaches) runs.
+        PintivFailSafe.onMain(.other) {
+            if stuckProjectChanged {
+                StuckSignalsCoordinator.shared.projectChanged()
+                // The unsent comment was the old project's: never offered after a switch.
+                // Its file is deleted off the main thread.
+                NetworkBridge.network.discardDraft()
+                FeedbackSession.shared.forgetKeptDraft()
             }
-            return (switched, diagnosticsOn)
+            StuckSignalsCoordinator.shared.settingsChanged()
+        }
+        if switched, hadProject {
+            // Kept in the outbox under the project and person it was written for, then feedback
+            // closes (as on reset): no comment field stays open with nowhere to save it.
+            if let held { NetworkBridge.loadedNetwork?.keepHeldForSender(held) }
+            PintivFailSafe.onMain(.start) {
+                // My feedback's list of the old project is emptied first (tearing down alone would
+                // only close it).
+                EntryCoordinator.shared.dropMyFeedbackIfProjectChanged()
+                EntryCoordinator.shared.tearDown()
+                FeedbackSession.shared.close(.dropped)
+                FeedbackSession.shared.forgetKeptDraft()
+            }
         }
         // Another project or host: the old one's thumbnails go, even with My feedback closed.
         if switched { PintivFailSafe.onMain(.start) { MyFeedbackThumbnails.shared.clear(); MyFeedbackThumbnails.pinImages.clear() } }
@@ -192,6 +213,13 @@ public enum Pintiv {
 
     /// Whether feedback can open. When false, `open()` does nothing and the floating button is
     /// hidden. Defaults to true.
+    ///
+    /// Kept in memory only: it is true again at every launch. An app that keeps a consent choice
+    /// sets it before `configure` at each launch. Turned off, feedback that is open closes (a
+    /// comment being written stays on the device, unsent, offered back the next time feedback
+    /// opens), a tip of the intro tour on show goes, and nothing is uploaded: no feedback (saved
+    /// feedback included), replies, edits, reactions, upvotes, similar-feedback lookups, usage
+    /// counts or pintiv's own error reports. Safe from any thread.
     public static var isEnabled: Bool {
         get { PintivFailSafe.value(.start, fallback: false) { PintivStore.shared.read(\.isEnabled) } }
         set { PintivFailSafe.run(.start) { setEnabled(newValue) } }
@@ -213,14 +241,23 @@ public enum Pintiv {
         }
         // Off: the usage events waiting are dropped, and none are queued until it's on again.
         UsageAnalytics.settingsChanged()
+        BuildReviewRecorder.enabledChanged(newValue) // Off: App Review's waiting images are deleted.
         // Off: "Where people get stuck" stops and drops its unsent counts (on again: from the next look).
         PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.settingsChanged() }
+        let turnedOn = newValue && !wasOn
         PintivFailSafe.onMain(.start) {
             // Turned off: the chooser, its Safari view or its pin go too, and App Review stops
-            // (it starts again only with a later config).
+            // (it starts again only with a later config). Feedback that is open closes, its
+            // comment (or one still in its Undo seconds) kept on the device, unsent, and a tip of
+            // the intro tour on show goes.
             if !newValue {
                 EntryCoordinator.shared.tearDown()
                 BuildReviewRecorder.shared.stop()
+                FeedbackSession.shared.close(.turnedOff)
+                TourCoordinator.shared.turnedOff()
+            } else if turnedOn {
+                // On again: a tip that is due may show.
+                TourCoordinator.shared.evaluate()
             }
             // Off: no screenshot banner or shake either (the banner goes).
             FeedbackTriggers.shared.refresh()
@@ -637,7 +674,24 @@ public enum Pintiv {
     /// Kept in memory only; a value that isn't a JWT is ignored.
     public static func identify(token: String?) {
         PintivFailSafe.run(.identity) {
-            guard NetworkBridge.network.identify(token: token) else { return }
+            let change = NetworkBridge.network.identifyChange(token: token)
+            guard change.changed else {
+                // The same person with a new token: saved reports whose token was refused may go.
+                if NetworkBridge.network.hasLiftedWaits {
+                    PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.flushIfWaiting() }
+                }
+                return
+            }
+            // Another person, or none: feedback open for the one before closes (a comment of theirs
+            // in its Undo seconds was kept for them above), as on reset. No comment field stays
+            // open with nowhere to save it.
+            if change.leftPerson {
+                PintivFailSafe.onMain(.identity) {
+                    EntryCoordinator.shared.tearDown()
+                    FeedbackSession.shared.close(.dropped)
+                    FeedbackSession.shared.forgetKeptDraft()
+                }
+            }
             // Another person (or none): an open composer stops showing the last one's updates.
             PintivFailSafe.onMain(.identity) {
                 NotificationCenter.default.post(name: ComposerModel.identityChanged, object: nil)
@@ -674,8 +728,21 @@ public enum Pintiv {
     /// it at every launch keeps its install ID. The first call on an install, or after upgrading, always forgets
     /// everything.
     public static func reset() {
+        // A reset called again from inside one on the same thread (the app's settings observer,
+        // run by a setting the reset writes) does nothing: the reset under way forgets it all, and
+        // the observer can't make it start over and over on the same stack.
+        let thread = Thread.current.threadDictionary
+        guard thread[resettingKey] == nil else {
+            PintivUILog.debug("reset: called again during a reset; the one under way covers it")
+            return
+        }
+        thread[resettingKey] = true
+        defer { thread.removeObject(forKey: resettingKey) }
         PintivFailSafe.run(.identity) { resetGuarded() }
     }
+
+    /// Set on a thread while `reset()` runs on it.
+    private static let resettingKey = "dev.pintiv.resetting"
 
     /// Whether `reset()` has anything to forget (see `reset()`).
     static var resetHasSomethingToForget: Bool {
@@ -801,7 +868,7 @@ enum NetworkBridge {
         let network = PintivNetwork.shared
         network.setProjectKeyProvider { PintivStore.shared.read(\.projectKey) }
         network.setBuildKindProvider { currentBuildKind }
-        network.setEventSink(eventSink)
+        network.setEventSink(withReason: eventSink)
         network.setOutboxEventSink(OutboxEvents.sink)
         // Saved reports upload only while the app has pintiv on (`isEnabled`).
         network.setUploadsAllowedProvider { PintivStore.shared.read(\.isEnabled) }
@@ -818,20 +885,36 @@ enum NetworkBridge {
 
     private static let loadState = LoadState()
 
+    /// The network when it has been made; nil before (nothing is made for asking).
+    static var loadedNetwork: PintivNetwork? {
+        loadState.pintivLocked { loadState.isLoaded ? network : nil }
+    }
+
     /// The network's current base when the network has been made; nil before (nothing is made).
     static var loadedBase: APIBase? {
         loadState.pintivLocked { loadState.isLoaded ? network.currentBase : nil }
     }
 
     /// The network's events: to the app's handler, on the main thread.
-    static let eventSink: @Sendable (NetworkEvent) -> Void = { event in
+    static let eventSink: @Sendable (NetworkEvent, SubmitFailureReason?) -> Void = { event, reason in
         PintivMain.run {
-            if let mapped = PintivEvent(event) { PintivStore.shared.emit(mapped) }
+            if let mapped = PintivEvent(event) { PintivStore.shared.emit(mapped, properties: properties(reason)) }
+        }
+        // A new pintiv session: saved reports whose session was refused may go now (once the
+        // launch gate is open).
+        if event == .signInCompleted {
+            PintivFailSafe.onMain(.outbox) { OutboxCoordinator.shared.flushIfWaiting() }
         }
     }
 
-    /// `X-Pintiv-Build`, by the rule that decides who's a tester (`PinsGate`): a Debug build, a
-    /// TestFlight install, or the staging host (internal), in that order; otherwise `store`.
+    /// `submitFailed`'s `reason`, as the app's handlers get it (none for the other events).
+    static func properties(_ reason: SubmitFailureReason?) -> PintivEventProperties {
+        reason.map { PintivEventProperties(reason: $0.rawValue) } ?? .none
+    }
+
+    /// `X-Pintiv-Build`, by the rule that decides who's a tester (`PinsGate`, `BuildFacts`): a Debug
+    /// build, a TestFlight install (sandbox receipt, no provisioning profile), or the staging host in
+    /// one of those (internal), in that order; otherwise `store` (App Store, ad hoc, enterprise).
     /// Reads constants and one setting, so it is cheap on any thread.
     static var currentBuildKind: BuildKind {
         buildKind(PinsGate.currentEnvironment)
@@ -890,7 +973,10 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case cancelled
     /// A submission reached pintiv (the server answered with success).
     case submitted
-    /// A submission failed after its retries, or was refused.
+    /// A submission failed after its retries, or was refused (property: `reason`: `unauthorized`,
+    /// `refused`, `tooLarge`, `unsupported`, `disabled`, `network` or `server`). A comment kept on
+    /// the device to send later (no connection, the server busy, an identity token refused) isn't
+    /// a failure.
     case submitFailed
     /// A submission is being tried again (once per retry).
     case retried
@@ -1206,7 +1292,10 @@ public struct PintivEventProperties: Sendable, Equatable {
     /// the screen wasn't saved (`lowData`, `excludedScreen`, `captureFailed`, `screenChanged`,
     /// `limit` or `refused`). `webViewCoveredWhole`: why the web view was covered whole
     /// (`timeout`, `script_error`, `js_off`, `loading`, `zoom`, `frame`, `closed_root` or
-    /// `no_root_watch`).
+    /// `no_root_watch`). `submitFailed`: why the submission failed (`unauthorized`: the project
+    /// key, identity token or sign-in session was refused; `refused`; `tooLarge`; `unsupported`;
+    /// `disabled`: feedback is off, by the project or by the app; `network` or `server`: it
+    /// couldn't go and couldn't be kept on the device).
     public let reason: String?
     /// `commentSent`: the comment's length in characters as a bucket (`1-19`, `20-49`, `50-99`,
     /// `100-199` or `200+`), never the text.

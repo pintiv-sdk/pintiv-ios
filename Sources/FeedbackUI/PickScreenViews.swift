@@ -59,6 +59,15 @@ final class PickScreenViewController: FloatingButtonViewController {
         return showsHint ? hint : nil
     }
 
+    /// The pin's look (the floating button's), and a fresh config's Branding on the hint and the
+    /// after-send tip beside it too.
+    override func apply(theme: PintivTheme, animated: Bool = false) {
+        super.apply(theme: theme, animated: animated)
+        guard isViewLoaded else { return }
+        hint.configure(theme: theme)
+        tourTip?.apply(theme: theme)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.maximumContentSizeCategory = .accessibilityExtraLarge

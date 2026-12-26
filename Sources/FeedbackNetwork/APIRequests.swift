@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.9.0"
+    package static let version = "0.9.1"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -103,6 +103,64 @@ package enum BuildKind: String, Sendable, Equatable, CaseIterable {
         if isTestFlight { return .testflight }
         if isInternalBuild { return .internal }
         return .store
+    }
+
+    /// The kind from the install's raw facts (see `BuildFacts`). A pure function, tested for every
+    /// combination.
+    package static func detect(_ facts: BuildFacts) -> BuildKind {
+        detect(isDebugBuild: facts.isDebugBuild, isTestFlight: facts.isTestFlight,
+               isInternalBuild: facts.isInternalBuild)
+    }
+}
+
+/// What the SDK can learn about the install, and the rule that decides which installs are tester
+/// builds. Only a Debug build or a TestFlight install counts:
+///
+/// - TestFlight: the App Store receipt is the sandbox one AND the app has no embedded provisioning
+///   profile. Ad hoc, enterprise and development installs carry a profile (and can carry the
+///   sandbox receipt's name too), so they are not TestFlight.
+/// - The staging host counts as internal only in a Debug build or a TestFlight install, so an App
+///   Store, ad hoc or enterprise install configured with the staging host is still a store build.
+/// - Everything else (App Store, ad hoc, enterprise, a Release build run from Xcode) is a store build.
+package struct BuildFacts: Equatable, Sendable {
+    /// The App Store receipt's file name for the sandbox (TestFlight and some other installs).
+    package static let sandboxReceiptName = "sandboxReceipt"
+    /// The App Store receipt's file name for an App Store install.
+    package static let storeReceiptName = "receipt"
+
+    /// The SDK compiled with `DEBUG`.
+    package var isDebugBuild: Bool
+    /// The last path component of the App Store receipt's URL (nil when there is none). The file
+    /// itself is never read.
+    package var receiptName: String?
+    /// Whether the app bundle holds `embedded.mobileprovision`.
+    package var hasProvisioningProfile: Bool
+    /// Whether the app configured pintiv's staging host.
+    package var isStagingHost: Bool
+
+    package init(isDebugBuild: Bool, receiptName: String?, hasProvisioningProfile: Bool, isStagingHost: Bool) {
+        self.isDebugBuild = isDebugBuild
+        self.receiptName = receiptName
+        self.hasProvisioningProfile = hasProvisioningProfile
+        self.isStagingHost = isStagingHost
+    }
+
+    /// A TestFlight install: the sandbox receipt and no provisioning profile.
+    package var isTestFlight: Bool {
+        receiptName == Self.sandboxReceiptName && !hasProvisioningProfile
+    }
+
+    /// The staging host, in a build that may count as internal (Debug or TestFlight).
+    package var isInternalBuild: Bool {
+        isStagingHost && (isDebugBuild || isTestFlight)
+    }
+
+    /// The warning a debug log shows when an App Store receipt meets the staging host (a staging
+    /// build promoted to the App Store): such an install is a store build. Nil otherwise.
+    package var stagingOnStoreWarning: String? {
+        guard isStagingHost, receiptName == Self.storeReceiptName, !hasProvisioningProfile else { return nil }
+        return "pintiv: this App Store install is configured with apiHost: .staging. It counts as an App Store "
+            + "build (no tester features, no App Review). Configure App Store builds with .production."
     }
 }
 

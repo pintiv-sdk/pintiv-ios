@@ -77,7 +77,7 @@ final class MyFeedbackThumbnails: ObservableObject {
 
     /// A just-sent pin's image (`InstantPins.localImageURL`), already drawn: kept as any loaded one.
     func put(_ image: UIImage, for url: URL) {
-        cache.setObject(image, forKey: url as NSURL, cost: max(1, Int(image.size.width * image.size.height * 4)))
+        cache.setObject(image, forKey: url as NSURL, cost: max(1, PintivNumber.int(image.size.width * image.size.height * 4)))
         version &+= 1
     }
 
@@ -100,7 +100,7 @@ final class MyFeedbackThumbnails: ObservableObject {
         guard started == generation else { return }
         inFlight.remove(url)
         if let image = loaded {
-            let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+            let cost = PintivNumber.int(image.size.width * image.scale * image.size.height * image.scale * 4)
             cache.setObject(image, forKey: url as NSURL, cost: max(1, cost))
             version &+= 1
         } else {

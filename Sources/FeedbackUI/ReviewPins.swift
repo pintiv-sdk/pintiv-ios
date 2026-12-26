@@ -567,8 +567,10 @@ final class ReviewPinEntryView: UIView {
     init(initials: String, name: String, isTeam: Bool, age: String?, text: String, avatarFontSize: CGFloat,
          theme: PintivTheme) {
         super.init(frame: .zero)
-        avatar.backgroundColor = theme.primary
+        // The accent, or the neutral surface color where it can't be told from the card (`AvatarCircle`).
+        avatar.backgroundColor = AvatarCircle.fill(theme.primary, on: theme.surface, theme: theme)
         avatar.isAccessibilityElement = false
+        avatar.accessibilityIdentifier = "pintiv.reviewThread.avatar"
         addSubview(avatar)
         initialsLabel.text = initials
         initialsLabel.font = .systemFont(ofSize: avatarFontSize, weight: .semibold)
@@ -1193,6 +1195,9 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         sendButton.accessibilityTraits = enabled ? .button : [.button, .notEnabled]
         sendButton.backgroundColor = enabled || sending ? theme.primary : ReviewPinsColors.sendDisabled
         sendButton.tintColor = enabled ? theme.onPrimary : .white
+        // The accent on the field: the ink edge where it has under 3:1 there.
+        AccentButtonEdge.attach(to: sendButton, fill: theme.primary, surface: theme.surfaceContainer,
+                                shown: enabled || sending)
         sendButton.imageView?.alpha = sending ? 0 : 1
         if sending { spinner.startAnimating() } else { spinner.stopAnimating() }
         sendButton.accessibilityLabel = sending ? PinsStrings.sendingReply : PinsStrings.sendReply

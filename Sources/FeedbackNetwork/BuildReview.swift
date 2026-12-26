@@ -309,6 +309,9 @@ extension PintivNetwork {
         guard let request = APIRequests.buildReviewScreen(credentials, ref: ref, screenKey: screenKey, image: image) else {
             return .failure(.failed)
         }
+        // Not while the app has pintiv off (`isEnabled`), checked right before it goes: kept, as
+        // offline (what waits on the device is the recorder's to keep or delete).
+        guard uploadsAllowedNow else { return .failure(.offline) }
         switch await transport.send(request) {
         case .failure(let failure):
             // Cancelled or offline: kept for later, never dropped.
@@ -325,6 +328,9 @@ extension PintivNetwork {
         guard let request = APIRequests.buildReviewTaps(credentials, ref: ref, fromScreenKey: fromScreenKey, taps: taps) else {
             return .failure(.failed)
         }
+        // Not while the app has pintiv off (`isEnabled`), checked right before it goes: kept, as
+        // offline (what waits on the device is the recorder's to keep or delete).
+        guard uploadsAllowedNow else { return .failure(.offline) }
         switch await transport.send(request) {
         case .failure(let failure):
             // Cancelled or offline: kept for later, never dropped.
@@ -355,7 +361,9 @@ extension PintivNetwork {
 /// build and key, in a folder of their own (`Application Support/pintiv/build-review/`, never
 /// backed up), sent again the next time the build saves screens in a launch. Bounded: at most
 /// `maxItems` screens and `maxBytes` in all (the oldest dropped first), each kept `maxAge` at
-/// most. Only ever masked images: the capture paints its masks before any image exists.
+/// most: the ones past it go whenever the outbox is read, which the launch check that deletes old
+/// kept drafts also does in every build, App Review recording or not. Only ever masked images: the
+/// capture paints its masks before any image exists.
 package final class BuildReviewOutbox: @unchecked Sendable {
     package struct Item: Sendable, Equatable {
         package var id: String
@@ -437,7 +445,8 @@ package final class BuildReviewOutbox: @unchecked Sendable {
         lock.pintivLocked { removeLocked(id) }
     }
 
-    /// Everything goes (`Pintiv.reset()`, `isEnabled` turned off).
+    /// Everything goes. The UI layer calls it on `Pintiv.reset()`, when `isEnabled` is set to false,
+    /// and at the launch check in an App Store build or with pintiv off.
     package func removeAll() {
         lock.pintivLocked {
             try? fileManager.removeItem(at: directory)

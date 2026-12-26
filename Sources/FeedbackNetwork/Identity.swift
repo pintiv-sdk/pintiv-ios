@@ -596,18 +596,28 @@ package final class InstallIDStore: @unchecked Sendable {
     /// The install ID for `base`, made and kept on first use.
     package func installId(for base: APIBase) -> String {
         let key = InstallIDStore.defaultsKey(for: base)
-        lock.lock()
-        defer { lock.unlock() }
-        if let id = cached[key] { return id }
-        let forgotten = keepOnly.map { $0 != key } ?? false
-        if !forgotten, let stored = defaults.string(forKey: key), InstallIDStore.isValid(stored) {
-            cached[key] = stored
-            return stored
+        let (id, made): (String, Bool) = lock.pintivLocked {
+            if let id = cached[key] { return (id, false) }
+            let forgotten = keepOnly.map { $0 != key } ?? false
+            if !forgotten, let stored = defaults.string(forKey: key), InstallIDStore.isValid(stored) {
+                cached[key] = stored
+                return (stored, false)
+            }
+            let made = InstallIDStore.makeID()
+            cached[key] = made
+            return (made, true)
         }
-        let made = InstallIDStore.makeID()
-        defaults.set(made, forKey: key)
-        cached[key] = made
-        return made
+        // Stored with no lock held: the defaults' change notifications run the app's code.
+        if made { store(key: key) }
+        return id
+    }
+
+    /// Writes the memory copy of `key`'s ID to the defaults, no lock held (nothing when memory
+    /// has none: a forgotten host's stored ID goes in `removeForgottenHosts()`).
+    private func store(key: String) {
+        PintivSettingsWrite.settle({ lock.pintivLocked { cached[key] } }, write: { id in
+            if let id { defaults.set(id, forKey: key) }
+        })
     }
 
     /// A new random install ID (a lowercase UUID).
@@ -644,15 +654,26 @@ package final class InstallIDStore: @unchecked Sendable {
     /// IDs don't change.
     @discardableResult
     package func rotate(for base: APIBase) -> String? {
-        let key = InstallIDStore.defaultsKey(for: base)
-        lock.lock()
-        defer { lock.unlock() }
-        let stored = defaults.string(forKey: key).flatMap { InstallIDStore.isValid($0) ? $0 : nil }
-        let made = InstallIDStore.makeID()
-        defaults.set(made, forKey: key)
-        let previous = cached[key] ?? stored
-        cached[key] = made
+        let previous = rotateInMemory(for: base)
+        storeRotated(for: base)
         return previous
+    }
+
+    /// `rotate(for:)`'s memory part (callable under other locks): from now on `installId(for:)`
+    /// returns the new ID. `storeRotated(for:)` then keeps it, once no lock is held.
+    package func rotateInMemory(for base: APIBase) -> String? {
+        let key = InstallIDStore.defaultsKey(for: base)
+        return lock.pintivLocked {
+            let stored = defaults.string(forKey: key).flatMap { InstallIDStore.isValid($0) ? $0 : nil }
+            let previous = cached[key] ?? stored
+            cached[key] = InstallIDStore.makeID()
+            return previous
+        }
+    }
+
+    /// Keeps `base`'s current ID in the defaults (after `rotateInMemory(for:)`), no lock held.
+    package func storeRotated(for base: APIBase) {
+        store(key: InstallIDStore.defaultsKey(for: base))
     }
 }
 

@@ -326,6 +326,12 @@ package final class ConfigStore: @unchecked Sendable {
     private let lock = NSLock()
     private var entry: Entry?
     private var inFlight: (key: String, id: UUID, task: Task<RemoteConfig?, Never>)?
+    /// Whether a request for the person may start now (the network's `isEnabled` check).
+    private var mayFetchForPerson: @Sendable () -> Bool = { true }
+
+    package func setMayFetchForPerson(_ check: @escaping @Sendable () -> Bool) {
+        lock.pintivLocked { mayFetchForPerson = check }
+    }
     /// The fetch running when the person's updates were forgotten: its answer comes in without them.
     private var forgetsAppUpdatesOfRunning: UUID?
     /// When the requests went out, the last hour's (at most `maxFetchesPerHour`), oldest first.
@@ -340,14 +346,18 @@ package final class ConfigStore: @unchecked Sendable {
     private let onFetched: (@Sendable (RemoteConfig, String) -> Void)?
     /// Numbers each stored answer (guarded by `lock`).
     private var storedCount = 0
-    /// Held while `onFetched` runs, so answers are delivered one at a time, in order; never taken
-    /// under `lock`. Guards `deliveredCount`.
+    /// Guards `deliveredCount`, `delivering` and `pendingDelivery`, so answers are delivered one at
+    /// a time, in order (never held while `onFetched` runs); never taken under `lock`.
     private let deliveryLock = NSLock()
     private var deliveredCount = 0
+    /// Whether a caller is running `onFetched` now.
+    private var delivering = false
+    /// The newest answer that came in while another was being delivered (older ones are skipped).
+    private var pendingDelivery: (config: RemoteConfig, scope: String)?
 
     package init(clock: PintivClock,
                  timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
-                     try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                     try await Task.sleep(nanoseconds: PintivNumber.nanoseconds(seconds))
                  },
                  onFetched: (@Sendable (RemoteConfig, String) -> Void)? = nil) {
         self.clock = clock
@@ -409,18 +419,23 @@ package final class ConfigStore: @unchecked Sendable {
     /// is waited for first, then one of their own, within the hourly bound); nil rather than
     /// another person's copy.
     @_optimize(size)
+    /// `mayFetchForPerson` is asked right before each request it would start (after each wait):
+    /// false (the app turned pintiv off meanwhile) starts none.
     private func loadForPerson(_ credentials: RequestCredentials, transport: HTTPTransporting) async -> RemoteConfig? {
+        let mayContinue = lock.pintivLocked { mayFetchForPerson }
         let scope = credentials.scope
         let me = Self.person(credentials)
         let mine = { [self] in lock.pintivLocked { entry?.scope == scope && entry?.person == me } }
         if mine() {
             if let kept = cached(scope: scope), kept.isFresh { return kept.config }
+            guard mayContinue() else { return current(scope: scope) }
             if let task = refresh(credentials: credentials, transport: transport, kind: .other) { _ = await task.value }
             if mine() { return current(scope: scope) }
         }
         var fetched = false
         for _ in 0..<2 {
             if fetched, mine() { return current(scope: scope) }
+            guard mayContinue() else { break }
             guard let task = refresh(credentials: credentials, transport: transport, kind: .person) else { break }
             _ = await task.value
             fetched = true
@@ -523,12 +538,29 @@ package final class ConfigStore: @unchecked Sendable {
     }
 
     /// Gives `onFetched` the answer stored as `number`, unless a newer one was given already.
+    /// `onFetched` runs with no lock held (it writes the app's defaults, whose change notifications
+    /// run the app's code): one caller at a time delivers, and gives it each newer answer that came
+    /// in meanwhile, in order, before it stops.
     private func deliver(_ config: RemoteConfig, scope: String, number: Int) {
-        deliveryLock.lock()
-        defer { deliveryLock.unlock() }
-        guard number > deliveredCount else { return }
-        deliveredCount = number
-        onFetched?(config, scope)
+        var next: (config: RemoteConfig, scope: String)? = deliveryLock.pintivLocked {
+            guard number > deliveredCount else { return nil }
+            deliveredCount = number
+            guard !delivering else {
+                pendingDelivery = (config, scope)
+                return nil
+            }
+            delivering = true
+            return (config, scope)
+        }
+        while let current = next {
+            onFetched?(current.config, current.scope)
+            next = deliveryLock.pintivLocked {
+                let pending = pendingDelivery
+                pendingDelivery = nil
+                if pending == nil { delivering = false }
+                return pending
+            }
+        }
     }
 
     /// The request, or `.network` once `requestTimeout` has passed (the request is cancelled then).

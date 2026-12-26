@@ -1,4 +1,5 @@
 import CoreGraphics
+import FeedbackNetwork
 import Foundation
 
 /// The words pintiv's UI shows and reads out, as the approved frames have them. English only for
@@ -196,8 +197,9 @@ enum PintivStrings {
 
     /// "Pin at 42% across, 17% down."
     static func pinValue(_ position: CGPoint) -> String {
-        let x = Int((position.x * 100).rounded())
-        let y = Int((position.y * 100).rounded())
+        // A position not worked out yet (NaN) reads as 0, never a crash.
+        let x = PintivNumber.int(position.x * 100, rounding: .toNearestOrAwayFromZero)
+        let y = PintivNumber.int(position.y * 100, rounding: .toNearestOrAwayFromZero)
         return "\(x)% across, \(y)% down"
     }
 }

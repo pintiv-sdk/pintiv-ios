@@ -192,7 +192,8 @@ extension APIRequests {
 /// - **Never retried, never stored:** one attempt; offline, refused or failed, it is dropped.
 ///   Nothing is written to disk.
 /// - **Off:** `setEnabled(false)` (the app's `diagnostics: false`) drops what waits and takes
-///   nothing more. Without a project key (before `configure`), a report is dropped.
+///   nothing more. Without a project key (before `configure`), a report is dropped. While the app
+///   has pintiv turned off (`allowed` false, read right before each send), nothing goes either.
 /// - **Where it goes:** the project key and the API base are read when the error is recorded and
 ///   kept with it, so a report never goes to a project or host the app switched to afterwards.
 ///
@@ -216,6 +217,9 @@ package final class DiagnosticsReporter: @unchecked Sendable {
     private let transport: @Sendable () -> HTTPTransporting?
     private let target: Target
     private let schedule: Scheduler
+    /// Whether the app lets pintiv upload now (`Pintiv.isEnabled`), read right before a report
+    /// goes (never under this class's lock): false drops it.
+    private let allowed: @Sendable () -> Bool
 
     private struct Entry {
         var report: DiagnosticsReport
@@ -233,10 +237,12 @@ package final class DiagnosticsReporter: @unchecked Sendable {
 
     /// - Parameter transport: read when a report is sent (so nothing is made until then).
     package init(transport: @escaping @Sendable () -> HTTPTransporting?, target: @escaping Target,
-                 schedule: @escaping Scheduler = DiagnosticsReporter.liveScheduler) {
+                 schedule: @escaping Scheduler = DiagnosticsReporter.liveScheduler,
+                 allowed: @escaping @Sendable () -> Bool = { true }) {
         self.transport = transport
         self.target = target
         self.schedule = schedule
+        self.allowed = allowed
     }
 
     /// On (the default) or off. Off drops what waits and takes nothing until on again.
@@ -285,6 +291,11 @@ package final class DiagnosticsReporter: @unchecked Sendable {
 
     /// Sends the waiting report for `key`, once; dropped on any failure.
     package func send(_ key: String, generation started: Int) async {
+        // Turned off by the app since it was recorded: dropped, never sent.
+        guard allowed() else {
+            PintivNetLog.debug("diagnostics: report dropped (pintiv is off)")
+            return
+        }
         let entry: Entry? = lock.pintivLocked {
             guard enabled, generation == started, var entry = entries[key], !entry.sent else { return nil }
             entry.sent = true
@@ -297,6 +308,11 @@ package final class DiagnosticsReporter: @unchecked Sendable {
             return
         }
         let request = APIRequests.sdkDiagnostics(projectKey: entry.projectKey, base: entry.base, body: body)
+        // The last check before it goes.
+        guard allowed() else {
+            PintivNetLog.debug("diagnostics: report dropped (pintiv is off)")
+            return
+        }
         switch await transport.send(request) {
         case .success(let response) where response.isSuccess:
             PintivNetLog.debug("diagnostics: report sent")

@@ -3,6 +3,101 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.9.1] - 2026-12-25
+
+The fixes from an outside review of the SDK, and buttons that stay visible with any brand color.
+Turning pintiv off stops feedback that is already open and every upload, a comment refused after
+feedback closed says so on screen, and a rare freeze and a busy retry loop are gone. New on the
+device: a saved report may keep why it waits (`waitReason`, in its file in
+`Application Support/pintiv/outbox`). No new public API (`submitFailed` now sets the existing
+`PintivEventProperties.reason`), no new permission, Info.plist key or background mode, and no change
+to the data types the privacy manifest declares; still iOS 15.1 or later.
+
+**Off means off:**
+
+- Turning pintiv off (`Pintiv.isEnabled = false`) now closes feedback that is already open and any
+  intro tour tip on screen. A comment being written, or one still in its Undo seconds, stays on the
+  device unsent and is offered back the next time feedback opens.
+- With pintiv off, nothing is uploaded, checked right before each request goes: feedback and saved
+  feedback (retries included), replies, edits, reactions, upvotes, similar-feedback lookups, App
+  Review, sign-in, "Is this fixed for you?" (its settings and saved answers) and pintiv's own error
+  reports.
+- App Review images waiting on the device are deleted when pintiv is turned off, in an App Store
+  build, and after 7 days even if App Review never runs again.
+- Docs: `isEnabled` is kept in memory and is true again at every launch: set it before `configure`
+  at each launch.
+
+**Comments that aren't lost:**
+
+- A comment the server refuses after feedback has closed now says so in the pill that floats over
+  the app, not only to VoiceOver.
+- An expired or invalid identity token no longer loses the comment: it is saved on the device for
+  that person and sent as soon as the app calls `identify(token:)` with a new token for the same
+  person. When a pintiv sign-in session has ended, the comment is sent again at once, signed out of
+  pintiv.
+- A refused comment is kept even if a newer comment was already started: it is offered once the
+  newer one is sent or discarded (in the same launch), and only to the person who wrote it (one sent
+  while nobody was identified is never offered to someone identified later).
+- `submitFailed` now says why, in `properties.reason`: `unauthorized`, `refused`, `tooLarge`,
+  `unsupported`, `disabled`, `network` or `server`.
+- When `identify(token:)` names another person or nobody, or `configure` gets another project key
+  or host, a comment still in its Undo seconds is kept for the person who wrote it (as `reset()`
+  does) and feedback closes: no comment field is left open with nowhere to save.
+- Opening feedback before `identify(token:)` no longer deletes the identified person's kept comment:
+  it stays on the device until that person is identified again, and is deleted only when someone
+  else is.
+- A kept comment with a lot of drawing comes back after the app is ended: the drawing is stored
+  thinned, as it is uploaded, and no draft file the SDK can't read back is written.
+
+**Saved feedback:**
+
+- Saved feedback that can't go no longer makes the SDK try again about once a second. The retry
+  timer waits only for a moment still to come, and only for feedback the current person and project
+  can send, and moves earlier when feedback with a sooner wait is saved.
+- A timeout, DNS or TLS failure, or an unreachable API gets a timed retry with a growing wait (30 s,
+  doubling, at most an hour), even when the phone was online all along.
+- A saved comment too large for a slow connection no longer holds back the newer ones, and each
+  upload's time limit grows with its size, up to 5 minutes.
+- Saved feedback is deleted only when pintiv's own API refuses it for good. A 404, 405, redirect,
+  proxy answer, 5xx or a 403 without pintiv's code keeps it to try later, up to the usual 7 days,
+  and no longer turns feedback off for the project.
+
+**Fixed:**
+
+- An app that watches its settings (`UserDefaults.didChangeNotification`) and calls `reset()`,
+  `open()` or turns on the floating button from there no longer freezes: pintiv writes its settings
+  only after releasing its own locks.
+- A view whose opacity isn't a number (NaN or infinite) can no longer crash the app while "Where
+  users may get stuck" counts; other sizes, positions and waits are converted the same safe way.
+- Turning the phone while writing a comment keeps the comment field, ×, the pin and the buttons in
+  sight, on iPhone and iPad: the keyboard's overlap is worked out again once the turn ends and
+  capped, and a keyboard turned against the frozen screenshot goes down.
+- A long comment put back by "Continue your comment?" or Undo shows at its full height (up to 5
+  lines) at once.
+- "Continue your comment?" no longer shows the screen's name. Debug builds log one hint when a
+  screen has no name and falls back to a SwiftUI hosting controller's class name; the README and
+  the install guide say SwiftUI apps name each screen with `Pintiv.screen`.
+- An App Store, ad hoc or enterprise install never counts as a tester build: TestFlight needs the
+  sandbox receipt and no embedded provisioning profile, the staging host counts as internal only in
+  a Debug build or a TestFlight install, and an App Store install on the staging host logs a
+  warning.
+- App Review checks the screen's name, the screen on top and the exclusion again after taking an
+  image, and takes none while a screen is coming or going.
+- "What's sent" says what was really hidden at the screenshot's privacy level, and mentions what the
+  pin points at and the app's own details when those are sent.
+- With a white, pale or near-black brand color, a button filled with it (Send, Save, Keep it, "Show N
+  pins", sign-in's buttons, Done, the "Is this fixed for you?" buttons, Continue) gets a thin edge
+  when the color can hardly be seen on the surface under it, so it keeps its shape: dark on a light
+  surface, a soft white on a dark one. Avatars in that color keep a visible circle in a neutral gray.
+  Status colors don't follow the brand color.
+- The sample pins, the pin on the screenshot's review and What's sent, and the pick-a-screen pin
+  take a brand color changed in the dashboard at once, like every other pin.
+- In React Native and other wrapper apps, a pin on a sheet points only at views on that sheet: a
+  view or a list the screen behind it also has is never used instead.
+- Apps built with pintiv's Kotlin Multiplatform SDK get `answer` (the answer to "Is this fixed
+  for you?") on `reporterAskAnswered` on iPhone, as Android apps already do: the bridge to Kotlin hands
+  over every event property.
+
 ## [0.9.0] - 2026-12-25
 
 Scrolling in pin mode, pins that send, open and delete at once, and prompts that wait for a good

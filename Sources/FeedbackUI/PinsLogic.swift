@@ -1,6 +1,7 @@
 import CoreGraphics
 import FeedbackNetwork
 import Foundation
+import os
 
 // Pins on the screen: who sees pins, the filters' logic, and pins-win placement. Pure logic,
 // unit-tested; the overlay calls it.
@@ -11,17 +12,32 @@ enum PinsGate {
     struct Environment: Equatable {
         /// A Debug build (the SDK compiled with `DEBUG`).
         var isDebugBuild: Bool
-        /// A TestFlight build (its App Store receipt is the sandbox one).
+        /// A TestFlight install: the sandbox App Store receipt and no embedded provisioning profile.
         var isTestFlight: Bool
-        /// An internal build: the app configured pintiv's staging host.
+        /// An internal build: the app configured pintiv's staging host, in a Debug build or a
+        /// TestFlight install (never an App Store, ad hoc or enterprise install).
         var isInternalBuild: Bool
     }
 
+    /// The environment the install's raw facts make, by `BuildFacts`'s rule.
+    static func environment(_ facts: BuildFacts) -> Environment {
+        Environment(isDebugBuild: facts.isDebugBuild, isTestFlight: facts.isTestFlight,
+                    isInternalBuild: facts.isInternalBuild)
+    }
+
     /// The running install's environment. Main thread or any: reads only constants and settings
-    /// (the receipt's file name is looked up once per process).
+    /// (the receipt's file name and the profile's presence are looked up once per process).
     static var currentEnvironment: Environment {
-        Environment(isDebugBuild: isDebugBuild, isTestFlight: isTestFlightReceipt,
-                    isInternalBuild: PintivStore.shared.read(\.apiHost) == .staging)
+        let facts = currentFacts
+        if facts.stagingOnStoreWarning != nil { StagingOnStoreWarning.logOnce(facts) }
+        return environment(facts)
+    }
+
+    /// The running install's raw facts.
+    static var currentFacts: BuildFacts {
+        BuildFacts(isDebugBuild: isDebugBuild, receiptName: receiptName,
+                   hasProvisioningProfile: hasProvisioningProfile,
+                   isStagingHost: PintivStore.shared.read(\.apiHost) == .staging)
     }
 
     /// Whether this install counts as a tester.
@@ -46,12 +62,35 @@ enum PinsGate {
         #endif
     }
 
-    /// TestFlight installs carry the sandbox receipt (App Store ones `receipt`). Only the URL's
-    /// last component is read, never the file. Computed once (a lazy, thread-safe static).
-    private static let isTestFlightReceipt: Bool = isSandboxReceipt(Bundle.main.appStoreReceiptURL)
+    /// The App Store receipt's file name (`sandboxReceipt` or `receipt`). Only the URL's last
+    /// component is read, never the file. Computed once (a lazy, thread-safe static).
+    private static let receiptName: String? = Bundle.main.appStoreReceiptURL?.lastPathComponent
+
+    /// Whether the app carries `embedded.mobileprovision` (ad hoc, enterprise and development
+    /// installs do; App Store and TestFlight installs don't). One file lookup, once per process.
+    private static let hasProvisioningProfile: Bool =
+        Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") != nil
 
     static func isSandboxReceipt(_ url: URL?) -> Bool {
-        url?.lastPathComponent == "sandboxReceipt"
+        url?.lastPathComponent == BuildFacts.sandboxReceiptName
+    }
+}
+
+/// One warning per launch when an App Store install runs with the staging host: that install is a
+/// store build, whatever the host. Never logs a key or anything about the user.
+enum StagingOnStoreWarning {
+    private static let logger = Logger(subsystem: "pintiv", category: "configure")
+    private static let lock = NSLock()
+    private static var logged = false
+
+    static func logOnce(_ facts: BuildFacts) {
+        guard let text = facts.stagingOnStoreWarning else { return }
+        lock.lock()
+        let first = !logged
+        logged = true
+        lock.unlock()
+        guard first else { return }
+        logger.warning("\(text, privacy: .public)")
     }
 }
 

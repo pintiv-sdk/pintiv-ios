@@ -147,7 +147,7 @@ final class PinFiltersModel: ObservableObject {
         let snapshot = filters
         let scopeSnapshot = scope
         let count = self.count
-        let nanoseconds = UInt64(delay * 1_000_000_000)
+        let nanoseconds = PintivNumber.nanoseconds(delay)
         countTask = Task { [weak self] in
             if nanoseconds > 0 {
                 do { try await Task.sleep(nanoseconds: nanoseconds) } catch { return }

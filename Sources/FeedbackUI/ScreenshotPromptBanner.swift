@@ -374,6 +374,8 @@ final class ScreenshotPromptBannerView: UIView {
         // Layers don't follow dynamic colors: resolved for the current appearance.
         thumbnail.layer.borderColor = theme.onInverseSurface.withAlphaComponent(0.24).resolvedColor(with: traitCollection).cgColor
         sendButton.backgroundColor = theme.primary
+        // The accent on the banner: the ink edge where it has under 3:1 there.
+        AccentButtonEdge.attach(to: sendButton, fill: theme.primary, surface: theme.inverseSurface)
         sendButton.setTitleColor(theme.onPrimary, for: .normal)
         sendButton.setTitleColor(theme.onPrimary.withAlphaComponent(0.7), for: .highlighted)
         closeButton.setTitleColor(theme.onInverseSurface, for: .normal)

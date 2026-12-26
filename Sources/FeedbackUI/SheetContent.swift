@@ -62,6 +62,9 @@ struct FilledButton: View {
     let theme: PintivTheme
     let enabled: Bool
     let identifier: String
+    /// The surface the button sits on (the theme's by default): a fill with under 3:1 on it gets
+    /// the ink edge (`AccentButtonEdge`).
+    var surface: UIColor? = nil
     let action: () -> Void
 
     var body: some View {
@@ -74,11 +77,28 @@ struct FilledButton: View {
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, minHeight: 56)
                 .background(Capsule().fill(enabled ? Color(theme.primary) : Color(theme.onSurface).opacity(0.08)))
+                .modifier(AccentEdge(shape: Capsule(), fill: theme.primary, surface: surface ?? theme.surface,
+                                     shown: enabled))
                 .contentShape(Capsule())
         }
         .buttonStyle(PressableStyle())
         .disabled(!enabled)
         .accessibilityIdentifier(identifier)
+    }
+
+}
+
+/// A button filled with the accent: its 1.5 pt ink edge where the fill has under 3:1 on the
+/// surface it sits on, none elsewhere (`AccentButtonEdge`), drawn inside the shape's edge.
+struct AccentEdge<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let fill: UIColor
+    let surface: UIColor
+    var shown = true
+
+    func body(content: Content) -> some View {
+        content.overlay(shape.strokeBorder(shown ? Color(AccentButtonEdge.color(fill: fill, surface: surface)) : .clear,
+                                           lineWidth: AccentButtonEdge.width))
     }
 }
 

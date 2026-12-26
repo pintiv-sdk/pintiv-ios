@@ -147,8 +147,8 @@ final class SentPin {
         var images: [PinImage] = []
         for (index, image) in self.images.enumerated() {
             guard let url = InstantPins.localImageURL(key, index: index) else { continue }
-            images.append(PinImage(id: url.absoluteString, url: url, width: Int(image.size.width),
-                                   height: Int(image.size.height)))
+            images.append(PinImage(id: url.absoluteString, url: url, width: PintivNumber.int(image.size.width),
+                                   height: PintivNumber.int(image.size.height)))
         }
         return PinThread(id: localId, author: .you, comment: comment, type: type, createdAt: sentAt, images: images)
     }

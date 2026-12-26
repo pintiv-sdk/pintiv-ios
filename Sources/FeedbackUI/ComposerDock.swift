@@ -412,6 +412,7 @@ struct ComposerDockView: View {
             DockGlyphView(glyph: .send, color: Color(palette.sendIcon))
                 .frame(width: DockMetrics.button, height: DockMetrics.button)
                 .background(Circle().fill(Color(palette.send)))
+                .modifier(AccentEdge(shape: Circle(), fill: palette.send, surface: palette.sheet))
                 .opacity(model.canSend ? 1 : DockMetrics.disabledSendOpacity)
                 .frame(width: DockMetrics.target, height: DockMetrics.target)
                 .contentShape(Rectangle())

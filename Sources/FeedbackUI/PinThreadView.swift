@@ -2127,16 +2127,23 @@ private struct AddReactionButton: View {
 /// The status chip: the config's name on a light wash of its color. The name is drawn in that
 /// color; in dark mode it is moved toward white or black only as far as 4.5:1 contrast needs
 /// (`StatusChipContrast`).
-private struct StatusChip: View {
+struct StatusChip: View {
     let status: PinStatus
     let theme: PintivTheme
     @Environment(\.colorScheme) private var colorScheme
 
+    /// The chip's color (its wash is this at `StatusChipContrast.washAlpha`) and its text: the
+    /// config's status color, never the brand's accent.
+    static func colors(_ status: PinStatus, theme: PintivTheme,
+                       style: UIUserInterfaceStyle) -> (wash: UIColor, text: UIColor) {
+        let color = PinsColor.from(hex: status.color) ?? theme.onSurfaceVariant
+        return (color, StatusChipContrast.textColor(status: color, surface: theme.surface, style: style))
+    }
+
     var body: some View {
-        let uiColor = PinsColor.from(hex: status.color) ?? theme.onSurfaceVariant
-        let color = Color(uiColor)
-        let text = StatusChipContrast.textColor(status: uiColor, surface: theme.surface,
-                                                style: colorScheme == .dark ? .dark : .light)
+        let colors = Self.colors(status, theme: theme, style: colorScheme == .dark ? .dark : .light)
+        let color = Color(colors.wash)
+        let text = colors.text
         Text(status.name)
             .pinsFont(12, .medium, .caption1)
             .foregroundColor(Color(text))
@@ -2204,6 +2211,9 @@ struct PinAvatar: View {
     let theme: PintivTheme
     /// The diameter at the default text size (it scales with the text).
     var diameter: CGFloat = 28
+    /// The card the avatar sits on (the theme's surface by default): an accent circle that can't be
+    /// told from it takes the neutral surface color (`AvatarCircle`).
+    var card: UIColor? = nil
     @ScaledMetric(relativeTo: .footnote) private var scale: CGFloat = 1
 
     private var side: CGFloat { diameter * scale }
@@ -2239,12 +2249,12 @@ struct PinAvatar: View {
                     .foregroundColor(Color(theme.onIdentifiedAvatar))
                     .padding(2)
             case .team, .you:
-                Circle().fill(Color(theme.primary))
+                Circle().fill(Color(Self.circle(face, theme: theme, card: card)))
                 Text(face == .you ? PintivStrings.yourPinMark : String(PinsStrings.teamBadge.prefix(1)))
                     .pinsFont(13, .semibold, .footnote)
                     .foregroundColor(Color(face == .you ? PinEdge.color(on: theme.primary) : theme.onPrimary))
             case .person:
-                Circle().fill(Color(theme.primaryContainer))
+                Circle().fill(Color(Self.circle(face, theme: theme, card: card)))
                 Image(systemName: "person.fill")
                     .pinsFont(13, .medium, .footnote)
                     .foregroundColor(Color(theme.onPrimaryContainer))
@@ -2252,6 +2262,18 @@ struct PinAvatar: View {
         }
         .frame(width: side, height: side)
         .accessibilityHidden(true)
+    }
+
+    /// The circle's fill for `face` on `card` (the theme's surface when nil): the identified
+    /// person's own color; the accent (you, the team) or its tint (a tester), each replaced by the
+    /// neutral surface color in an appearance where it can't be told from the card.
+    static func circle(_ face: Face, theme: PintivTheme, card: UIColor? = nil) -> UIColor {
+        let card = card ?? theme.surface
+        switch face {
+        case .initial: return theme.identifiedAvatar
+        case .team, .you: return AvatarCircle.fill(theme.primary, on: card, theme: theme)
+        case .person: return AvatarCircle.fill(theme.primaryContainer, on: card, theme: theme)
+        }
     }
 }
 
@@ -2656,6 +2678,7 @@ private struct PinReplyField: View {
             ZStack {
                 Circle()
                     .fill(Color(theme.primary))
+                    .modifier(AccentEdge(shape: Circle(), fill: theme.primary, surface: theme.surfaceContainer))
                     .frame(width: 28, height: 28)
                 if sending {
                     ProgressView()

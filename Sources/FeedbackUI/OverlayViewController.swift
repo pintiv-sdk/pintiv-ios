@@ -103,7 +103,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     let canvas = PinCanvasView()
     let pinView: PinView
     let sheet: SheetContainerView
-    private let cancelButton = WideTapButton(type: .system)
+    let cancelButton = WideTapButton(type: .system)
     /// The pintiv border around the screen while the frozen screenshot shows.
     let borderView: ScreenBorderView
     /// The magnifier while the pin is dragged.
@@ -253,6 +253,13 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// How much of the overlay the keyboard covers.
     private(set) var keyboardOverlap: CGFloat = 0
     private var keyboardObservers: [NSObjectProtocol] = []
+    /// The keyboard's last frame (screen coordinates, as its notification gives it; nil: down),
+    /// worked out again once a rotation has ended.
+    private var lastKeyboardScreenFrame: CGRect?
+    /// A rotation is under way: the keyboard's frames are kept, not laid out (the view's own
+    /// coordinates aren't final yet), until it ends.
+    private(set) var isRotating = false
+    private var rotationGeneration = 0
     private weak var review: ScreenshotReviewViewController?
     /// What's sent, while it shows (the dock's Screenshot switch); let go when it closes.
     private(set) var whatsSent: WhatsSentHostingController?
@@ -573,11 +580,39 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// A turn lays the overlay out again, also one that keeps its size (a half turn, landscape
     /// left to right): the border's corners follow the interface's orientation, and a screen's
     /// corners can differ (iPhone19,4's outer screen).
+    /// With the keyboard up, the keyboard's overlap is worked out again once the turn has ended, in
+    /// the new coordinates: a frame read during it could leave the dock off the top of the screen.
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
+        rotationWillBegin()
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
-            self?.view.setNeedsLayout()
+            PintivFailSafe.onMain(.sheet) {
+                self?.rotationDidEnd()
+                self?.view.setNeedsLayout()
+            }
         }
+    }
+
+    func rotationWillBegin() {
+        isRotating = true
+        rotationGeneration &+= 1
+        let generation = rotationGeneration
+        // A turn whose end never comes (the view left its window meanwhile) doesn't keep the
+        // keyboard's frames from counting for long.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            PintivFailSafe.run(.sheet) {
+                guard let self, self.rotationGeneration == generation else { return }
+                self.rotationDidEnd()
+            }
+        }
+    }
+
+    /// The turn has ended: the keyboard's last frame is read again in the view's final coordinates.
+    func rotationDidEnd() {
+        guard isRotating else { return }
+        isRotating = false
+        guard isViewLoaded, !keyboardObservers.isEmpty else { return }
+        keyboardWillChange(to: lastKeyboardScreenFrame, duration: 0.25)
     }
 
     override func viewDidLayoutSubviews() {
@@ -672,7 +707,12 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// The keyboard the sheet sits on: the keyboard's, or the one a re-drop expects.
-    private var sheetKeyboard: CGFloat { max(keyboardOverlap, anticipatedKeyboard) }
+    /// Limited to what the view's current size allows: mid-turn, an overlap from the other
+    /// orientation never puts the dock off the top.
+    private var sheetKeyboard: CGFloat {
+        min(max(keyboardOverlap, anticipatedKeyboard),
+            KeyboardOverlap.maximum(bounds: view.bounds, safeAreaTop: view.safeAreaInsets.top))
+    }
 
     /// The home indicator's space, or none when the keyboard is up (the sheet sits on it).
     private var sheetBottomInset: CGFloat { sheetKeyboard > 0 ? 0 : view.safeAreaInsets.bottom }
@@ -2092,6 +2132,8 @@ extension OverlayViewController {
     }
 
     var isShowingReview: Bool { review != nil }
+    /// The screenshot review on show (for tests).
+    var reviewForTests: ScreenshotReviewViewController? { review }
 
     // MARK: What's sent
 
@@ -2107,7 +2149,9 @@ extension OverlayViewController {
             jpeg: jpeg, pin: model.wholeScreen ? nil : model.pin, isOn: !model.isScreenshotOff,
             onToggle: { [weak model] on in model?.setScreenshotSent(on) ?? false },
             onDone: { [weak self] in self?.dismissWhatsSent() },
-            onOpenReview: { [weak self] in self?.reviewFromWhatsSent() })
+            onOpenReview: { [weak self] in self?.reviewFromWhatsSent() },
+            hiding: model.sentScreenshotHiding(), sendsPinTarget: model.sendsPinTarget,
+            sendsContext: !Pintiv.context.isEmpty)
         let host = WhatsSentHostingController(model: sheetModel, theme: theme)
         host.onClosed = { [weak self] in self?.whatsSentClosed() }
         whatsSent = host
@@ -2172,19 +2216,30 @@ extension OverlayViewController {
     func stopObservingKeyboard() {
         keyboardObservers.forEach { NotificationCenter.default.removeObserver($0) }
         keyboardObservers = []
+        lastKeyboardScreenFrame = nil
     }
 
     /// The sheet sits on the keyboard (and grows into the room above it).
     /// `curve`: the keyboard's own animation curve (its notification's raw value; nil: ease in and out).
+    /// The frame is converted into the view's own coordinates; a keyboard that isn't docked at the
+    /// view's bottom covers nothing, and the overlap is limited so the field, × and the buttons keep
+    /// room above it (`KeyboardOverlap`). During a rotation the frame is only kept, for its end.
     func keyboardWillChange(to screenFrame: CGRect?, duration: TimeInterval, curve: UInt? = nil) {
-        guard isViewLoaded, let window = view.window else { return }
-        var overlap: CGFloat = 0
+        lastKeyboardScreenFrame = screenFrame.flatMap { $0.isEmpty ? nil : $0 }
+        guard !isRotating, isViewLoaded, let window = view.window else { return }
+        var local: CGRect?
         if let screenFrame, !screenFrame.isEmpty {
             let inWindow = window.convert(screenFrame, from: window.screen.coordinateSpace)
-            let local = view.convert(inWindow, from: window)
-            overlap = max(0, view.bounds.maxY - local.minY)
-            if !local.intersects(view.bounds) { overlap = 0 }
+            local = view.convert(inWindow, from: window)
         }
+        if let local, local.intersects(view.bounds), KeyboardOverlap.isSideways(keyboard: local, bounds: view.bounds) {
+            // The phone turned while the overlay keeps the screenshot's orientation: the keyboard
+            // turned with it and would cover the field and its buttons down one side. It goes down
+            // (a tap on the field brings it back), so the field, ×, the pin and the buttons stay
+            // in sight and usable.
+            view.endEditing(true)
+        }
+        let overlap = KeyboardOverlap.overlap(keyboard: local, bounds: view.bounds, safeAreaTop: view.safeAreaInsets.top)
         if overlap > 0 { lastKeyboardOverlap = overlap }
         // A re-drop laid the dock out on the keyboard it expected: from now on, the real one.
         let anticipated = anticipatedKeyboard
@@ -3479,12 +3534,11 @@ extension OverlayViewController {
 extension OverlayViewController {
     /// Shows "Continue your comment?" at the bottom of pin mode (in place of the hint pill).
     @_optimize(size)
-    func showDraftOffer(comment: String, screen: String?, onDiscard: @escaping () -> Void,
-                        onContinue: @escaping () -> Void) {
+    func showDraftOffer(comment: String, onDiscard: @escaping () -> Void, onContinue: @escaping () -> Void) {
         loadViewIfNeeded()
         guard mode == .screenshot else { return }
         let card = draftOffer ?? DraftOfferCard(theme: theme)
-        card.configure(comment: comment, screen: screen)
+        card.configure(comment: comment)
         card.onDiscard = onDiscard
         card.onContinue = onContinue
         if card.superview == nil { view.addSubview(card) }
@@ -3707,6 +3761,10 @@ extension OverlayViewController {
             sheet.apply(theme: theme)
             discardPrompt?.apply(theme: theme)
             pinsMode?.apply(theme: theme)
+            // The sample pins, the review screenshot's pin and What's sent's pin, like every other pin.
+            samples?.apply(theme: theme)
+            review?.apply(theme: theme)
+            whatsSent?.apply(theme: theme)
         }
         guard animated, !UIAccessibility.isReduceMotionEnabled, view.window != nil else {
             change()
