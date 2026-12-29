@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.9.1"
+    package static let version = "0.10.0"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -306,6 +306,18 @@ package struct APIRequest: Sendable, Equatable {
     /// True for what the person is waiting on; false for uploads nobody waits on (resends of saved
     /// reports, usage counts, error reports), which then wait for another network.
     package var allowsConstrainedNetworkAccess = true
+    /// How long it may take, when longer than the transport's own limits (the change signal's
+    /// long poll, which the API holds for up to 25 s): nil for those limits.
+    package var timeout: TimeInterval? = nil
+
+    /// The `URLRequest`'s idle limit for a request with its own `timeout`: a second past it, so the
+    /// transport's own limit ends it first. Never exactly 60: URLSession takes a request's
+    /// `timeoutInterval` of 60 (its default) as unset and applies the session's 15 s instead, which
+    /// would end the long poll the API holds for 25 s.
+    static func idleTimeout(_ timeout: TimeInterval) -> TimeInterval {
+        let seconds = max(HTTPTransport.requestTimeout, timeout) + 1
+        return seconds == 60 ? 61 : seconds
+    }
 
     /// The request as `URLSession` sends it. Under a wrapper (`PintivWrapper.current`), its
     /// `User-Agent` names the wrapper, then this SDK (in place of the system's, or the diagnostics'
@@ -315,7 +327,7 @@ package struct APIRequest: Sendable, Equatable {
             return nil
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-                                 timeoutInterval: HTTPTransport.requestTimeout)
+                                 timeoutInterval: timeout.map(APIRequest.idleTimeout) ?? HTTPTransport.requestTimeout)
         request.httpMethod = method.rawValue
         request.httpShouldHandleCookies = false
         request.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
@@ -371,6 +383,17 @@ package enum APIRequests {
         if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
         return APIRequest(operationId: "getSdkConfig", method: .get, path: "/v1/sdk/config",
                           headers: headers, body: nil, base: credentials.base)
+    }
+
+    /// `GET /v1/sdk/config/changes?since=`: the change signal's long poll, with the config
+    /// request's key and install ID only. The API holds it until the config version is no longer
+    /// `since` (at most about 25 s); it is dropped after `ConfigChangeWatcher.requestTimeout`.
+    package static func configChanges(_ credentials: RequestCredentials, since: String) -> APIRequest {
+        var request = APIRequest(operationId: "waitForSdkConfigChange", method: .get, path: "/v1/sdk/config/changes",
+                                 headers: baseHeaders(credentials), body: nil, base: credentials.base)
+        request.query = [APIRequest.QueryItem(name: "since", value: since)]
+        request.timeout = ConfigChangeWatcher.requestTimeout
+        return request
     }
 
     /// `POST /v1/sdk/events`: a batch of the SDK's usage events (`body`, `{"events": [...]}`),
@@ -515,6 +538,20 @@ package enum APIRequests {
         return headers
     }
 
+    /// An `Idempotency-Key` the API takes (1 to 128 of letters, digits, `.`, `_` and `-`), else nil.
+    package static func validIdempotencyKey(_ key: String) -> String? {
+        let scalars = key.unicodeScalars
+        guard !scalars.isEmpty, scalars.count <= 128 else { return nil }
+        let allowed = scalars.allSatisfy {
+            ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0)
+                || $0 == "-" || $0 == "_" || $0 == "."
+        }
+        return allowed ? key : nil
+    }
+
+    /// A new key for a reply or an answer (a UUID, lowercased).
+    package static func newIdempotencyKey() -> String { UUID().uuidString.lowercased() }
+
     /// A feedback ID that can sit in a path as is (letters, digits, `-` and `_`, at most 64), else nil.
     package static func validFeedbackId(_ id: String) -> String? {
         let scalars = id.unicodeScalars
@@ -580,12 +617,17 @@ package enum APIRequests {
     /// With `images`, the body is `multipart/form-data`: the `text` part, then up to 3
     /// `image` parts (`image1.jpg`, …), in order; nil when there are more than 3 or one is
     /// empty, over 2 MB or not a JPEG, PNG or WebP. Without images it is the JSON `{ text }`.
+    /// `idempotencyKey`: made at the reply's first Send and sent again on every retry of the same
+    /// text and images, so a reply whose answer was lost is posted once (the server answers the
+    /// retry with the reply it made). A key that isn't one the API takes is left out.
     package static func reply(_ credentials: RequestCredentials, feedbackId: String, text: String,
-                              images: [Data] = [], boundary: String = Multipart.makeBoundary()) -> APIRequest? {
+                              images: [Data] = [], idempotencyKey: String? = nil,
+                              boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= PinThread.maxReplyLength else { return nil }
         var headers = pinsHeaders(credentials)
+        if let key = idempotencyKey.flatMap(validIdempotencyKey) { headers["Idempotency-Key"] = key }
         let body: Data
         if images.isEmpty {
             guard let json = try? JSONSerialization.data(withJSONObject: ["text": trimmed], options: [.sortedKeys]) else {

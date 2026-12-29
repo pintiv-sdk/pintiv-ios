@@ -139,7 +139,7 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
         if Task.isCancelled { return .failure(.cancelled) }
         // Its own time limit, by its body's size: past it the request is cancelled, and that is
         // no answer (`network`), as a timeout is.
-        let limit = timeLimit(urlRequest.httpBody?.count ?? 0)
+        let limit = max(timeLimit(urlRequest.httpBody?.count ?? 0), request.timeout ?? 0)
         let expired = ExpiryFlag()
         let work = Task { await self.load(urlRequest, maxResponseBytes: request.maxResponseBytes) }
         let watchdog = Task {

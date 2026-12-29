@@ -181,13 +181,19 @@ enum PinScrollTarget {
 /// Where to scroll so a pin sits near the middle of what can be seen.
 @MainActor
 enum PinCentering {
+    /// How far inside a scroll view's visible part a pin must be to count as in full view: its
+    /// circle and a little room around it.
+    static let inViewMargin: CGFloat = 32
+
     /// The offsets that bring `point` (window points) to the middle of the visible part of each
     /// scroll view it is in (or to `toward`, window points, when given), from `view` up: the innermost scroll view that scrolls along an axis
     /// takes that axis (a carousel inside a feed: the carousel across, the feed up and down). Only
     /// scroll views whose offset changes by more than half a point are listed.
     @_optimize(size)
+    /// `keepsInView`: an axis along which the pin is already in full view (`inViewMargin` inside
+    /// what the scroll view shows) isn't scrolled (the stepper's and the markers' jumps).
     static func targets(for point: CGPoint, from view: UIView?, in window: UIWindow,
-                        toward: CGPoint? = nil) -> [(UIScrollView, CGPoint)] {
+                        toward: CGPoint? = nil, keepsInView: Bool = false) -> [(UIScrollView, CGPoint)] {
         guard point.x.isFinite, point.y.isFinite else { return [] }
         var targets: [(UIScrollView, CGPoint)] = []
         var settled = (x: false, y: false)
@@ -211,6 +217,15 @@ enum PinCentering {
                     let middle = scrollView.convert(goal, from: window)
                     let offset = scrollView.contentOffset
                     var target = offset
+                    let shown = visible.insetBy(dx: inViewMargin, dy: inViewMargin)
+                    if keepsInView, toward == nil, !settled.x, range.scrolls(.x), shown.width > 0,
+                       moved.x >= shown.minX, moved.x <= shown.maxX {
+                        settled.x = true
+                    }
+                    if keepsInView, toward == nil, !settled.y, range.scrolls(.y), shown.height > 0,
+                       moved.y >= shown.minY, moved.y <= shown.maxY {
+                        settled.y = true
+                    }
                     if !settled.x, range.scrolls(.x) {
                         target.x = PinScrollMath.centering(point: local, middle: middle, offset: offset, axis: .x,
                                                            low: range.low.x, high: range.high.x)
@@ -307,7 +322,7 @@ final class PinAppScroller {
     /// Below this speed (points per second) a fling has stopped.
     static let restingSpeed: CGFloat = 8
     /// How long the stepper's scroll takes.
-    static let centeringDuration: TimeInterval = 0.35
+    static let centeringDuration: TimeInterval = 0.25
     /// How long a page snaps, or the content springs back from past its edge.
     static let snapDuration: TimeInterval = 0.25
 

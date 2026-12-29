@@ -20,6 +20,8 @@ package final class PintivNetwork: @unchecked Sendable {
     package let clock: PintivClock
     package let transport: HTTPTransporting
     package let configStore: ConfigStore
+    /// The change signal's long poll (`ConfigChangeWatcher`): FeedbackUI says when it may run.
+    package let configChanges: ConfigChangeWatcher
     package let drafts: DraftStore
     package let identity: IdentityStore
     package let sessions: SessionStore
@@ -71,6 +73,11 @@ package final class PintivNetwork: @unchecked Sendable {
     /// Drafts held for Undo's seconds (the person was told "Sent"; the upload waits). A reset in
     /// those seconds keeps such a draft as a saved report of its sender. Guarded by `lock`.
     private var heldDraftIds: Set<UUID> = []
+    /// The copy on the device of each comment held for Undo (its outbox item's ID, written at the
+    /// tap: `writeHeldCopy`), claimed as being sent so nothing in this launch sends or lists it.
+    /// The send adopts it; Undo deletes it; a reset, a host switch or pintiv's own error guard
+    /// keeps it as a saved report. One the app's end leaves behind is sent at a later launch.
+    private var heldCopies: [UUID: String] = [:]
     /// Drafts whose person was told "Sent" (online at Send): kept for later, they're saved quiet.
     /// At most 64 (the oldest go).
     private var quietDraftIds: [UUID] = []
@@ -133,7 +140,10 @@ package final class PintivNetwork: @unchecked Sendable {
         self.stuckFlags = stuckFlags
         let configObservers = ConfigObserverBox()
         self.configObservers = configObservers
+        let configChanges = ConfigChangeWatcher(clock: clock)
+        self.configChanges = configChanges
         let onFetched: @Sendable (RemoteConfig, String) -> Void = { config, scope in
+            configChanges.configFetched(config)
             if keepsBranding {
                 brandings.save(config.branding, scope: scope)
                 stuckFlags.save(on: config.stuckSignals, day: StuckSignalRules.utcDay(clock.now()), scope: scope,
@@ -141,7 +151,8 @@ package final class PintivNetwork: @unchecked Sendable {
             }
             configObservers.notify(config, scope: scope)
         }
-        configStore = ConfigStore(clock: clock, onFetched: onFetched)
+        configStore = ConfigStore(clock: clock, onFetched: onFetched,
+                                  onRevalidated: { config, _ in configChanges.configFetched(config) })
         drafts = DraftStore(clock: clock, file: draftDirectory.map { DraftFile(directory: $0, clock: clock) })
         identity = IdentityStore()
         sessions = SessionStore(secureStore: secureStore)
@@ -155,6 +166,16 @@ package final class PintivNetwork: @unchecked Sendable {
         let provider: @Sendable () -> APIBase = { baseBox.value }
         transport = makeTransport?(provider) ?? HTTPTransport(base: provider)
         self.baseBox = baseBox
+        configChanges.setSource(ConfigChangeWatcher.Source(
+            current: { [weak self] in self?.configChangeSignal() },
+            wait: { [weak self] since in
+                guard let self else { return .failure(.cancelled) }
+                return await self.waitForConfigChange(since: since)
+            },
+            refetch: { [weak self] reason in
+                guard let self else { return .stopped }
+                return await self.refetchConfig(for: reason)
+            }))
     }
 
     private let baseBox: BaseBox
@@ -257,6 +278,7 @@ package final class PintivNetwork: @unchecked Sendable {
         // marks of a reset still deleting the Keychain items (emptying it could bring a reset
         // user's session back).
         configStore.clear()
+        configChanges.reset()
         // In memory only: `configure` sets the host at every launch (staging too), and the kept
         // draft on disk carries its own host, checked before it is ever offered.
         drafts.forgetMemory()
@@ -275,6 +297,7 @@ package final class PintivNetwork: @unchecked Sendable {
     /// running) and the memory copy of its session.
     private func forgetHostState() {
         configStore.clear()
+        configChanges.reset()
         sessions.forgetCache()
     }
 
@@ -425,6 +448,45 @@ package final class PintivNetwork: @unchecked Sendable {
         return configStore.refresh(credentials: credentials, transport: transport, kind: kind) != nil
     }
 
+    // MARK: The change signal
+
+    /// The config in use for the current project and API, for the change signal: its version and
+    /// whether it allows waiting. Nil without a key, a config or a version (or with pintiv off).
+    func configChangeSignal() -> ConfigChangeWatcher.Signal? {
+        guard uploadsAllowed, let key = projectKey,
+              let config = configStore.current(scope: sessionScope(key)), let version = config.configVersion else {
+            return nil
+        }
+        return ConfigChangeWatcher.Signal(version: version, enabled: config.configChangesEnabled)
+    }
+
+    /// `GET /v1/sdk/config/changes?since=` (the key and install ID only; no identity, no session,
+    /// so no Keychain read). Off the main thread; a cancelled task cancels the request.
+    func waitForConfigChange(since: String) async -> Result<HTTPResponse, TransportFailure> {
+        guard uploadsAllowed, let credentials = credentials() else { return .failure(.invalidRequest) }
+        return await transport.send(APIRequests.configChanges(credentials, since: since))
+    }
+
+    /// Fetches the config again for the change signal (`If-None-Match` with the copy's `ETag`),
+    /// as `refreshConfig` does, waiting for the answer: `fetched` for a `200` (applied, and what
+    /// shows restyles through the config observer) or a `304`. Off the main thread (the identity
+    /// token is read from the Keychain).
+    func refetchConfig(for reason: ConfigChangeWatcher.RefetchReason) async -> ConfigChangeWatcher.Refetch {
+        guard uploadsAllowed, let key = projectKey else { return .stopped }
+        let scope = sessionScope(key)
+        let kind: ConfigFetchKind = reason == .change ? .change : .moment
+        guard let credentials = credentials(identity: true, session: true), credentials.scope == scope else {
+            return .stopped
+        }
+        guard let task = configStore.refresh(credentials: credentials, transport: transport, kind: kind) else {
+            return .refused(retryIn: configStore.waitBeforeRefresh(scope: scope, kind: kind))
+        }
+        guard await task.value != nil else {
+            return .failed(retryAfter: configStore.retryAfterOfLastFailure)
+        }
+        return .fetched
+    }
+
     /// The decision after fetching the config (waiting at most `firstConfigWait`; the fetch goes
     /// on after that and fills the cache). Opens with the app's own settings when there's none.
     /// `placement`: the named Send feedback button the open came from (`X-Pintiv-Placement` on
@@ -524,9 +586,20 @@ package final class PintivNetwork: @unchecked Sendable {
 
     /// Keeps `held` (`heldForSender`) in the outbox under its sender, off the calling thread; it
     /// is no longer held, so the composer's own send of it can't go under someone else.
+    @_optimize(size)
     package func keepHeldForSender(_ held: SenderSnapshot) {
-        lock.pintivLocked { _ = heldDraftIds.remove(held.draft.id) }
-        Task.detached(priority: .utility) { [weak self] in self?.saveForSender(held) }
+        let copy: String? = lock.pintivLocked {
+            heldDraftIds.remove(held.draft.id)
+            return heldCopies.removeValue(forKey: held.draft.id)
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // Saved from the snapshot taken before the person changed (its copy written at the tap
+            // may have read the next person's identity); then the copy goes, so the comment is on
+            // the device at every moment.
+            self.saveForSender(held)
+            if let copy { self.discardPending(copy) }
+        }
     }
 
     /// `Pintiv.setContext(_:)`: replaces the context (memory only); any context kept means the
@@ -872,9 +945,82 @@ package final class PintivNetwork: @unchecked Sendable {
 
     /// The composer holds `draftId` for Undo's seconds (`held`), or not any more (sent, undone,
     /// dropped). Memory only: cheap on the main thread.
+    @_optimize(size)
     package func setHeld(draftId: UUID, held: Bool) {
-        lock.pintivLocked {
-            if held { heldDraftIds.insert(draftId) } else { heldDraftIds.remove(draftId) }
+        let dropped: String? = lock.pintivLocked {
+            if held {
+                heldDraftIds.insert(draftId)
+                return nil
+            }
+            heldDraftIds.remove(draftId)
+            return heldCopies.removeValue(forKey: draftId)
+        }
+        if held {
+            // On the device from the tap, off the main thread: a comment told "Sent" survives the
+            // app's end in its Undo seconds.
+            Task.detached(priority: .userInitiated) { [weak self] in self?.writeHeldCopy(draftId: draftId) }
+        } else if let dropped {
+            // Undone (or its send ended without it): the copy goes, off the main thread.
+            Task.detached(priority: .utility) { [weak self] in self?.discardPending(dropped) }
+        }
+    }
+
+    /// Writes the copy of the held comment `draftId` (`heldCopies`): the outbox item its send would
+    /// write, marked `pending` and claimed. Nothing when it is no longer held, already has one, or
+    /// can't be built or written (no room: nothing is deleted for it); its send then goes as before.
+    @_optimize(size)
+    private func writeHeldCopy(draftId: UUID) {
+        guard let outbox, let snapshot = heldSenderSnapshot(), snapshot.draft.id == draftId,
+              let built = senderItem(snapshot) else { return }
+        var item = built.item
+        let request = built.request
+        item.pending = true
+        item.quiet = true
+        claimLock.pintivLocked {
+            guard lock.pintivLocked({ heldDraftIds.contains(draftId) && heldCopies[draftId] == nil }),
+                  identity.identityToken == snapshot.credentials.identityToken else { return }
+            guard outbox.add(item, screenshot: request.screenshot, images: request.images, makeRoom: false).saved else {
+                return
+            }
+            // Recorded only while it is still held; undone meanwhile, the copy goes at once.
+            let kept = lock.pintivLocked { () -> Bool in
+                guard heldDraftIds.contains(draftId) else { return false }
+                heldCopies[draftId] = item.id
+                return true
+            }
+            if kept { sendingIds.insert(item.id) } else { outbox.remove(id: item.id) }
+        }
+    }
+
+    /// The held comment's copy becomes a saved report of its sender (sent later with the install ID
+    /// and identity it was written with, quietly). False when it is gone.
+    @discardableResult
+    @_optimize(size)
+    private func keepHeldCopy(_ id: String) -> Bool {
+        guard let outbox else { return false }
+        return claimLock.pintivLocked {
+            defer { sendingIds.remove(id) }
+            return outbox.update(id: id) {
+                $0.pending = nil
+                $0.quiet = true
+            }
+        }
+    }
+
+    /// The comment held for Undo stays on the device for its sender: its copy written at the tap
+    /// becomes a saved report, or, without one, it is saved now (as `reset()` keeps it). For pintiv's
+    /// own error guard and a host switch, which close feedback with it in its Undo seconds.
+    @_optimize(size)
+    package func keepHeld(draftId: UUID) {
+        let snapshot = lock.pintivLocked({ heldCopies[draftId] }) == nil ? heldForSender() : nil
+        let copy: String? = lock.pintivLocked {
+            heldDraftIds.remove(draftId)
+            return heldCopies.removeValue(forKey: draftId)
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            if let copy, self.keepHeldCopy(copy) { return }
+            if let snapshot, snapshot.draft.id == draftId { self.saveForSender(snapshot) }
         }
     }
 
@@ -917,18 +1063,7 @@ package final class PintivNetwork: @unchecked Sendable {
     /// the main thread (it builds the request and writes the disk).
     @_optimize(size)
     private func saveForSender(_ snapshot: SenderSnapshot) {
-        guard let outbox else { return }
-        let draft = snapshot.draft
-        let scope = snapshot.credentials.scope
-        let maxBytes = configStore.current(scope: scope)?.maxUploadBytes ?? RemoteConfig.defaultMaxUploadBytes
-        guard case .success(let built) = SubmissionBuilder.build(draft, device: deviceInfo(), maxUploadBytes: maxBytes,
-                                                                 context: snapshot.context) else { return }
-        let meta = draft.sentMeta ?? built.0
-        guard let metaJSON = try? meta.jsonData() else { return }
-        let request = SavedRequest(credentials: snapshot.credentials, idempotencyKey: draft.idempotencyKey,
-                                   meta: metaJSON, screenshot: built.1, images: draft.images, comment: meta.comment)
-        let epoch = lock.pintivLocked { outboxEpoch }
-        guard let item = outboxItem(for: request, epoch: epoch) else { return }
+        guard let outbox, let (item, request) = senderItem(snapshot) else { return }
         let (saved, dropped) = claimLock.pintivLocked {
             outbox.add(item, screenshot: request.screenshot, images: request.images,
                        keeping: sendingIds.union(flushingItemId.map { [$0] } ?? []))
@@ -938,14 +1073,52 @@ package final class PintivNetwork: @unchecked Sendable {
                                  : "outbox: a comment held at a reset couldn't be kept")
     }
 
+    /// The outbox item (and its request) for a held comment's snapshot, as its send would write
+    /// it; nil when it can't be built. Off the main thread (it builds the request).
+    @_optimize(size)
+    private func senderItem(_ snapshot: SenderSnapshot) -> (item: OutboxItem, request: SavedRequest)? {
+        let draft = snapshot.draft
+        let scope = snapshot.credentials.scope
+        let maxBytes = configStore.current(scope: scope)?.maxUploadBytes ?? RemoteConfig.defaultMaxUploadBytes
+        guard case .success(let built) = SubmissionBuilder.build(draft, device: deviceInfo(), maxUploadBytes: maxBytes,
+                                                                 context: snapshot.context) else { return nil }
+        let meta = draft.sentMeta ?? built.0
+        guard let metaJSON = try? meta.jsonData() else { return nil }
+        let request = SavedRequest(credentials: snapshot.credentials, idempotencyKey: draft.idempotencyKey,
+                                   meta: metaJSON, screenshot: built.1, images: draft.images, comment: meta.comment)
+        let epoch = lock.pintivLocked { outboxEpoch }
+        guard let item = outboxItem(for: request, epoch: epoch) else { return nil }
+        return (item, request)
+    }
+
     /// The outbox item the composer's send wrote before sending: `item` as built, written only
     /// when it fits beside the reports already waiting (none is deleted for it). Nil: not written
     /// (no outbox, no hashing key, no room, a reset since the send started); the send goes on
     /// with the report in memory, as before, and is saved if it fails for want of a connection.
     private func writePending(_ request: SavedRequest, draftId: UUID, generation started: Int, epoch: Int) -> String? {
-        guard var item = outboxItem(for: request, epoch: epoch), let outbox else { return nil }
-        item.pending = true
         let current = { self.lock.pintivLocked { self.generation == started && self.outboxEpoch == epoch } }
+        guard var item = outboxItem(for: request, epoch: epoch), let outbox else { return nil }
+        // Its copy written at the tap (`writeHeldCopy`): the send adopts it (already claimed), so
+        // there is one copy on the device, when it is this send's (the same key, install and
+        // person); else that copy goes. Its own quiet mark is the send's again.
+        if current(), let copy = claimLock.pintivLocked({ () -> String? in
+            let taken: String? = lock.pintivLocked { heldCopies.removeValue(forKey: draftId) }
+            guard let taken else { return nil }
+            let same = outbox.item(id: taken).map {
+                $0.idempotencyKey == item.idempotencyKey && $0.installId == item.installId && $0.who == item.who
+                    && $0.scope == item.scope
+            } ?? false
+            guard same, outbox.update(id: taken, { $0.quiet = nil }) else {
+                sendingIds.remove(taken)
+                outbox.remove(id: taken)
+                return nil
+            }
+            lock.pintivLocked { _ = heldDraftIds.remove(draftId) }
+            return taken
+        }) {
+            return copy
+        }
+        item.pending = true
         guard current() else { return nil }
         // Under the claim lock, with its mark: a flush can never take it while this send runs.
         let saved = claimLock.pintivLocked { () -> Bool in
@@ -2142,10 +2315,17 @@ package final class PintivNetwork: @unchecked Sendable {
         // the new one (that would link the old session to the next user).
         // In memory here; stored once the lock is released (below).
         let revokeInstallId = installIds.rotateInMemory(for: base) ?? InstallIDStore.makeID()
+        // The long poll held now carries the old install ID: it is dropped, and the next one (its
+        // loop starts only now, after the new ID is in memory) carries the new ID.
+        configChanges.restart()
         // Every other host's install ID goes too: one used again gets a new ID, so a report
         // saved there before can't be listed to the next person.
         installIds.forgetOtherHosts(than: base)
         heldDraftIds = []
+        // The held comment's copy on the device: kept for its sender (below) when it is kept,
+        // else it goes; any other copy goes.
+        let copies = heldCopies
+        heldCopies = [:]
         // The Branding kept for the next launch goes too (the config in memory stays, as before).
         if keepsBranding { brandings.forgetInMemory() }
         // The memory copy of the session goes now; the Keychain and the server are dealt with off
@@ -2170,8 +2350,19 @@ package final class PintivNetwork: @unchecked Sendable {
         // the install ID and identity it was saved under), and none is listed to the next person
         // (listing needs the current install ID, which just changed). A flush running stops at
         // its next report (the generation changed); the next trigger sends them.
-        if let held {
-            Task.detached(priority: .utility) { [weak self] in self?.saveForSender(held) }
+        if held != nil || !copies.isEmpty {
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                var keptHeld = false
+                for (draftId, copy) in copies {
+                    if let held, held.draft.id == draftId, self.keepHeldCopy(copy) {
+                        keptHeld = true
+                    } else {
+                        self.discardPending(copy)
+                    }
+                }
+                if let held, !keptHeld { self.saveForSender(held) }
+            }
         }
         let sessions = sessions
         let marker = resetMarker

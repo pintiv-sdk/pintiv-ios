@@ -98,6 +98,13 @@ struct CanvasGeometry: Equatable {
         return UIEdgeInsets(top: vertical, left: horizontal, bottom: vertical, right: horizontal)
     }
 
+    /// The shift while a pin is held: never less than it was (the screen never slides back under
+    /// the finger), more only to reach what the sheet covers. Not held: the shift wanted.
+    static func heldShift(current: CGFloat, wanted: CGFloat, holding: Bool) -> CGFloat {
+        guard holding, current.isFinite else { return wanted }
+        return max(current, wanted)
+    }
+
     /// How far to move the canvas up so a pin tip at `tipY` (overlay coordinates, unshifted) sits
     /// at least `margin` points above a sheet `sheetHeight` points tall. Between 0 and
     /// `sheetHeight + margin`: never more than the sheet covers (so the image's bottom edge can

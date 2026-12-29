@@ -33,6 +33,10 @@ protocol FeedbackSending: AnyObject, Sendable {
     /// The draft is held for Undo's seconds (`held`), or not any more: a reset in those seconds
     /// keeps it for its sender. Memory only.
     func setHeld(draftId: UUID, held: Bool)
+    /// Feedback closes for good with the draft in its Undo seconds (pintiv's own error guard, a host
+    /// switch): it stays on the device for its sender (its copy written at the tap becomes a
+    /// saved report), never deleted unsent.
+    func keepHeld(draftId: UUID)
     /// Whether the person was told "Sent" (online at Send): if the send ends saved for later, its
     /// report is quiet (sent later out of sight, no pill). False clears an earlier mark.
     func setQuiet(draftId: UUID, _ quiet: Bool)
@@ -76,6 +80,7 @@ extension SignInClient {
 extension FeedbackSending {
     /// Fakes: nothing to keep at a reset.
     func setHeld(draftId: UUID, held: Bool) {}
+    func keepHeld(draftId: UUID) {}
     func setQuiet(draftId: UUID, _ quiet: Bool) {}
     /// Fakes: nothing kept on the device.
     func withdraw(idempotencyKey key: String) {}
@@ -165,6 +170,10 @@ protocol PinsClient: AnyObject, Sendable {
     /// `POST /v1/sdk/feedback/{id}/replies` with up to 3 images (multipart; JSON without
     /// images). The images are JPEGs already shrunk and stripped (`ImageShrinker`).
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure>
+    /// `reply` with its `Idempotency-Key`: made at the first Send, the same on every retry of the
+    /// same text and images, so a reply whose answer was lost is posted once.
+    func reply(feedbackId: String, text: String, images: [Data],
+               idempotencyKey: String?) async -> Result<PinReply, APIFailure>
     /// `POST` (archive) or `DELETE` (restore) `/v1/sdk/me/feedback/{id}/archive`: the person's own
     /// feedback, hidden for them only.
     func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure>
@@ -217,6 +226,13 @@ extension PinsClient {
     /// Fakes without reply images: the text alone.
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
         await reply(feedbackId: feedbackId, text: text)
+    }
+
+    /// Fakes that don't look at the key: the reply as before (with its images, if any).
+    func reply(feedbackId: String, text: String, images: [Data],
+               idempotencyKey: String?) async -> Result<PinReply, APIFailure> {
+        images.isEmpty ? await reply(feedbackId: feedbackId, text: text)
+            : await reply(feedbackId: feedbackId, text: text, images: images)
     }
 }
 

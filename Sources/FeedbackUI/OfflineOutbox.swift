@@ -317,7 +317,7 @@ final class OutboxCoordinator: ObservableObject {
     /// (a timer). Nothing looks at the outbox's folder or sends here.
     func start() {
         installTriggers()
-        // "Is this fixed for you?" follows the app's sessions (notifications only).
+        // The question after a release follows the app's sessions (notifications only).
         PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.start() }
         gate.armed()
         PintivUILog.debug("outbox: saved reports are looked for after \(Int(OutboxLaunchGate.activeSeconds)) s active, or when feedback opens")
@@ -341,14 +341,14 @@ final class OutboxCoordinator: ObservableObject {
         // Gated in `flushIfWaiting`: before the first look, the network back sends nothing.
         PintivReachability.shared.onBackOnline = {
             OutboxCoordinator.shared.flushIfWaiting()
-            // The answers to "Is this fixed for you?" waiting on the device go too.
+            // The answers to the question after a release waiting on the device go too.
             if OutboxCoordinator.shared.gate.isOpen { FixAskCoordinator.shared.flushAnswers() }
         }
     }
 
     /// Feedback opened: the gate opens, and the saved reports get a try now (once configured).
     func feedbackOpened() {
-        // "Is this fixed for you?" never stays under (or over) feedback.
+        // The question after a release never stays under (or over) feedback.
         FixAskCoordinator.shared.feedbackOpening()
         gate.feedbackOpened()
     }
@@ -373,7 +373,7 @@ final class OutboxCoordinator: ObservableObject {
         BuildReviewRecorder.launchCheck() // App Review images past 7 days (all in an App Store build).
         // "Where people get stuck" starts (or sends its finished days) with the same look.
         PintivFailSafe.onMain(.other) { StuckSignalsCoordinator.shared.gateLooked() }
-        // "Is this fixed for you?": its saved answers go, and a due ask is looked for.
+        // The question after a release: its saved answers go, and a due ask is looked for.
         PintivFailSafe.onMain(.other) { FixAskCoordinator.shared.gateLooked() }
         return true
     }
@@ -579,21 +579,25 @@ struct OutboxPill: View {
     enum Kind: Equatable {
         /// Saved: "Saved on your device. We'll send it when you're back online."
         case saved
-        /// An answer to "Is this fixed for you?" saved while online (the server couldn't take it
+        /// An answer to the question after a release saved while online (the server couldn't take it
         /// now): "Saved. Sends in a little while." A report never shows it: one sent while online
         /// is retried out of sight.
         case savedRetryLater
         /// Sent: "2 saved reports sent".
         case sent(count: Int)
-        /// "Yes, it's fixed" (the thanks toast): "Thanks! The team will see that it's fixed.", 3 seconds.
+        /// "Yes, it works" (the thanks toast): "Thanks! The team will see that it works.", 3 seconds.
         case fixConfirmed
         /// A comment refused once feedback had closed: "Couldn't send. It's kept for the next time
         /// you open feedback." (`kept`), else "Couldn't send your earlier comment."
         case notSent(kept: Bool)
+        /// A reply, an edit or a delete that failed after its thread closed, with feedback closed
+        /// (`ThreadUnsent`): its line ("Your reply wasn't sent. …"), in the same pill.
+        case threadNotSent(String)
 
         var text: String {
             switch self {
             case .notSent(let kept): return kept ? DockStrings.notSent : DockStrings.notSentGone
+            case .threadNotSent(let text): return text
             case .saved: return PintivStrings.savedOffline
             case .savedRetryLater: return PintivStrings.savedRetryLater
             case .sent(let count): return PintivStrings.savedReportsSent(count)
@@ -602,8 +606,10 @@ struct OutboxPill: View {
         }
 
         var isNotSent: Bool {
-            if case .notSent = self { return true }
-            return false
+            switch self {
+            case .notSent, .threadNotSent: return true
+            default: return false
+            }
         }
 
         /// How long it stays.
@@ -616,7 +622,7 @@ struct OutboxPill: View {
     let theme: PintivTheme
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: kind == .fixConfirmed ? 10 : 8) {
             switch kind {
             case .saved:
                 Image(systemName: "icloud.slash")
@@ -632,11 +638,10 @@ struct OutboxPill: View {
                     .symbolRenderingMode(.palette)
                     .foregroundStyle(Color.white, Color(red: 0x16 / 255, green: 0xA3 / 255, blue: 0x4A / 255))
             case .fixConfirmed:
-                Image(systemName: "smallcircle.filled.circle.fill")
-                    .pinsFont(18, .regular, .subheadline)
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(Color.white, Color(theme.primary))
-            case .notSent:
+                // pintiv's mark as the frame draws it: a 22 pt disc in the accent, an 8 pt white dot.
+                Circle().fill(Color(theme.primary)).frame(width: 22, height: 22)
+                    .overlay(Circle().fill(Color.white).frame(width: 8, height: 8))
+            case .notSent, .threadNotSent:
                 Image(systemName: "exclamationmark.circle")
                     .pinsFont(15, .medium, .subheadline)
                     .foregroundColor(Color(theme.onInverseSurface))
@@ -646,10 +651,14 @@ struct OutboxPill: View {
                 .foregroundColor(Color(kind == .fixConfirmed ? FixAskInk.toastText(theme) : theme.onInverseSurface))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Capsule().fill(Color(kind == .fixConfirmed ? FixAskInk.toastFill(theme) : theme.inverseSurface)))
-        .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 4)
+        // The thanks toast as its approved frame: 16 pt corners, 14 pt in on the left, 16 on the right, 12 above and below.
+        .padding(.leading, 14)
+        .padding(.trailing, kind == .fixConfirmed ? 16 : 14)
+        .padding(.vertical, kind == .fixConfirmed ? 12 : 10)
+        .background(RoundedRectangle(cornerRadius: kind == .fixConfirmed ? 16 : 100, style: .continuous)
+            .fill(Color(kind == .fixConfirmed ? FixAskInk.toastFill(theme) : theme.inverseSurface)))
+        .shadow(color: kind == .fixConfirmed ? Color(red: 0x04 / 255, green: 0x08 / 255, blue: 0x38 / 255).opacity(0.16)
+                    : Color.black.opacity(0.18), radius: 12, x: 0, y: kind == .fixConfirmed ? 8 : 4)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind.text)
         .accessibilityIdentifier(kind == .saved ? "pintiv.outbox.savedPill"
@@ -686,22 +695,17 @@ final class OutboxPillPresenter {
         shownForTests?.append(kind)
         announce(kind.text)
         guard shownForTests == nil, let scene = PintivCapture.preferredScene() else { return }
-        let window = self.window ?? PintivPassThroughWindow(windowScene: scene)
-        if window.windowScene !== scene { window.windowScene = scene }
-        window.pintivPart = .outbox
-        window.windowLevel = Self.level
-        window.backgroundColor = .clear
-        window.pintivExcludedFromCapture = true
+        let (window, shown) = pillWindow(in: scene)
         let theme = PintivBranding.current()
         // Above pintiv's own bar at the bottom (the Undo toast) when it shows:
         // the two never overlap.
         let chromeTop = OutboxPillLayout.chromeTop(in: scene.windows)
-        // The overlay the bar was measured in (else a window already on screen) knows the height
-        // and the safe area (this one may not be shown yet).
-        let shown = scene.windows.first { $0 is PintivOverlayWindow && !$0.isHidden }
-            ?? scene.windows.first { !$0.isHidden && $0 !== window } ?? window
-        let bottom = OutboxPillLayout.bottomPadding(windowHeight: shown.bounds.height,
+        var bottom = OutboxPillLayout.bottomPadding(windowHeight: shown.bounds.height,
                                                     safeBottom: shown.safeAreaInsets.bottom, chromeTop: chromeTop)
+        // The thanks toast sits 18 pt above the floating button when it's at the bottom (its frame).
+        if kind == .fixConfirmed, let button = OutboxPillLayout.floatingButtonTop(in: scene) {
+            bottom = max(bottom, shown.bounds.height - shown.safeAreaInsets.bottom - button + OutboxPillLayout.toastGap)
+        }
         let host = UIHostingController(rootView: OutboxPillContainer(kind: kind, theme: theme, bottomPadding: bottom))
         host.view.backgroundColor = .clear
         // Where the pill shows (screen coordinates), for pintiv's "↓ n below" marker to keep clear of.
@@ -714,15 +718,94 @@ final class OutboxPillPresenter {
                                          width: size.width, height: size.height), to: nil)
         relayoutOverlays(in: scene)
         window.rootViewController = host
+        showsNotSent = false
         window.applyPintivAppearance(theme)
         window.isHidden = false
         self.window = window
+        hide(after: kind.duration)
+    }
+
+    /// The notice that replies weren't sent after their threads closed, with Open when `onOpen` is
+    /// given: in the pill's window, 12 pt above the floating button when it sits at the bottom (else
+    /// where the pill goes), for `NotSentNotice.duration`.
+    @_optimize(size) func showNotSent(_ text: String, many: Bool, onOpen: (() -> Void)?) {
+        guard !PintivFailSafe.isTripped else { return }
+        shownForTests?.append(.threadNotSent(text))
+        notSentOpenForTests = onOpen
+        announce(text)
+        guard shownForTests == nil, let scene = PintivCapture.preferredScene() else { return }
+        let (window, shown) = pillWindow(in: scene)
+        let theme = PintivBranding.current()
+        let chromeTop = OutboxPillLayout.chromeTop(in: scene.windows)
+        var bottom = shown.safeAreaInsets.bottom + OutboxPillLayout.bottomPadding(
+            windowHeight: shown.bounds.height, safeBottom: shown.safeAreaInsets.bottom, chromeTop: chromeTop)
+        if let button = OutboxPillLayout.floatingButtonTop(in: scene) {
+            bottom = max(bottom, shown.bounds.height - button + OutboxPillLayout.gap)
+        }
+        let notice = NotSentNotice(text: text, theme: theme, opens: onOpen != nil, many: many)
+        notSentNotice = notice
+        notice.onOpen = { PintivFailSafe.run(.outbox) { onOpen?() } }
+        let controller = NotSentNoticeController(notice: notice, bottomInset: bottom)
+        window.rootViewController = controller
+        showsNotSent = true
+        window.applyPintivAppearance(theme)
+        window.isHidden = false
+        self.window = window
+        controller.view.layoutIfNeeded()
+        pillFrame = controller.view.convert(notice.frame, to: nil)
+        relayoutOverlays(in: scene)
+        hide(after: UIAccessibility.isVoiceOverRunning ? NotSentNotice.voiceOverDuration : NotSentNotice.duration)
+    }
+
+    /// The pills' window in `scene` (kept from the last pill, or made), at its level, clear and never in
+    /// a capture; and the window to measure the screen in: the overlay when it shows (it knows the
+    /// height and the safe area, this one may not be shown yet), else a window on screen.
+    private func pillWindow(in scene: UIWindowScene) -> (PintivPassThroughWindow, UIWindow) {
+        let window = self.window ?? PintivPassThroughWindow(windowScene: scene)
+        if window.windowScene !== scene { window.windowScene = scene }
+        window.pintivPart = .outbox
+        window.windowLevel = Self.level
+        window.backgroundColor = .clear
+        window.pintivExcludedFromCapture = true
+        let shown = scene.windows.first { $0 is PintivOverlayWindow && !$0.isHidden }
+            ?? scene.windows.first { !$0.isHidden && $0 !== window } ?? window
+        return (window, shown)
+    }
+
+    /// The pill on show goes after `seconds` (one timer: a newer pill's replaces it).
+    private func hide(after seconds: TimeInterval) {
         hideTask?.cancel()
         hideTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(kind.duration * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.hide()
         }
+    }
+
+    /// For tests: the last not-sent notice's Open (nil: none).
+    var notSentOpenForTests: (() -> Void)?
+    /// The notice that replies weren't sent is the one on show.
+    private(set) var showsNotSent = false
+    private weak var notSentNotice: NotSentNotice?
+
+    /// The not-sent notice on show offers Open.
+    var notSentOffersOpen: Bool { showsNotSent ? notSentNotice.map { !$0.openButton.isHidden } ?? false : notSentOpenForTests != nil }
+
+    /// Open can't lead anywhere now: the notice stays, without Open (VoiceOver hears the words again).
+    @_optimize(size) func dropNotSentOpen() {
+        notSentOpenForTests = nil
+        guard showsNotSent, let notice = notSentNotice, !notice.openButton.isHidden else { return }
+        notice.onOpen = nil
+        notice.openButton.isHidden = true
+        notice.superview?.setNeedsLayout()
+        if let text = notice.label.text { PintivAccessibility.announce(text) }
+    }
+
+    /// Takes the not-sent notice down, if it's the one on show (a reset: never the next person's).
+    @_optimize(size) func hideNotSent() {
+        notSentOpenForTests = nil
+        guard showsNotSent else { return }
+        hide()
     }
 
     private func announce(_ text: String) {
@@ -744,6 +827,7 @@ final class OutboxPillPresenter {
     }
 
     func hide() {
+        showsNotSent = false
         hideTask?.cancel()
         hideTask = nil
         let scene = window?.windowScene
@@ -772,6 +856,8 @@ final class OutboxPillPresenter {
 enum OutboxPillLayout {
     static let margin: CGFloat = 20
     static let gap: CGFloat = 12
+    /// The thanks toast's gap above the floating button.
+    static let toastGap: CGFloat = 18
     /// The accessibility identifiers of pintiv's bars at the bottom.
     static let chromeIdentifiers: Set<String> = ["pintiv.toast", "pintiv.stepper.bar", "pintiv.wholeScreen.pill"]
 
@@ -780,6 +866,18 @@ enum OutboxPillLayout {
     static func bottomPadding(windowHeight: CGFloat, safeBottom: CGFloat, chromeTop: CGFloat?) -> CGFloat {
         guard let chromeTop, chromeTop.isFinite, chromeTop > 0, chromeTop < windowHeight else { return margin }
         return max(margin, windowHeight - safeBottom - chromeTop + gap)
+    }
+
+    /// The top (screen coordinates) of pintiv's floating button when it shows in the lower half of
+    /// the screen; nil otherwise.
+    @MainActor
+    @_optimize(size) static func floatingButtonTop(in scene: UIWindowScene) -> CGFloat? {
+        guard let window = FloatingButtonController.shared.window, !window.isHidden, window.windowScene === scene,
+              let button = (window.rootViewController as? FloatingButtonViewController)?.button, !button.isHidden
+        else { return nil }
+        let frame = button.convert(button.bounds, to: nil)
+        guard frame.height > 0, frame.midY > window.bounds.midY else { return nil }
+        return frame.minY
     }
 
     /// The highest top edge (screen coordinates) of a visible Undo toast in pintiv's

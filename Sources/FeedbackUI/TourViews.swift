@@ -242,12 +242,11 @@ final class TourTipView: UIView {
 /// Where a tip's bubble goes: pure, so the rules are tested without windows.
 enum TourTipLayout {
     static let margin: CGFloat = 16
-    static let gap: CGFloat = 6
     /// The anchored tip: the bubble's top 12 pt under the anchor (its pointer between them), the
     /// pointer 39 pt in from the bubble's leading edge.
     static let spotlightGap: CGFloat = 4
     static let spotlightPointerInset: CGFloat = 39
-    /// The comment-box tip: the pointer's tip 4 pt above the comment sheet's top.
+    /// The comment-box tip: 4 pt from the pin, its outline and the comment sheet's top.
     static let sheetGap: CGFloat = 4
     /// The unanchored tip: 8 pt above a tab bar, else 16 pt above the safe area's bottom.
     static let tabBarGap: CGFloat = 8
@@ -310,36 +309,30 @@ enum TourTipLayout {
                          pointer: .none)
     }
 
-    /// The comment-box tip: centered over the comment sheet, right above it, pointing down at its
-    /// handle (`handleX`), kept under `topLimit`.
-    static func aboveSheet(sheetTop: CGFloat, handleX: CGFloat, bubbleSize: CGSize, bounds: CGRect, safe: CGRect,
-                           topLimit: CGFloat) -> Placement {
+    /// The comment-box tip beside the dropped pin, its pointer at the pin: over the pin and its
+    /// outline (`outline`) when there's room under `topLimit` (the top buttons), else under them
+    /// above `bottomLimit` (the sheet), else over or under the pin alone; nil when there's no room
+    /// beside the pin at all (it never covers the pin). Inside the safe area less the margins.
+    @_optimize(size)
+    static func besidePin(_ pin: CGRect, outline: CGRect?, bubbleSize: CGSize, safe: CGRect, topLimit: CGFloat,
+                          bottomLimit: CGFloat) -> Placement? {
         let area = safe.insetBy(dx: margin, dy: 0)
         let width = max(0, min(bubbleSize.width, area.width))
         let height = bubbleSize.height + TourTipView.pointerHeight
-        let x = max(area.minX, min((handleX - width / 2).rounded(), area.maxX - width))
-        let y = max(max(safe.minY, topLimit), sheetTop - sheetGap - height)
-        return Placement(frame: CGRect(x: x, y: y, width: width, height: height), pointerX: handleX - x, pointer: .down)
-    }
-
-    /// Near the pin: above it, pointing down at its head, when there is room under `topLimit`;
-    /// otherwise under it, pointing up, kept above `bottomLimit`.
-    static func nearPin(_ pin: CGRect, bubbleSize: CGSize, bounds: CGRect, safe: CGRect, topLimit: CGFloat,
-                        bottomLimit: CGFloat) -> Placement {
-        let area = safe.insetBy(dx: margin, dy: 0)
-        let width = max(0, min(bubbleSize.width, area.width))
-        let height = bubbleSize.height + TourTipView.pointerHeight
-        var x = (pin.midX - width / 2).rounded()
-        x = max(area.minX, min(x, area.maxX - width))
-        let above = pin.minY - gap - height
-        let top = max(safe.minY, topLimit)
-        if above >= top {
-            return Placement(frame: CGRect(x: x, y: above, width: width, height: height), pointerX: pin.midX - x,
-                             pointer: .down)
+        let x = max(area.minX, min((pin.midX - width / 2).rounded(), area.maxX - width))
+        let pointerX = min(max(pin.midX - x, min(16, width / 2)), max(width - 16, width / 2))
+        var box = outline?.union(pin) ?? pin
+        for _ in 0..<2 {
+            let over = box.minY - sheetGap - height
+            let under = box.maxY + sheetGap
+            if over >= max(safe.minY, topLimit) || under + height <= bottomLimit {
+                let fits = over >= max(safe.minY, topLimit)
+                return Placement(frame: CGRect(x: x, y: fits ? over : under, width: width, height: height),
+                                 pointerX: pointerX, pointer: fits ? .down : .up)
+            }
+            box = pin
         }
-        let below = min(pin.maxY + gap, max(top, bottomLimit - height))
-        return Placement(frame: CGRect(x: x, y: below, width: width, height: height), pointerX: pin.midX - x,
-                         pointer: .up)
+        return nil
     }
 
     /// The widest a bubble gets: the screen less 16 pt a side, inside the safe area.

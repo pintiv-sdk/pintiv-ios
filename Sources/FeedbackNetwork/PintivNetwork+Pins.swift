@@ -114,10 +114,19 @@ extension PintivNetwork {
     /// `POST /v1/sdk/feedback/{id}/replies` with up to 3 images (multipart; JSON without any). An
     /// answer whose images were refused (`imagesRefused`) is still a success: the text went in.
     package func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
+        await reply(feedbackId: feedbackId, text: text, images: images, idempotencyKey: nil)
+    }
+
+    /// As above, with the reply's `Idempotency-Key`: the same key on every retry of the same text
+    /// and images, so a retry of a reply the server already made is answered with it (`201`,
+    /// `Idempotent-Replayed`) and never posted twice.
+    package func reply(feedbackId: String, text: String, images: [Data],
+                       idempotencyKey: String?) async -> Result<PinReply, APIFailure> {
         // Feedback from this install: the next reset() separates the next person.
         resetMarker.markSet()
         let base = currentBase
-        return await sendPins({ APIRequests.reply($0, feedbackId: feedbackId, text: text, images: images) },
+        return await sendPins({ APIRequests.reply($0, feedbackId: feedbackId, text: text, images: images,
+                                                  idempotencyKey: idempotencyKey) },
                               expecting: 201) { PinReply.parse(json: $0.body, imageBase: base) }
     }
 
@@ -194,8 +203,10 @@ extension PintivNetwork {
         guard case .failure(let failure) = outcome, failure.isInvalidSession, first.sessionToken != nil else { return outcome }
         // The session was cleared (in `sendPinsOnce`): once more with fresh credentials, which
         // no longer carry it.
+        // The same person only: an identify() since (another person) never sends this one's request.
         guard let retry = credentials(identity: true, session: true), retry.base == first.base,
-              retry.scope == first.scope, retry.sessionToken != first.sessionToken else { return outcome }
+              retry.scope == first.scope, retry.identityToken == first.identityToken,
+              retry.sessionToken != first.sessionToken else { return outcome }
         return await sendPinsOnce(build, credentials: retry, expecting: status, started: started)
     }
 

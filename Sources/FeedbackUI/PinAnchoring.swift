@@ -110,10 +110,13 @@ struct PinPlacement: Equatable {
     /// The view the pin was found by (its target, its row's list or its scroll view): the scroll
     /// views above it are the ones that can bring the pin into view. Held weakly.
     weak var source: UIView?
+    /// Where its content can be seen (0 to 1 of the window), for a pin on screen near a bar drawn
+    /// over its list: the pin is cut there. Nil: nothing cuts it.
+    var clip: CGRect? = nil
 
-    /// Equal by where the pin shows (its kind and spot): the view it was found by isn't compared.
+    /// Equal by where the pin shows (its kind, spot and cut): the view it was found by isn't compared.
     static func == (lhs: PinPlacement, rhs: PinPlacement) -> Bool {
-        lhs.kind == rhs.kind && lhs.normalized == rhs.normalized
+        lhs.kind == rhs.kind && lhs.normalized == rhs.normalized && lhs.clip == rhs.clip
     }
 }
 
@@ -311,11 +314,27 @@ enum PinAnchorMath {
         let area = visible.isNull ? CGRect(origin: .zero, size: windowSize) : visible
         if area.width > 0, area.height > 0, point.x >= area.minX, point.x <= area.maxX,
            point.y >= area.minY, point.y <= area.maxY {
-            return PinPlacement(kind: onScreen, normalized: CGPoint(x: clampedUnit(x), y: clampedUnit(y)))
+            var placed = PinPlacement(kind: onScreen, normalized: CGPoint(x: clampedUnit(x), y: clampedUnit(y)))
+            placed.clip = clipRect(area, near: point, windowSize: windowSize)
+            return placed
         }
         let above = point.y < area.minY || (point.y <= area.maxY && point.y < area.midY)
         return PinPlacement(kind: above ? .offscreenAbove : .offscreenBelow,
                             normalized: CGPoint(x: clampedUnit(x), y: above ? 0 : 1))
+    }
+
+    /// How far a pin reaches around its point (its circle and ring), in points.
+    static let pinReach: CGFloat = 18
+
+    /// `visible` as 0 to 1 of the window, when a pin at `point` reaches past one of its edges (it is
+    /// cut there); nil when the whole pin shows inside it.
+    @_optimize(size)
+    static func clipRect(_ visible: CGRect, near point: CGPoint, windowSize: CGSize) -> CGRect? {
+        guard windowSize.width > 0, windowSize.height > 0, visible.width > 0, visible.height > 0 else { return nil }
+        let pin = CGRect(x: point.x - pinReach, y: point.y - pinReach, width: 2 * pinReach, height: 2 * pinReach)
+        if visible.insetBy(dx: -0.5, dy: -0.5).contains(pin) { return nil }
+        return CGRect(x: visible.minX / windowSize.width, y: visible.minY / windowSize.height,
+                      width: visible.width / windowSize.width, height: visible.height / windowSize.height)
     }
 
     /// The pin's screenshot position, kept within 0 to 1.
@@ -506,6 +525,7 @@ enum PinViewTree {
         var area = window.bounds
         var current: UIView? = start
         var steps = 0
+        var seenScrollView = false
         while let candidate = current, candidate !== window, steps < PinViewTree.maxDepth {
             if let scrollView = candidate as? UIScrollView, !(scrollView is UITextView) {
                 // Content under the bars a scroll view insets itself for (a translucent navigation
@@ -518,10 +538,56 @@ enum PinViewTree {
             } else if candidate is UIScrollView || candidate.clipsToBounds {
                 area = area.intersection(candidate.convert(candidate.bounds, to: window))
             }
+            // From the nearest scroll view up: an app's bar drawn over the content (a fixed header
+            // over a list, a filter row, a bottom bar) hides what scrolls under it.
+            if seenScrollView || candidate is UIScrollView {
+                seenScrollView = true
+                area = coveredBySiblings(of: candidate, area: area, in: window)
+            }
             current = candidate.superview
             steps += 1
         }
         return area.isNull ? .zero : area
+    }
+
+    /// `area` (window points) less the bars drawn over it by `view`'s later siblings: a visible,
+    /// filled view across nearly all of its width (90%) that covers its top or bottom edge, and less
+    /// than half its height (an overlay over the whole screen is no bar). The area's top moves below
+    /// such a bar (its bottom above one at the bottom).
+    @MainActor
+    @_optimize(size)
+    static func coveredBySiblings(of view: UIView, area: CGRect, in window: UIWindow) -> CGRect {
+        guard let parent = view.superview, !area.isNull, area.width > 0, area.height > 0,
+              let index = parent.subviews.firstIndex(where: { $0 === view }), index + 1 < parent.subviews.count
+        else { return area }
+        var area = area
+        for sibling in parent.subviews[(index + 1)...] where isBar(sibling) {
+            let rect = sibling.convert(sibling.bounds, to: window)
+            guard rect.width >= area.width * 0.9, rect.height < area.height * 0.5,
+                  rect.minX <= area.minX + area.width * 0.05, rect.maxX >= area.maxX - area.width * 0.05 else { continue }
+            if rect.minY <= area.minY + 1, rect.maxY > area.minY {
+                let top = min(area.maxY, rect.maxY)
+                area = CGRect(x: area.minX, y: top, width: area.width, height: max(0, area.maxY - top))
+            } else if rect.maxY >= area.maxY - 1, rect.minY < area.maxY {
+                let bottom = max(area.minY, rect.minY)
+                area = CGRect(x: area.minX, y: area.minY, width: area.width, height: max(0, bottom - area.minY))
+            }
+        }
+        return area
+    }
+
+    /// A view drawn as a bar: shown, not see-through (its own fill at least half opaque, or a blur
+    /// or bar of the system's).
+    @MainActor
+    @_optimize(size)
+    private static func isBar(_ view: UIView) -> Bool {
+        guard !view.isHidden, view.alpha > 0.01, view.window != nil else { return false }
+        if view is UIVisualEffectView || view is UINavigationBar || view is UIToolbar || view is UITabBar
+            || view is UISearchBar { return true }
+        var alpha: CGFloat = 0
+        guard let fill = view.backgroundColor, fill.getRed(nil, green: nil, blue: nil, alpha: &alpha) || fill.getWhite(nil, alpha: &alpha)
+        else { return false }
+        return alpha >= 0.5
     }
 
     @MainActor

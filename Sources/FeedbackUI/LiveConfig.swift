@@ -61,7 +61,12 @@ final class LiveConfig {
     /// The network's config observer (any thread): `config`, fetched for `scope`, replaced the copy.
     nonisolated static func configFetched(_ config: RemoteConfig, scope: String) {
         let look = Look(config)
-        PintivFailSafe.onMain(.config) { LiveConfig.shared.fetched(look, scope: scope) }
+        PintivFailSafe.onMain(.config) {
+            LiveConfig.shared.fetched(look, scope: scope)
+            // The first config of a launch (the network exists from here): the change signal may
+            // start, when the config allows it.
+            ConfigChangeSignal.shared.settingsChanged()
+        }
     }
 
     /// Connects `network`'s config observer here, keeping App Review's and "Is this fixed for

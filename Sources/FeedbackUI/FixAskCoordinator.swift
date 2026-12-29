@@ -1,9 +1,10 @@
 import FeedbackCore
+import ImageIO
 import FeedbackNetwork
 import UIKit
 
-// "Is this fixed for you?". The server serves a due ask with the
-// config (`fixAsk`); this holds it and shows the card at the next eligible moment:
+// The question after a release: "The team changed this in X. Does it work for you?", with "Yes, it
+// works" and "Not yet". The server serves a due ask with the config (`fixAsk`); this holds it and shows the card at the next eligible moment:
 //   - never in pin mode, nor while feedback (or its chooser) is opening;
 //   - never in a session's first `minSessionSeconds` (5) seconds; a session starts when the app
 //     becomes active and ends when it goes to the background (a held ask goes with it: the config
@@ -144,8 +145,21 @@ final class FixAskCoordinator {
     /// The keyboard is up (its show and hide notifications, observed from `start`).
     private(set) var keyboardUp = false
     private var flushing = false
-    /// The "Still happening" screenshot being taken for the card on screen.
+    /// The "Not yet" screenshot being taken for the card on screen.
     private var captureTask: Task<Void, Never>?
+    /// "Hide something"'s boxes being painted into that screenshot (Send waits for it).
+    private var paintTask: Task<Void, Never>?
+    /// The preview's picture: the longest side, in pixels, of the small copy made off the main thread.
+    nonisolated static let previewPixels = 480
+    /// The largest screenshot the preview decodes (far above a 1,600-pixel JPEG's size).
+    nonisolated static let previewMaxBytes = 32 * 1024 * 1024
+    /// Makes the hide tool for the attached screen (tests replace it).
+    var makeHideTool: (_ image: UIImage, _ theme: PintivTheme, _ onAreaHidden: @escaping () -> Void,
+                       _ onDone: @escaping ([CGRect]) -> Void, _ onRemove: @escaping () -> Void,
+                       _ onCancel: @escaping () -> Void) -> UIViewController = { image, theme, hidden, done, remove, cancel in
+        ScreenshotReviewViewController(theme: theme, image: image, pin: nil, appMasks: [], customerMasks: [],
+                                       onAreaHidden: hidden, onDone: done, onRemove: remove, onCancel: cancel)
+    }
 
     // MARK: Starting
 
@@ -197,6 +211,9 @@ final class FixAskCoordinator {
         handled = []
         captureTask?.cancel()
         captureTask = nil
+        paintTask?.cancel()
+        paintTask = nil
+        hideTool = nil
         if model != nil {
             model = nil
             presenter.hide(animated: false)
@@ -211,6 +228,9 @@ final class FixAskCoordinator {
         shownOffer = nil
         captureTask?.cancel()
         captureTask = nil
+        paintTask?.cancel()
+        paintTask = nil
+        hideTool = nil
         presenter.hide(animated: false)
     }
 
@@ -339,9 +359,11 @@ final class FixAskCoordinator {
         model.attachScreen = model.canAttach
         model.onFixed = { [weak self] in self?.answer(.fixed, dismissed: false) }
         model.onStillHappening = { [weak self] in self?.stillHappening() }
-        model.onNotNow = { [weak self] in self?.answer(.notNow, dismissed: false) }
         model.onDismiss = { [weak self] in self?.answer(.notNow, dismissed: true) }
         model.onSend = { [weak self] in self?.sendStillHappening() }
+        model.onHideSomething = { [weak self] in self?.hideSomething() }
+        // Counted the first time it shows, however it comes (the image ready, or the switch on again).
+        model.onPreviewShown = { PintivStore.shared.emit(.reporterAskPreviewShown) }
         guard presenter.show(model: model, theme: PintivBranding.current()) else {
             // No foreground scene: it stays held for the next look.
             scheduleEvaluate(after: Self.busyRecheck)
@@ -446,6 +468,8 @@ final class FixAskCoordinator {
         let capture = capture
         captureTask = Task { [weak self, weak model] in
             let jpeg = await capture(options)
+            // The preview's small copy, made off the main thread.
+            let preview = await Self.previewImage(jpeg)
             guard let self, let model, self.model === model else { return }
             model.screenshot = jpeg
             if jpeg == nil {
@@ -453,6 +477,107 @@ final class FixAskCoordinator {
                 model.canAttach = false
                 model.attachScreen = false
             }
+            self.setPreview(preview, on: model)
+        }
+    }
+
+    /// A small copy of `jpeg` for the preview, decoded off the main thread; nil for nil.
+    @_optimize(size) nonisolated static func previewImage(_ jpeg: Data?) async -> UIImage? {
+        guard let jpeg else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            // Any size the capture makes (not My feedback's thumbnail cap): no preview, no image.
+            MyFeedbackThumbnails.decode(jpeg, maxPixelSize: previewPixels, maxBytes: previewMaxBytes)
+        }.value
+    }
+
+    /// The preview shows `image` (the exact bytes that would be sent). When no preview can be
+    /// made of the bytes, no image goes: the person never sends what they couldn't see.
+    @_optimize(size) private func setPreview(_ image: UIImage?, on model: FixAskModel) {
+        model.preview = image
+        if image == nil, model.screenshot != nil {
+            model.screenshot = nil
+            model.canAttach = false
+            model.attachScreen = false
+        }
+    }
+    /// The hide tool on show over the card.
+    private weak var hideTool: UIViewController?
+
+    // MARK: Hide something
+
+    /// "Hide something": the screenshot opens large in the hide tool (the one feedback's own review
+    /// uses). Its boxes are painted into the JPEG off the main thread at Done, and the painted bytes
+    /// take the place of the others in memory: the uncovered image is never sent or kept.
+    @_optimize(size)
+    private func hideSomething() {
+        guard let model, model.stage == .reply, model.showsPreview, !model.hiding, !model.sending, hideTool == nil,
+              let jpeg = model.screenshot else { return }
+        model.hiding = true
+        Task { [weak self, weak model] in
+            // Decoded whole off the main thread (the hide tool shows it large).
+            let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                      let decoded = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+                else { return nil }
+                return UIImage(cgImage: decoded)
+            }.value
+            guard let self, let model, self.model === model else { return }
+            model.hiding = false
+            guard let image, model.screenshot == jpeg else { return }
+            self.openHideTool(image, model: model)
+        }
+    }
+
+    @_optimize(size)
+    private func openHideTool(_ image: UIImage, model: FixAskModel) {
+        let tool = makeHideTool(
+            image, PintivBranding.current(), {},
+            { [weak self, weak model] masks in
+                guard let self, let model else { return }
+                self.closeHideTool()
+                self.applyBoxes(masks, to: model)
+            },
+            { [weak self, weak model] in
+                // "Remove screenshot": the switch goes off, the words go alone.
+                self?.closeHideTool()
+                model?.attachScreen = false
+            },
+            { [weak self] in self?.closeHideTool() })
+        guard presenter.present(tool) else { return }
+        hideTool = tool
+        PintivStore.shared.emit(.reporterAskHideOpened)
+    }
+
+    @_optimize(size) private func closeHideTool() {
+        guard hideTool != nil else { return }
+        hideTool = nil
+        presenter.dismissPresented()
+    }
+
+    /// Paints the hide tool's boxes into the screenshot (off the main thread). The painted bytes
+    /// replace the screenshot and its preview; when painting fails, the screenshot goes (never an
+    /// image without the boxes the person drew) and the words go alone.
+    @_optimize(size)
+    private func applyBoxes(_ masks: [CGRect], to model: FixAskModel) {
+        let boxes = CustomerMaskPainter.capped(masks)
+        guard !boxes.isEmpty, let jpeg = model.screenshot, self.model === model else { return }
+        model.hiding = true
+        PintivStore.shared.emit(.reporterAskHideUsed)
+        paintTask = Task { [weak self, weak model] in
+            let painted = await CustomerMaskPainter.paint(jpeg: jpeg, masks: boxes)
+            let preview = await Self.previewImage(painted?.jpeg)
+            guard let self, let model, self.model === model else { return }
+            defer { model.hiding = false }
+            guard let painted else {
+                PintivUILog.debug("fix ask: boxes could not be painted; screenshot dropped")
+                model.screenshot = nil
+                model.preview = nil
+                model.canAttach = false
+                model.attachScreen = false
+                return
+            }
+            model.screenshot = painted.jpeg
+            self.setPreview(preview, on: model)
         }
     }
 
@@ -462,12 +587,15 @@ final class FixAskCoordinator {
         let text = model.text
         let attach = model.canAttach && model.attachScreen
         let pending = captureTask
+        let painting = paintTask
         Task { [weak self] in
-            // The screenshot taken when the reply opened (a moment at most).
+            // The screenshot taken when the reply opened (a moment at most), and any boxes being
+            // painted into it.
             await pending?.value
+            await painting?.value
             guard let self, self.model === model else { return }
             // And once more at Send: never a screenshot of a screen excluded meanwhile.
-            let image = attach && self.mayAttachNow() ? model.screenshot : nil
+            let image = attach && model.attachScreen && model.canAttach && self.mayAttachNow() ? model.screenshot : nil
             self.finish(.stillHappening, dismissed: false, text: text, image: image)
         }
     }
@@ -486,6 +614,9 @@ final class FixAskCoordinator {
         shownOffer = nil
         captureTask?.cancel()
         captureTask = nil
+        paintTask?.cancel()
+        paintTask = nil
+        hideTool = nil
         presenter.hide(animated: true)
         // Not now, ✕ and a tap outside are one count, as the web's (answers: fixed, still_happening).
         if dismissed || answer == .notNow {
@@ -709,6 +840,9 @@ final class FixAskCoordinator {
         fullScreens = []
         captureTask?.cancel()
         captureTask = nil
+        paintTask?.cancel()
+        paintTask = nil
+        hideTool = nil
         generation &+= 1
     }
 }

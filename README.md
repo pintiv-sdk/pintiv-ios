@@ -379,8 +379,10 @@ false, and when the project has feedback turned off.
 
 Each of these follows the project's settings in the pintiv dashboard (App settings › Feedback
 tools; the screenshot feedback prompt and shake are in Buttons & triggers), with no
-app update and no code. New projects start with drawing, My feedback and the screenshot feedback prompt on,
-and with pins, similar feedback and shake off. In the dashboard each feature is On or Off.
+app update and no code. Drawing and My feedback have no switch: they're always on for every project
+(My feedback on the plans that include it), whatever was set before. New projects start with the
+screenshot feedback prompt on, and with pins, similar feedback and shake off. In the dashboard each
+other feature is On or Off.
 
 - **Pins on the screen.** Pinned feedback shows the pins already left on this screen, found by its
   `Pintiv.screen` name (without one, the top view controller's class name), with a ‹ n of N › stepper. Tapping a pin
@@ -447,11 +449,16 @@ project's Appearance and branding settings turn it off; tapping it opens pintiv'
 When the team fixes something a person reported and accepts the fix (Growth and the trial: Fix
 evidence's plans), the person is asked once, in the app, after they run the version the fix shipped
 in: a card rises from the bottom with their own comment, their screenshot's thumbnail (with My
-feedback on) and "The team fixed this in {version}. Is it fixed for you?", with "Yes, it's fixed",
-"Still happening" and "Not now". ✕ or a tap outside it counts as Not now (asked once more, a day
-later at the earliest). "Yes" shows "Thanks! The team will see that it's fixed." for 3 seconds;
-"Still happening" turns the card into a short reply (the text is optional) with "Attach this screen"
-on, masked as Screenshot privacy says, and sends it to the feedback's thread. It never shows while
+feedback on) and "The team changed this in {version}. Does it work for you?" (words that fit ideas
+as well as problems), with "Yes, it works" and "Not yet". ✕ or a tap outside it puts it off for now
+(asked once more, a day later at the earliest). "Yes" shows "Thanks! The team will see that it works."
+for 3 seconds; "Not yet" turns the card into a short reply ("What's missing?", the text is optional)
+with "Attach this screen" on, masked as Screenshot privacy says, and sends it to the feedback's
+thread. Under "Attach this screen", a small picture of the exact image that will be sent, "This is
+what the team gets" and "Hide something", which opens it large in the hide tool: the parts covered
+there are painted into the image on the phone before it's sent, and the uncovered image isn't kept.
+Turned off, the picture goes and no image is sent; when the screen can't be captured, the switch
+goes and the words still send. It never shows while
 feedback or pinned feedback is open, in the first 5 seconds after the app comes to the front, or
 over another pintiv screen. An answer that can't be sent yet waits on the device and goes later,
 like feedback saved offline. Nothing to set up: the server decides when an ask is due, and the app
@@ -459,18 +466,17 @@ needs no code. "Privacy" below lists what it reads and sends.
 
 ## Intro tour
 
-pintiv shows a few tips, once per install, in a dark bubble: where to find Send feedback in your
-app (from the third visit), then, while pinning feedback, where to tap, how to adjust the pin, and what
-happens after the first send. A visit is a launch, or a return after 30 minutes or more away. The
-project's settings can turn the tips off, and give the words for "where to find" (for example
+pintiv shows one tip, once per install, in a dark bubble: where to find Send feedback in your
+app (from the third visit). A visit is a launch, or a return after 30 minutes or more away. The
+project's settings can turn the tip off, and give the words for "where to find" (for example
 "Profile › Send feedback").
 
-Point the first tip at your own Send feedback button or row, and it spotlights it:
+Point the tip at your own Send feedback button or row, and it spotlights it:
 
 ```swift
 Pintiv.tour.anchor(sendFeedbackRow)   // UIKit: held weakly; nil clears it
 SendFeedbackRow().pintivTourAnchor()  // SwiftUI (cornerRadius: optional, 12 pt by default)
-Pintiv.tour.resetPinModeTips()        // the pinned feedback tips show again the next time pinned feedback opens
+Pintiv.tour.resetPinModeTips()        // shows nothing now: the first-time tips were retired (Dec 26, 2026)
 ```
 
 Without an anchor, the tip shows the project's words at the bottom of the screen instead. To have
@@ -543,9 +549,11 @@ a usable answer, the whole Flutter view is covered, at every level.
 "Hide nothing" included, when it gives no complete, settled answer in time** (about 150 ms), and
 when it got its package only while the screenshot waited for another view's answer, or its package
 found it only then (a Flutter view that appeared late, say), so it wasn't asked: the package is the
-only one who knows where its password fields are. A Flutter view no package answers for is covered whole at Hide sensitive fields and at Hide
-passwords and card details only, even with `pintivMasked = false`; at "Hide nothing", nothing Flutter
-draws in it is covered (native password fields in or over it still are).
+only one who knows where its password fields are. In an app with pintiv's Flutter package, a Flutter
+view the package can't answer for at a screenshot is covered whole at every level, "Hide nothing"
+included. In an app without the package, a Flutter view is covered whole at Hide sensitive fields and
+at Hide passwords and card details only, even with `pintivMasked = false`; at "Hide nothing", nothing
+Flutter draws in it is covered (native password fields in or over it still are).
 
 SwiftUI's `.privacySensitive()` isn't seen: it leaves nothing in the view tree the SDK can read.
 Use `SecureField`, one of the `textContentType`s above or `.pintivMask()` instead.
@@ -822,12 +830,14 @@ that uses this SDK directly sends none of it.
   even when shake or the prompt then turns out to be off); when the floating button first shows in a
   launch; on each return to the foreground after feedback was first asked to open in this launch or
   while the floating button is on, whatever the settings' age; for "Is this fixed for you?"'s check
-  (below); and for the intro tour (from the second visit, until its first tip has shown, only when the app
+  (below); and for the intro tour (from the second visit, until its tip has shown, only when the app
   set no tour anchor; at most once a launch, and once a day after a fetch that worked). Bounded as
   under "Open feedback" (once settings are cached, none within 5 seconds of the last and 60 an hour
   at most; one at a time), except that "Is this fixed for you?"'s check asks again at once, at most
   twice, when the settings kept were fetched for someone else (only the 60 an hour bounds it). When the last answer came with an `ETag`, the request carries it as
   `If-None-Match`, and a `304` keeps the settings in use (the `ETag` is kept in memory only).
+  Also, within about a second of a change saved in pintiv's dashboard, while the app is in the
+  foreground (see the next item), at least 1 second apart and within the 60 an hour.
   Besides the project key and the install ID, its headers are the platform
   (`X-Pintiv-Platform: ios`), the SDK version (`X-Pintiv-Sdk-Version`) and the app's bundle ID
   (`X-Pintiv-App-Id`, left out when it isn't a plain bundle ID), and for App Review the kind of
@@ -838,6 +848,13 @@ that uses this SDK directly sends none of it.
   updates and "Is this fixed for you?"; for an open from a Send feedback button named with `placement:`, that name
   (`X-Pintiv-Placement`) and the screen name (`X-Pintiv-Screen`). Nothing else about the user, and
   nothing about the device or the OS.
+- **Changes to the project settings** (`GET /v1/sdk/config/changes?since=<version>`), only while the
+  app is in the foreground with pintiv configured and `isEnabled` on, and once settings already
+  fetched say the server allows it: one request at a time, held by the server up to about 25 seconds
+  and dropped after 60, cancelled at once when the app goes to the background, and after a failure
+  asked again after a random wait up to a backoff from 1 second doubling to 60 (a `429`, a `401` or
+  `403`, or the server's switch off stop it until settings fetched later allow it). It carries the
+  project key, the install ID and the settings' version only (no identity token, no session).
 - **App Review**, in tester builds only (never an App Store install) and while the project's
   setting is on: each screen's key (its `Pintiv.screen` name, else its view controller's class
   name) with the build (platform, version, build number, kind), then, only when pintiv's server
@@ -935,7 +952,7 @@ that uses this SDK directly sends none of it.
   cookie (never past its expiry, never retried; the link is never logged). Only from an older
   server that leaves a detail out, and with My feedback on, the person's own list (as My feedback
   reads it) for the card's thumbnail and date. The answer (`POST
-  /v1/sdk/fix-asks/{id}/answer`, with the app's version): `fixed`, `not_now` (Not now, ✕ or a tap
+  /v1/sdk/fix-asks/{id}/answer`, with the app's version): `fixed`, `not_now` (✕ or a tap
   outside the card) or `still_happening` with the text the person typed (optional, at most 1,000
   characters) and, when "Attach this screen" is left on, a JPEG of the screen behind the card
   (at most 1,600 pixels on its long side, without the keyboard; one over 2 MB is left out and the
@@ -1060,8 +1077,10 @@ can see where people stop and how long each step takes (`POST /v1/sdk/events`, t
 host). The `configure` call itself sends none (counts about saved feedback sent or deleted go
 in the next batch), and no counts at all are sent while `isEnabled` is false.
 
-- **"Is this fixed for you?":** `reporterAskShown`, `reporterAskAnswered` (with `answer`: `fixed` or
-  `still_happening`) and `reporterAskDismissed` (Not now, ✕ or a tap outside). Never the comment,
+- **The question after a release ("Does it work for you?"):** `reporterAskShown`, `reporterAskAnswered` (with `answer`: `fixed` or
+  `still_happening`) and `reporterAskDismissed` (✕ or a tap outside), and in "Not yet"'s reply
+  `reporterAskPreviewShown`, `reporterAskHideOpened` and `reporterAskHideUsed`; `replyNotSentOpenTapped`
+  for Open on the notice that a reply wasn't sent. Never the image, where the boxes are, the comment,
   what was typed, the report or the version.
 - **Which steps:** the events `onEventWithProperties` gives the app (feedback opened, pin placed, comment sheet
   shown, Send tapped, sent, cancelled, feedback saved offline, a tour tip shown, feedback edited,

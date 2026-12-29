@@ -58,6 +58,11 @@ struct DockTextView: UIViewRepresentable {
             guard let coordinator, coordinator.measuredWidth != field.bounds.width else { return }
             coordinator.measure(field)
         }
+        view.onMeasureNow = { [weak coordinator = context.coordinator] field in
+            guard let coordinator else { return false }
+            coordinator.measuredWidth = field.bounds.width
+            return DockTextView.updateHeight(field, binding: coordinator.parent.$height, now: true)
+        }
         view.backgroundColor = .clear
         // 16 pt at the default text size, padded 14/16 as the comment sheet's frames draw it.
         view.font = DockMetrics.uiFont()
@@ -130,9 +135,12 @@ struct DockTextView: UIViewRepresentable {
     #endif
 
     /// The height for the text, from one line to `maxLines` (scrolling past it). Off-layout.
-    static func updateHeight(_ view: UITextView, binding: Binding<CGFloat>) {
+    /// `now`: the binding is set at once (outside a SwiftUI update only, as the sheet's measure
+    /// pass is); otherwise on the next turn. True when the height changed.
+    @discardableResult
+    static func updateHeight(_ view: UITextView, binding: Binding<CGFloat>, now: Bool = false) -> Bool {
         let width = view.bounds.width
-        guard width > 0 else { return }
+        guard width > 0 else { return false }
         let line = view.font?.lineHeight ?? 20
         let insets = view.textContainerInset.top + view.textContainerInset.bottom
         let maxHeight = (line * maxLines + insets).rounded(.up)
@@ -145,9 +153,13 @@ struct DockTextView: UIViewRepresentable {
             // layout reads it again, so a long text never keeps its full height over the buttons.
             view.invalidateIntrinsicContentSize()
         }
-        if abs(binding.wrappedValue - height) > 0.5 {
+        guard abs(binding.wrappedValue - height) > 0.5 else { return false }
+        if now {
+            binding.wrappedValue = height
+        } else {
             DispatchQueue.main.async { binding.wrappedValue = height }
         }
+        return true
     }
 }
 
@@ -164,6 +176,12 @@ final class DockFieldView: UITextView {
     /// Called in layout when the field's width changed since the last layout (the field measures its
     /// height for it).
     var onWidthChange: ((DockFieldView) -> Void)?
+    /// Sets the field's height for its text at once (the sheet's measure pass, before its first
+    /// frame). True when the height changed.
+    var onMeasureNow: ((DockFieldView) -> Bool)?
+
+    /// The sheet measures its content: the field's lines count now, not a turn later.
+    func measureNow() -> Bool { onMeasureNow?(self) ?? false }
     private var lastLaidOutWidth: CGFloat = -1
 
     deinit {
@@ -172,7 +190,15 @@ final class DockFieldView: UITextView {
 
     /// Puts the keyboard on the field: tries now-ish (50 ms) and again until it can, or out of time.
     func requestFocus() {
+        // A request still waiting for its first try stands (the field is made, and asked, as the
+        // dock is measured; the composer then asks again as the dock opens): one request, one
+        // keyboard session.
+        if retry.isPending, !retry.tried {
+            PintivUILog.debug("dock field: keyboard request \(retry.generation) already waiting")
+            return
+        }
         let generation = retry.request(now: CACurrentMediaTime())
+        requestsStarted &+= 1
         PintivUILog.debug("dock field: keyboard request \(generation) (in a window: \(window != nil))")
         observeOtherFields()
         scheduleTimedTries(generation: generation)
@@ -200,6 +226,8 @@ final class DockFieldView: UITextView {
     }
 
     var isFocusPending: Bool { retry.isPending }
+    /// The keyboard requests this field started (one joined to a request already waiting isn't one).
+    private(set) var requestsStarted = 0
 
     override func didMoveToWindow() {
         super.didMoveToWindow()

@@ -193,6 +193,7 @@ final class PinThreadModel: ObservableObject {
             if editText.unicodeScalars.count > PinThread.maxCommentLength {
                 editText = Self.capped(editText, max: PinThread.maxCommentLength)
             }
+            if editState != .idle { saveUnsentEdit() }
         }
     }
 
@@ -208,7 +209,122 @@ final class PinThreadModel: ObservableObject {
             if replyText.unicodeScalars.count > PinThread.maxReplyLength {
                 replyText = Self.capped(replyText)
             }
+            if replyText != oldValue { saveUnsentReply() }
         }
+    }
+
+    // MARK: Unsent words
+
+    /// This item's key in `ThreadUnsent`: what is typed here is kept there as it changes, so a
+    /// thread that closes (a tap outside, another pin, a swipe, leaving the app) shows it again
+    /// when it reopens (`restoreUnsent`). A thread loaded ahead and never shown writes nothing.
+    var unsentKey: String { ThreadUnsent.feedbackKey(pin.id) }
+    private var isRestoring = false
+    /// iOS's background time for a reply, a save or a delete in flight, so leaving the app doesn't
+    /// cut it short (tests give a fake).
+    static var backgroundTasks: OutboxBackgroundTasks = UIKitBackgroundTasks()
+
+    /// The host shows this thread: the words kept for its item come back (the reply's text and
+    /// images, the editor's text, and the last failure's line, so "Try again" sends the same
+    /// reply under the same key).
+    @_optimize(size)
+    func restoreUnsent() {
+        guard !isCancelled, let entry = ThreadUnsent.shared.entry(unsentKey) else { return }
+        isRestoring = true
+        defer { isRestoring = false }
+        if replyText.isEmpty { replyText = entry.replyText }
+        if replyImages.isEmpty { appendImages(entry.replyImages) }
+        if entry.replyFailed, replyState == .idle { replyState = .failed }
+        if entry.replySending, replyState == .idle {
+            // Sent from an earlier card and still on its way: shown sending (never as unsent, so
+            // it can't go twice), and this card hears how it ends.
+            replyState = .sending
+            let sentText = entry.replyKeyText
+            ThreadUnsent.shared.watchReply(unsentKey, owner: self) { [weak self] reply in
+                self?.earlierReplyEnded(reply, sentText: sentText)
+            }
+        }
+        if let text = entry.editText, editState == .idle {
+            editText = text
+            editState = entry.editFailed ? .failed : .editing
+        }
+        if let id = entry.failedReplyDelete, failedReplyId == nil { failedReplyId = id }
+        if entry.feedbackDeleteFailed, ownActionState == .idle { ownActionState = .failed(.delete) }
+    }
+
+    /// A reply sent from an earlier card of this item ended while this one shows: in, it joins the
+    /// thread and the field empties (unless other words were typed since); else "Try again" shows.
+    @_optimize(size)
+    private func earlierReplyEnded(_ reply: PinReply?, sentText: String) {
+        guard !isCancelled, !isClosed, replyState == .sending, replyTask == nil else { return }
+        guard var reply else {
+            replyState = .failed
+            return
+        }
+        reply.isNew = false
+        reply.images = Array(reply.images.prefix(PinThread.maxImages))
+        if var loaded = thread, !loaded.replies.contains(where: { $0.id == reply.id }) {
+            loaded.replies.append(reply)
+            if loaded.replies.count > PinThread.maxReplies {
+                loaded.replies.removeFirst(loaded.replies.count - PinThread.maxReplies)
+            }
+            thread = loaded
+        }
+        if Self.capped(replyText.trimmingCharacters(in: .whitespacesAndNewlines)) == sentText {
+            replyText = ""
+            replyImages = []
+        }
+        replyState = .idle
+    }
+
+    @_optimize(size)
+    private func saveUnsentReply() {
+        // A closed card never writes: the item's words are the open card's now.
+        guard !isRestoring, !isCancelled, !isClosed else { return }
+        let text = replyText
+        let images = replyImages.map(\.data)
+        ThreadUnsent.shared.update(unsentKey) {
+            $0.replyText = text
+            $0.replyImages = images
+        }
+    }
+
+    @_optimize(size)
+    private func saveUnsentEdit() {
+        guard !isRestoring, !isCancelled, !isClosed else { return }
+        let text: String? = editState == .idle ? nil : editText
+        ThreadUnsent.shared.update(unsentKey) {
+            $0.editText = text
+            if text == nil { $0.editFailed = false }
+        }
+    }
+
+    /// A send of this item's starts: its answer is awaited (kept past feedback's close), under
+    /// iOS's background time. Returns the generation it started in.
+    @_optimize(size)
+    private func unsentSendStarted(_ change: (inout ThreadUnsent.Entry) -> Void = { _ in }) -> Int {
+        ThreadUnsent.shared.update(unsentKey) {
+            $0.inFlight += 1
+            change(&$0)
+        }
+        return ThreadUnsent.shared.generation
+    }
+
+    /// A send's answer came: `change` applies (unless a reset came since), and a failure the person
+    /// can no longer see in this thread (it closed, or feedback did) is said in the notice.
+    @_optimize(size)
+    private func unsentSendEnded(_ started: Int, failure: APIFailure?, notice: ThreadUnsent.Failure,
+                                 _ change: (inout ThreadUnsent.Entry) -> Void) {
+        let store = ThreadUnsent.shared
+        guard started == store.generation else { return PinsViewLog.debug("thread: a send ended after a reset") }
+        store.update(unsentKey) {
+            $0.inFlight = max(0, $0.inFlight - 1)
+            change(&$0)
+        }
+        // A reset or a switch cut it short, or the feature went off: nothing to say.
+        guard let failure, ThreadUnsent.isTold(failure), isClosed || isCancelled else { return }
+        if notice == .reply { store.replyFailedUnseen(unsentKey, own: pin.mine) }
+        store.notice(notice)
     }
 
     /// The longest run of whole characters from the start of `text` with at most `max` Unicode
@@ -576,6 +692,7 @@ final class PinThreadModel: ObservableObject {
         guard canEdit, !isCancelled, !isClosed else { return }
         editText = comment
         editState = .editing
+        saveUnsentEdit()
     }
 
     /// The editor's Cancel: back to the comment as it was. Nothing is sent.
@@ -583,6 +700,7 @@ final class PinThreadModel: ObservableObject {
         guard editState != .saving else { return }
         editState = .idle
         editText = ""
+        saveUnsentEdit()
     }
 
     /// The editor's Save (`PATCH /v1/sdk/feedback/{id}`, as the web SDK sends it): the text
@@ -590,6 +708,7 @@ final class PinThreadModel: ObservableObject {
     /// the editor. On success the comment and the pin's preview update and `commentEdited` is
     /// counted; a `409 edit_closed` keeps the text and says the team has replied; any other
     /// failure keeps the editor with "Couldn't save. Try again."
+    @_optimize(size)
     func saveEdit() {
         guard canSaveEdit, let client else { return }
         if waitsForLanding({ [weak self] in self?.saveEdit() }) { return }
@@ -597,12 +716,14 @@ final class PinThreadModel: ObservableObject {
         guard text != comment else { return cancelEdit() }
         editState = .saving
         let id = callId
+        let started = unsentSendStarted { $0.editFailed = false }
+        let hold = BackgroundHold(Self.backgroundTasks, name: "pintiv.edit")
         // Holds the model until the request ends (see `toggleUpvote`): a result that comes after
-        // the popover closed still reaches the pin list.
+        // the popover closed, or after feedback closed, still lands (and a failure is said).
         editTask = Task {
             let result = await client.editFeedback(feedbackId: id, text: text)
-            guard !Task.isCancelled else { return }
-            self.applyEdit(result)
+            self.applyEdit(result, started: started)
+            hold.end()
         }
     }
 
@@ -613,6 +734,7 @@ final class PinThreadModel: ObservableObject {
         startOwnAction(.delete)
     }
 
+    @_optimize(size)
     private func startOwnAction(_ action: OwnAction) {
         guard canStartOwnAction, let client else { return }
         if action == .archive, waitsForLanding({ [weak self] in self?.startOwnAction(.archive) }) { return }
@@ -624,14 +746,22 @@ final class PinThreadModel: ObservableObject {
             }
         }
         let id = callId
+        let started = action == .delete ? unsentSendStarted { $0.feedbackDeleteFailed = false } : nil
+        let hold = action == .delete ? BackgroundHold(Self.backgroundTasks, name: "pintiv.delete") : nil
         // Holds the model until the request ends (see `toggleUpvote`): a result that comes after
-        // the popover closed still takes the pin off.
+        // the popover closed still takes the pin off (a delete's failure after feedback closed is said).
         ownActionTask = Task {
             let result: Result<Void, APIFailure>
             switch action {
             case .archive: result = await client.setArchived(feedbackId: id, archived: true, from: .menu)
             case .delete: result = await client.deleteFeedback(feedbackId: id)
             }
+            if let started {
+                self.unsentSendEnded(started, failure: result.failureValue, notice: .delete) {
+                    $0.feedbackDeleteFailed = result.failureValue.map { ThreadUnsent.isTold($0) && $0 != .editClosed } ?? false
+                }
+            }
+            hold?.end()
             guard !Task.isCancelled else { return }
             self.applyOwnAction(result, action)
         }
@@ -640,14 +770,24 @@ final class PinThreadModel: ObservableObject {
     /// A reply's ⋯ › Delete, once confirmed (`DELETE /v1/sdk/feedback/{id}/replies/{replyId}`):
     /// the reply leaves the thread on success; on failure it stays with "Couldn't delete. Try
     /// again." under it. One at a time.
+    @_optimize(size)
     func deleteReply(id replyId: String) {
         guard let client, !isCancelled, !isClosed, deletingReplyId == nil,
               let reply = replies.first(where: { $0.id == replyId }), canDelete(reply) else { return }
         deletingReplyId = replyId
         failedReplyId = nil
         let id = callId
+        let started = unsentSendStarted { $0.failedReplyDelete = nil }
+        let hold = BackgroundHold(Self.backgroundTasks, name: "pintiv.delete")
+        // Holds the model until the request ends: one that fails after the thread or feedback
+        // closed is said (the person thinks the reply is gone).
         replyDeleteTask = Task {
             let result = await client.deleteReply(feedbackId: id, replyId: replyId)
+            let failure = result.failureValue
+            self.unsentSendEnded(started, failure: failure, notice: failure == .editClosed ? .deleteClosed : .delete) {
+                $0.failedReplyDelete = failure.map { !ThreadUnsent.isTold($0) || $0 == .editClosed ? nil : replyId } ?? nil
+            }
+            hold.end()
             guard !Task.isCancelled else { return }
             self.applyReplyDelete(result, replyId: replyId)
         }
@@ -729,25 +869,23 @@ final class PinThreadModel: ObservableObject {
         loadTask = nil
     }
 
-    /// Every piece of work still running is dropped (nothing reports).
+    /// The session ended: the load, the upvote and the reactions still running are dropped, and
+    /// nothing reports to the host any more. A reply, a save or a delete already sent finishes
+    /// (in iOS's background time): its words are kept until the server has them, and a failure is
+    /// said in the notice (`ThreadUnsent`). A reset or a switch cancels those in the network.
+    @_optimize(size)
     func cancel() {
         isCancelled = true
         loadTask?.cancel()
         upvoteTask?.cancel()
-        replyTask?.cancel()
         reactionTasks.values.forEach { $0.cancel() }
         replyReactionTasks.values.forEach { $0.cancel() }
-        ownActionTask?.cancel()
-        replyDeleteTask?.cancel()
-        editTask?.cancel()
-        editTask = nil
+        // An archive is only hidden for the person: dropped as before.
+        if case .working(.archive) = ownActionState { ownActionTask?.cancel() }
         loadTask = nil
         upvoteTask = nil
-        replyTask = nil
         reactionTasks = [:]
         replyReactionTasks = [:]
-        ownActionTask = nil
-        replyDeleteTask = nil
     }
 
     /// The upvote box, the only way to the upvote: flips at once, and goes back if the server
@@ -844,7 +982,15 @@ final class PinThreadModel: ObservableObject {
         let fitting = usable.prefix(room)
         if usable.count > room { CommentEvents.imageLimitReached() }
         CommentEvents.imagesAttached(count: fitting.count)
-        for data in fitting {
+        appendImages(Array(fitting))
+        if fitting.count < picked.count { PinsViewLog.debug("picked images left out") }
+    }
+
+    /// Adds images to the reply (at most `PinThread.maxImages` in all), their previews decoded off
+    /// the main thread.
+    @_optimize(size)
+    private func appendImages(_ images: [Data]) {
+        for data in images.prefix(max(0, PinThread.maxImages - replyImages.count)) {
             nextImageId += 1
             let id = nextImageId
             replyImages.append(AttachedImage(id: id, data: data))
@@ -857,13 +1003,14 @@ final class PinThreadModel: ObservableObject {
                 self.replyImages[index].preview = preview
             }
         }
-        if fitting.count < picked.count { PinsViewLog.debug("picked images left out") }
+        if !images.isEmpty { saveUnsentReply() }
     }
 
     /// The remove badge on an attached image.
     func removeImage(id: Int) {
         guard replyState != .sending, replyImages.contains(where: { $0.id == id }) else { return }
         replyImages.removeAll { $0.id == id }
+        saveUnsentReply()
         CommentEvents.imageRemoved()
     }
 
@@ -880,6 +1027,7 @@ final class PinThreadModel: ObservableObject {
     }
 
     /// Sends the reply with its images (also the retry after a failure).
+    @_optimize(size)
     func sendReply() {
         personActed()
         guard canSendReply, let client else { return }
@@ -887,20 +1035,35 @@ final class PinThreadModel: ObservableObject {
         // Trimmed, then cut to the request's limit in Unicode scalars, so it never fails for length.
         let text = Self.capped(replyText.trimmingCharacters(in: .whitespacesAndNewlines))
         let images = replyImages.map(\.data)
+        // The key made at the first Send of these words; a retry of the same words sends it again,
+        // so a reply whose answer was lost is posted once.
+        let idempotencyKey = ThreadUnsent.shared.replyKey(unsentKey, text: text, images: images)
         replyState = .sending
         imagesRefused = false
         let id = callId
-        // Holds the model until the request ends (see `toggleUpvote`).
+        let started = unsentSendStarted {
+            $0.replyFailed = false
+            $0.replySending = true
+        }
+        let hold = BackgroundHold(Self.backgroundTasks, name: "pintiv.reply")
+        // Holds the model until the request ends (see `toggleUpvote`), also after the thread or
+        // feedback closed: the words stay until the server has them, and a failure is said.
         replyTask = Task {
-            let result = images.isEmpty
-                ? await client.reply(feedbackId: id, text: text)
-                : await client.reply(feedbackId: id, text: text, images: images)
-            guard !Task.isCancelled else { return }
-            self.applyReply(result, sentImages: !images.isEmpty)
+            let result = await client.reply(feedbackId: id, text: text, images: images, idempotencyKey: idempotencyKey)
+            self.applyReply(result, sentImages: !images.isEmpty, started: started, key: idempotencyKey, text: text)
+            hold.end()
         }
     }
 
     // MARK: Results (main thread)
+
+    /// Its card opens again a moment after it closed (a step back to it): it shows its thread as
+    /// loaded then, whole at once. False: it can't (dropped, or never loaded).
+    func reopen() -> Bool {
+        guard !isCancelled, isClosed, loadState == .loaded else { return false }
+        isClosed = false
+        return true
+    }
 
     private func applyThread(_ result: Result<PinThread, APIFailure>) {
         guard !isCancelled else { return }
@@ -1053,7 +1216,31 @@ final class PinThreadModel: ObservableObject {
         }
     }
 
-    private func applyReply(_ result: Result<PinReply, APIFailure>, sentImages: Bool = false) {
+    @_optimize(size)
+    private func applyReply(_ result: Result<PinReply, APIFailure>, sentImages: Bool = false, started: Int,
+                            key: String, text: String) {
+        let failure = result.failureValue
+        unsentSendEnded(started, failure: failure, notice: .reply) {
+            $0.replySending = false
+            // Words typed since in a reopened card, under another key, are theirs: kept.
+            guard $0.replyKey == key else { return }
+            if failure == nil {
+                // The server has it: the words it took, the images and the key go.
+                if Self.capped($0.replyText.trimmingCharacters(in: .whitespacesAndNewlines)) == text {
+                    $0.replyText = ""
+                    $0.replyImages = []
+                }
+                $0.replyKey = nil
+                $0.replyKeyText = ""
+                $0.replyKeyImages = []
+                $0.replyFailed = false
+            } else if ThreadUnsent.isTold(failure ?? .cancelled) {
+                $0.replyFailed = true
+            }
+        }
+        if started == ThreadUnsent.shared.generation, failure.map(ThreadUnsent.isTold) ?? true {
+            ThreadUnsent.shared.replyEnded(unsentKey, from: self, reply: result.successValue)
+        }
         guard !isCancelled else { return }
         replyTask = nil
         switch result {
@@ -1063,7 +1250,8 @@ final class PinThreadModel: ObservableObject {
             reply.isNew = false
             imagesRefused = sentImages && reply.imagesRefused != nil
             replyImages = []
-            if var loaded = thread {
+            // A retry the server answered with the reply it made already (the same key): once.
+            if var loaded = thread, !loaded.replies.contains(where: { $0.id == reply.id }) {
                 loaded.replies.append(reply)
                 if loaded.replies.count > PinThread.maxReplies {
                     loaded.replies.removeFirst(loaded.replies.count - PinThread.maxReplies)
@@ -1132,7 +1320,18 @@ final class PinThreadModel: ObservableObject {
         }
     }
 
-    private func applyEdit(_ result: Result<FeedbackEdited, APIFailure>) {
+    @_optimize(size)
+    private func applyEdit(_ result: Result<FeedbackEdited, APIFailure>, started: Int) {
+        let failure = result.failureValue
+        unsentSendEnded(started, failure: failure, notice: failure == .editClosed ? .editClosed : .edit) {
+            if failure == nil || failure == .editClosed {
+                // In, or refused for good (the team has acted): nothing left to send.
+                $0.editText = nil
+                $0.editFailed = false
+            } else if ThreadUnsent.isTold(failure ?? .cancelled) {
+                $0.editFailed = true
+            }
+        }
         guard !isCancelled else { return }
         editTask = nil
         switch result {
@@ -1240,6 +1439,10 @@ struct PinThreadView: View {
         return translation.width < 0 ? 1 : -1
     }
 
+    /// Whether a sideways swipe steps to another pin: not while the reply field has the keyboard,
+    /// nor while the comment is being edited.
+    static func takesSwipe(replyFocused: Bool, editing: Bool) -> Bool { !replyFocused && !editing }
+
     var body: some View {
         // The messages scroll; the reply field stays whole under them, with its padding, however
         // short the card is.
@@ -1258,7 +1461,10 @@ struct PinThreadView: View {
             }
         }
         .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-            guard let onStep, let step = Self.swipeStep(value.translation) else { return }
+            // Never while a field has the keyboard: a drag in the text moves the cursor, it doesn't
+            // step to another pin (and take the words away with this card).
+            guard let onStep, Self.takesSwipe(replyFocused: replyFocused, editing: model.isEditing),
+                  let step = Self.swipeStep(value.translation) else { return }
             onStep(step)
         }, including: onStep == nil ? .subviews : .all)
         // One report of both parts (the messages' height as `width`, the reply field's as `height`),
@@ -1985,6 +2191,8 @@ extension VerticalAlignment {
 /// - Upvoted, dark: the accent itself as the fill, with a white chevron and count; an accent too
 ///   light for white is darkened, as little as needed, until white reads at 4.5:1. Its outline is
 ///   the accent made readable on the dark surface, so even a near-black accent keeps its edge.
+/// - The upvoted outline, light or dark, is `accentOutline`, which your own reaction chips share;
+///   in light mode a light accent with under 3:1 on the surface is outlined in the dark ink.
 enum UpvoteBoxColors {
     typealias RGB = StatusChipContrast.RGB
 
@@ -2011,15 +2219,35 @@ enum UpvoteBoxColors {
                           border: theme.outlineVariant)
         }
         let accent = RGB(theme.primary, traits: traits)
+        let border = accentOutline(theme: theme, style: style)
         if dark {
             // White on the accent; the accent darkened (toward black) only when white can't read on it.
             let fill = StatusChipContrast.readable(accent, on: [.white])
-            return Colors(fill: fill.uiColor, chevron: .white, count: .white,
-                          border: StatusChipContrast.readable(accent, on: surfaces).uiColor)
+            return Colors(fill: fill.uiColor, chevron: .white, count: .white, border: border)
         }
         let container = RGB(theme.primaryContainer, traits: traits)
         let text = readable(theme.accentText, on: [container])
-        return Colors(fill: container.uiColor, chevron: text, count: text, border: accent.uiColor)
+        return Colors(fill: container.uiColor, chevron: text, count: text, border: border)
+    }
+
+    /// The least contrast the accent's outline keeps with the card in light mode (WCAG's 3:1 for
+    /// what isn't text).
+    static let outlineContrast: CGFloat = 3
+
+    /// The outline of what's on in the accent (the upvoted box, your own reaction), resolved for
+    /// `style`, on the card's surface at either of the system's levels. Dark: the accent made
+    /// readable on the surface (moved toward white only as far as 4.5:1 needs), so a near-black or
+    /// deep accent keeps its edge. Light: the accent itself, or the dark ink #040838 when a light
+    /// accent has under 3:1 with the surface. Always opaque. Pure.
+    static func accentOutline(theme: PintivTheme, style: UIUserInterfaceStyle) -> UIColor {
+        let dark = style == .dark
+        let traits = dark ? PintivBranding.darkTraits : PintivBranding.lightTraits
+        let elevated = dark ? PintivBranding.darkElevatedTraits : PintivBranding.lightElevatedTraits
+        let surfaces = [RGB(theme.surface, traits: traits), RGB(theme.surface, traits: elevated)]
+        let accent = RGB(theme.primary, traits: traits)
+        if dark { return StatusChipContrast.readable(accent, on: surfaces).uiColor }
+        let lowest = surfaces.map { StatusChipContrast.contrast(accent, $0) }.min() ?? 0
+        return lowest < outlineContrast ? PinEdge.inkColor : accent.uiColor
     }
 }
 
@@ -2157,6 +2385,17 @@ struct StatusChip: View {
     }
 }
 
+/// Your own reaction chip's outline: the upvoted box's (`UpvoteBoxColors.accentOutline`), so it
+/// shows on the card in every accent, light and dark (3:1 or better). Pure.
+enum ReactionChipColors {
+    /// The outline's width, in points.
+    static let edgeWidth: CGFloat = 1
+
+    static func edge(theme: PintivTheme, style: UIUserInterfaceStyle) -> UIColor {
+        UpvoteBoxColors.accentOutline(theme: theme, style: style)
+    }
+}
+
 /// A reaction: the chip "🔥 2" under a message (outlined and tinted when the caller gave it,
 /// tappable over 44 points), or the emoji alone in the picker.
 private struct ReactionButton: View {
@@ -2166,6 +2405,7 @@ private struct ReactionButton: View {
     /// The start of its identifier: `pintiv.thread` (the feedback's) or `pintiv.thread.reply`.
     var identifierPrefix = "pintiv.thread"
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button(action: action) {
@@ -2178,7 +2418,8 @@ private struct ReactionButton: View {
                     .background(RoundedRectangle(cornerRadius: 10)
                         .fill(Color(reaction.reacted ? theme.primaryContainer : theme.surfaceContainer)))
                     .overlay(RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color(theme.primary), lineWidth: reaction.reacted ? 1 : 0))
+                        .strokeBorder(Color(ReactionChipColors.edge(theme: theme, style: colorScheme == .dark ? .dark : .light)),
+                                      lineWidth: reaction.reacted ? ReactionChipColors.edgeWidth : 0))
                     .padding(.vertical, 10)
                     .contentShape(Rectangle())
                     .padding(.vertical, -10)

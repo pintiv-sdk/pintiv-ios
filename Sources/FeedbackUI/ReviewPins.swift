@@ -32,10 +32,21 @@ protocol ReviewPinsClient: AnyObject, Sendable {
     func reviewPins(screen: String, app: AppBuild) async -> Result<[ReviewPin], APIFailure>
     /// `POST /v1/sdk/feedback/{id}/replies` on a review pin.
     func replyToReviewPin(pinId: String, text: String, app: AppBuild) async -> Result<PinReply, APIFailure>
+    /// As above, with the reply's `Idempotency-Key` (the same on every retry of the same text).
+    func replyToReviewPin(pinId: String, text: String, app: AppBuild,
+                          idempotencyKey: String?) async -> Result<PinReply, APIFailure>
     /// `PUT` (on) or `DELETE` (off) a reaction on a review pin (`replyId` nil) or on one of its
     /// replies: the message's reactions after the change.
     func setReviewPinReaction(pinId: String, replyId: String?, reaction: PinReactionKey, on: Bool,
                               app: AppBuild) async -> Result<ReplyReactionState, APIFailure>
+}
+
+extension ReviewPinsClient {
+    /// Fakes that don't look at the key: the reply as before.
+    func replyToReviewPin(pinId: String, text: String, app: AppBuild,
+                          idempotencyKey: String?) async -> Result<PinReply, APIFailure> {
+        await replyToReviewPin(pinId: pinId, text: text, app: app)
+    }
 }
 
 extension PintivNetwork: ReviewPinsClient {}
@@ -285,12 +296,63 @@ final class ReviewPinThreadModel {
             if replyText.unicodeScalars.count > PinThread.maxReplyLength {
                 replyText = PinThreadModel.capped(replyText)
             }
+            if replyText != oldValue, !isRestoring, !isCancelled, !isClosed {
+                let text = replyText
+                ThreadUnsent.shared.update(unsentKey) { $0.replyText = text }
+            }
             onChange?()
         }
     }
 
+    /// The pin's key in `ThreadUnsent`: the typed reply is kept there, and shows again when the
+    /// thread reopens (`restoreUnsent`).
+    var unsentKey: String { ThreadUnsent.reviewPinKey(pin.id) }
+    private var isRestoring = false
+
+    /// The thread shows: the reply kept for this pin comes back (with its last failure's line).
+    @_optimize(size)
+    func restoreUnsent() {
+        guard let entry = ThreadUnsent.shared.entry(unsentKey) else { return }
+        isRestoring = true
+        defer { isRestoring = false }
+        if replyText.isEmpty { replyText = entry.replyText }
+        if entry.replyFailed, replyState == .idle { replyState = .failed }
+        if entry.replySending, replyState == .idle {
+            // Sent from an earlier card and still on its way: shown sending, never as unsent.
+            replyState = .sending
+            let sentText = entry.replyKeyText
+            ThreadUnsent.shared.watchReply(unsentKey, owner: self) { [weak self] reply in
+                guard let self, !self.isClosed, self.replyState == .sending, self.replyTask == nil else { return }
+                guard let reply else { return self.replyState = .failed }
+                self.append(reply)
+                if PinThreadModel.capped(self.replyText.trimmingCharacters(in: .whitespacesAndNewlines)) == sentText {
+                    self.replyText = ""
+                }
+                self.replyState = .idle
+            }
+        }
+    }
+
+    /// Adds `reply` to the thread once (a retry the server answered with the reply it made already
+    /// is the same reply); only the thread's own messages keep reactions.
+    @_optimize(size)
+    private func append(_ reply: PinReply) {
+        var reply = reply
+        reply.images = []
+        guard !replies.contains(where: { $0.id == reply.id }) else { return }
+        var list = replies
+        list.append(reply)
+        if list.count > ReviewPin.maxReplies { list.removeFirst(list.count - ReviewPin.maxReplies) }
+        let gone = reactionStates.keys.filter { key in !key.isEmpty && !list.contains { $0.id == key } }
+        for key in gone { reactionStates[key] = nil }
+        replies = list
+    }
+
+    /// The reply route: the text and its `Idempotency-Key`.
+    typealias Send = @Sendable (_ text: String, _ idempotencyKey: String?) async -> Result<PinReply, APIFailure>
+
     /// The reply route (nil: none, the field can't send).
-    private let send: (@Sendable (String) async -> Result<PinReply, APIFailure>)?
+    private let send: Send?
     /// The reaction routes (nil: no reactions, the add-reaction button doesn't show).
     private let react: React?
     private var replyTask: Task<Void, Never>?
@@ -312,7 +374,12 @@ final class ReviewPinThreadModel {
     /// The clock for "just now" (tests set it).
     var now: () -> Date = Date.init
 
-    init(pin: ReviewPin, send: (@Sendable (String) async -> Result<PinReply, APIFailure>)?, react: React? = nil) {
+    convenience init(pin: ReviewPin, send: (@Sendable (String) async -> Result<PinReply, APIFailure>)?, react: React? = nil) {
+        let keyed: Send? = send.map { send in { @Sendable text, _ in await send(text) } }
+        self.init(pin: pin, keyedSend: keyed, react: react)
+    }
+
+    init(pin: ReviewPin, keyedSend send: Send?, react: React? = nil) {
         self.pin = pin
         let kept = Array(pin.replies.suffix(ReviewPin.maxReplies))
         replies = kept
@@ -473,18 +540,58 @@ final class ReviewPinThreadModel {
 
     /// Sends the reply (also the retry after a failure). Off the main thread; the result comes back
     /// to it.
+    @_optimize(size)
     func sendReply() {
         guard canSendReply, let send else { return }
         let text = PinThreadModel.capped(replyText.trimmingCharacters(in: .whitespacesAndNewlines))
+        // The key made at the first Send of this text: a retry of it sends the same key.
+        let key = ThreadUnsent.shared.replyKey(unsentKey, text: text, images: [])
         replyState = .sending
-        replyTask = Task { [weak self] in
-            let result = await send(text)
-            guard !Task.isCancelled else { return }
-            self?.applyReply(result)
+        let store = ThreadUnsent.shared
+        store.update(unsentKey) {
+            $0.inFlight += 1
+            $0.replyFailed = false
+            $0.replySending = true
+        }
+        let started = store.generation
+        let hold = BackgroundHold(PinThreadModel.backgroundTasks, name: "pintiv.reply")
+        // Holds the model until the answer, also after the thread or pin mode closed: the text stays
+        // until the server has it, and a failure then is said in the notice.
+        replyTask = Task {
+            let result = await send(text, key)
+            self.applyReply(result, started: started, key: key, text: text)
+            hold.end()
         }
     }
 
-    private func applyReply(_ result: Result<PinReply, APIFailure>) {
+    @_optimize(size)
+    private func applyReply(_ result: Result<PinReply, APIFailure>, started: Int, key: String, text: String) {
+        let failure = result.failureValue
+        let store = ThreadUnsent.shared
+        if started == store.generation {
+            store.update(unsentKey) {
+                $0.inFlight = max(0, $0.inFlight - 1)
+                $0.replySending = false
+                // Words typed since in a reopened card, under another key, are theirs: kept.
+                guard $0.replyKey == key else { return }
+                if failure == nil {
+                    if PinThreadModel.capped($0.replyText.trimmingCharacters(in: .whitespacesAndNewlines)) == text {
+                        $0.replyText = ""
+                    }
+                    $0.replyKey = nil
+                    $0.replyKeyText = ""
+                    $0.replyFailed = false
+                } else if ThreadUnsent.isTold(failure ?? .cancelled) {
+                    $0.replyFailed = true
+                }
+            }
+            if let failure, ThreadUnsent.isTold(failure), isClosed {
+                store.replyFailedUnseen(unsentKey, own: false)
+                store.notice(.reply)
+            }
+            if failure.map(ThreadUnsent.isTold) ?? true { store.replyEnded(unsentKey, from: self, reply: result.successValue) }
+        }
+        guard !isCancelled else { return }
         replyTask = nil
         switch result {
         case .success(var reply):
@@ -494,13 +601,7 @@ final class ReviewPinThreadModel {
             // next open (and isn't sent twice).
             onReplied?(reply)
             guard !isClosed else { return }
-            var list = replies
-            list.append(reply)
-            if list.count > ReviewPin.maxReplies { list.removeFirst(list.count - ReviewPin.maxReplies) }
-            // Only the thread's own messages keep reactions.
-            let gone = reactionStates.keys.filter { key in !key.isEmpty && !list.contains { $0.id == key } }
-            for key in gone { reactionStates[key] = nil }
-            replies = list
+            append(reply)
             replyText = ""
             replyState = .idle
         case .failure:
@@ -516,12 +617,11 @@ final class ReviewPinThreadModel {
         onChange = nil
     }
 
-    /// Pin mode ended: a reply or a reaction in flight is dropped (nothing reports).
+    /// Pin mode ended: a reaction in flight is dropped and nothing reports. A reply already sent
+    /// finishes: its text stays until the server has it, and a failure is said in the notice.
     func cancel() {
         close()
         isCancelled = true
-        replyTask?.cancel()
-        replyTask = nil
         reactionTasks.values.forEach { $0.cancel() }
         reactionTasks = [:]
     }
@@ -728,12 +828,23 @@ final class ReviewReactionChip: UIControl {
 
     var title: String? { label.text }
 
+    /// What the chip shows, to redraw its outline when light or dark mode changes.
+    private var shown: PinReaction?
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        guard traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection), let shown else { return }
+        show(shown)
+    }
+
     func show(_ reaction: PinReaction) {
+        shown = reaction
         label.text = "\(reaction.emoji) \(max(0, reaction.count))"
         label.textColor = reaction.reacted ? theme.onPrimaryContainer : theme.onSurface
         backgroundColor = reaction.reacted ? theme.primaryContainer : theme.surfaceContainer
-        layer.borderWidth = reaction.reacted ? 1 : 0
-        layer.borderColor = theme.primary.resolvedColor(with: traitCollection).cgColor
+        layer.borderWidth = reaction.reacted ? ReactionChipColors.edgeWidth : 0
+        let style: UIUserInterfaceStyle = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        layer.borderColor = ReactionChipColors.edge(theme: theme, style: style).cgColor
         accessibilityLabel = PinsStrings.reactionLabel(reaction, showsCount: true)
         invalidateIntrinsicContentSize()
     }
@@ -1003,7 +1114,7 @@ final class PaddedLabel: UILabel {
 /// picker are pin mode's own SwiftUI views, shared, in one `AnyView` host).
 final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate {
     let model: ReviewPinThreadModel
-    private let theme: PintivTheme
+    private(set) var theme: PintivTheme
     /// The card's natural height changed (pin mode lays the popover out again).
     var onHeightChange: (CGFloat) -> Void = { _ in }
     var onClose: () -> Void = {}
@@ -1046,11 +1157,9 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
     }
 
     private func build() {
-        view.backgroundColor = theme.surface
         view.layer.cornerRadius = Self.cornerRadius
         view.layer.cornerCurve = .continuous
         view.layer.borderWidth = 1
-        view.layer.borderColor = theme.outlineVariant.resolvedColor(with: traitCollection).cgColor
         view.clipsToBounds = true
         view.accessibilityIdentifier = "pintiv.reviewThread"
         view.accessibilityLabel = ReviewPinsStrings.threadLabel
@@ -1061,7 +1170,6 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
 
         titleLabel.text = PinsStrings.feedbackTitle
         titleLabel.font = ReviewPinsFont.make(13, .semibold, .footnote)
-        titleLabel.textColor = theme.onSurface
         titleLabel.accessibilityTraits = .header
         scroll.addSubview(titleLabel)
         let symbol = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
@@ -1070,7 +1178,6 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
             (closeButton, "xmark", PinsStrings.close, "pintiv.reviewThread.close"),
         ] {
             button.setImage(UIImage(systemName: name, withConfiguration: symbol), for: .normal)
-            button.tintColor = theme.onSurfaceVariant
             button.accessibilityLabel = label
             button.accessibilityIdentifier = identifier
             scroll.addSubview(button)
@@ -1081,20 +1188,15 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         }])
         moreButton.showsMenuAsPrimaryAction = true
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        divider.backgroundColor = theme.outlineVariant
         divider.isAccessibilityElement = false
         scroll.addSubview(divider)
 
 
-        field.backgroundColor = theme.surfaceContainer
         field.layer.cornerRadius = 20
         field.layer.cornerCurve = .continuous
         scroll.addSubview(field)
         textField.font = ReviewPinsFont.make(15, .regular, .subheadline)
         textField.adjustsFontForContentSizeCategory = true
-        textField.textColor = theme.onSurface
-        // The cursor in the field's own text color, not the window's accent (see `pintivCaret`).
-        textField.tintColor = theme.onSurface
         textField.attributedPlaceholder = NSAttributedString(string: PinsStrings.reply, attributes: [
             .foregroundColor: ReviewPinsColors.placeholder,
         ])
@@ -1110,14 +1212,11 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         sendButton.accessibilityIdentifier = "pintiv.reviewThread.send"
         sendButton.addTarget(self, action: #selector(sendTapped), for: .touchUpInside)
         field.addSubview(sendButton)
-        spinner.color = theme.onPrimary
         spinner.hidesWhenStopped = true
         sendButton.addSubview(spinner)
 
         retryButton.setTitle(PinsStrings.replyFailed, for: .normal)
         retryButton.setImage(UIImage(systemName: "exclamationmark.circle")?.withRenderingMode(.alwaysTemplate), for: .normal)
-        retryButton.tintColor = theme.onErrorContainer
-        retryButton.setTitleColor(theme.onErrorContainer, for: .normal)
         retryButton.titleLabel?.font = ReviewPinsFont.make(13, .medium, .footnote)
         retryButton.contentHorizontalAlignment = .leading
         retryButton.accessibilityHint = PinsStrings.replyFailedHint
@@ -1125,8 +1224,41 @@ final class ReviewPinThreadViewController: UIViewController, UITextFieldDelegate
         retryButton.addTarget(self, action: #selector(sendTapped), for: .touchUpInside)
         scroll.addSubview(retryButton)
 
+        applyColors()
         model.onChange = { [weak self] in PintivFailSafe.run(.pins) { self?.refresh() } }
         refresh()
+    }
+
+    /// The card's own colors, from `theme` (the entries, reactions and send button take it in
+    /// `refresh`).
+    private func applyColors() {
+        view.backgroundColor = theme.surface
+        view.layer.borderColor = theme.outlineVariant.resolvedColor(with: traitCollection).cgColor
+        titleLabel.textColor = theme.onSurface
+        moreButton.tintColor = theme.onSurfaceVariant
+        closeButton.tintColor = theme.onSurfaceVariant
+        divider.backgroundColor = theme.outlineVariant
+        field.backgroundColor = theme.surfaceContainer
+        textField.textColor = theme.onSurface
+        // The cursor in the field's own text color, not the window's accent (see `pintivCaret`).
+        textField.tintColor = theme.onSurface
+        spinner.color = theme.onPrimary
+        retryButton.tintColor = theme.onErrorContainer
+        retryButton.setTitleColor(theme.onErrorContainer, for: .normal)
+    }
+
+    /// A fresh config's Branding while the thread is open: the card, its messages, their
+    /// reactions and the send button take the new colors. What's typed, the focus and the scroll
+    /// position stay.
+    func apply(theme: PintivTheme) {
+        self.theme = theme
+        guard isViewLoaded else { return }
+        PintivFailSafe.run(.pins) {
+            applyColors()
+            let offset = scroll.contentOffset
+            refresh(rebuild: true)
+            scroll.contentOffset = offset
+        }
     }
 
     @objc private func closeTapped() { PintivFailSafe.run(.pins) { onClose() } }

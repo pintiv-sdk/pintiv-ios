@@ -288,12 +288,14 @@ package enum PintivCapture {
         // The views with a provider now: one that got it while the capture waited wasn't asked, and
         // is covered whole at every level (`MaskCollector`), as one that didn't answer in time.
         let providedNow = PintivContentHook.registeredViews(in: windows)
-        var collector = MaskCollector(hiding: hiding, webFields: webFields, content: content, providedViews: providedNow)
+        let wrapper = PintivContentHook.selfDrawingWrapperPresent
+        var collector = MaskCollector(hiding: hiding, webFields: webFields, content: content, providedViews: providedNow,
+                                      selfDrawingWrapper: wrapper)
         var pixelMasks: [CGRect] = []
 
         // First mask pass, before drawing: where private views are on screen right now.
         var preDrawCollector = MaskCollector(hiding: hiding, webFields: webFields, content: content,
-                                             providedViews: providedNow)
+                                             providedViews: providedNow, selfDrawingWrapper: wrapper)
         for window in windows {
             preDrawCollector.collect(in: window, windowFrameOnCanvas: window.frame)
         }

@@ -160,6 +160,8 @@ final class MyFeedbackModel: ObservableObject {
         restoreTasks = [:]
         thread?.cancel()
         thread = nil
+        // Feedback closed: only words the server hasn't confirmed stay (a send in flight or failed).
+        if !FeedbackSession.shared.isOpen { ThreadUnsent.shared.feedbackClosed() }
     }
 
     // MARK: Archived
@@ -222,6 +224,8 @@ final class MyFeedbackModel: ObservableObject {
         // The upvote box counts as in pin mode's thread (👍 in the reactions is an ordinary reaction).
         model.onUpvoteToggled = { on, from in PinsEventLog.emit(on ? .upvoted(from: from) : .unupvoted(from: from)) }
         thread = model
+        // What was typed in this item's thread (here or in pin mode) before it closed comes back.
+        model.restoreUnsent()
         let id = item.id
         let hadNewReply = markSeen(id)
         if hadNewReply {
@@ -279,11 +283,40 @@ final class MyFeedbackModel: ObservableObject {
         case .success(let list):
             items = Array(list.prefix(MyFeedbackItem.maxItems))
             loadState = .loaded
+            if let id = opensThread {
+                opensThread = nil
+                // Its thread, when it's on the list (else the list shows).
+                if let item = items.first(where: { $0.id == id }) { open(item) }
+            }
         case .failure(let failure):
             loadState = .failed
             PintivUILog.debug("my feedback: list failed")
-            if failure == .featureOff { featureWentOff() }
+            if failure == .featureOff {
+                opensThread = nil
+                featureWentOff()
+            } else if let id = opensThread {
+                // Offline (or the list failed): the thread opens anyway, with the words kept in it.
+                opensThread = nil
+                openKept(id)
+            }
         }
+    }
+
+    /// The thread to open once the list is in (Open on the notice that a reply wasn't sent):
+    /// the item's, with the words kept for it.
+    var opensThread: String?
+
+    /// Opens the thread of the person's own feedback `id` without its row (the list didn't load):
+    /// it loads by itself and shows the words kept for it.
+    @_optimize(size) func openKept(_ id: String) {
+        guard !dropIfProjectChanged(), !isClosed, thread == nil, !id.isEmpty else { return }
+        let model = PinThreadModel(pin: PinSummary(id: id, number: 0, x: 0, y: 0, mine: true), statuses: setup.statuses,
+                                   client: pins)
+        model.onUpvoteToggled = { on, from in PinsEventLog.emit(on ? .upvoted(from: from) : .unupvoted(from: from)) }
+        thread = model
+        model.restoreUnsent()
+        model.load()
+        MyFeedbackEvents.emit(.itemOpened)
     }
 
     private func applyArchived(_ result: Result<[MyFeedbackItem], APIFailure>) {

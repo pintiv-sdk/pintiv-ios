@@ -186,8 +186,10 @@ extension APIRequests {
     /// route takes none on a team pin), with the build's headers, which the server matches against
     /// the build the pin is in.
     package static func reviewPinReply(_ credentials: RequestCredentials, pinId: String, text: String,
-                                       app: AppBuild) -> APIRequest? {
-        guard var request = reply(credentials, feedbackId: pinId, text: text) else { return nil }
+                                       app: AppBuild, idempotencyKey: String? = nil) -> APIRequest? {
+        guard var request = reply(credentials, feedbackId: pinId, text: text, idempotencyKey: idempotencyKey) else {
+            return nil
+        }
         request.headers.merge(reviewBuildHeaders(app)) { base, _ in base }
         return request
     }
@@ -227,9 +229,16 @@ extension PintivNetwork {
 
     /// A tester's reply on a review pin (text only).
     package func replyToReviewPin(pinId: String, text: String, app: AppBuild) async -> Result<PinReply, APIFailure> {
+        await replyToReviewPin(pinId: pinId, text: text, app: app, idempotencyKey: nil)
+    }
+
+    /// As above, with the reply's `Idempotency-Key` (the same on every retry of the same text).
+    package func replyToReviewPin(pinId: String, text: String, app: AppBuild,
+                                  idempotencyKey: String?) async -> Result<PinReply, APIFailure> {
         // Something from this install: the next reset() separates the next person.
         resetMarker.markSet()
-        return await sendPinsRequest({ APIRequests.reviewPinReply($0, pinId: pinId, text: text, app: app) },
+        return await sendPinsRequest({ APIRequests.reviewPinReply($0, pinId: pinId, text: text, app: app,
+                                                                  idempotencyKey: idempotencyKey) },
                                      expecting: 201) { PinReply.parse(json: $0.body) }
     }
 

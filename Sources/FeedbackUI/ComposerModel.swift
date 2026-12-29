@@ -89,6 +89,14 @@ final class ComposerModel: ObservableObject {
     @Published private(set) var appUpdatesOn = true
     /// The Updates popover ("Updates go to …") shows above the dock.
     @Published private(set) var showsUpdatesPopover = false
+    /// This comment's own number, never another's in this launch (an object's identity can be
+    /// reused once it is freed): the sheet gives each comment a dock of its own by it.
+    let sheetIdentity: Int = ComposerModel.nextSheetIdentity()
+    private static var lastSheetIdentity = 0
+    private static func nextSheetIdentity() -> Int {
+        lastSheetIdentity &+= 1
+        return lastSheetIdentity
+    }
     /// The Updates switch's frame in window coordinates, from the dock (for the popover's pointer).
     var updatesChipFrame: CGRect? {
         didSet { if updatesChipFrame != oldValue { onUpdatesChipMoved?() } }

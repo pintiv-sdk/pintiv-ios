@@ -12,6 +12,9 @@ extension Pintiv {
     /// The script is `key=value` pairs separated by `;`:
     /// - `submissions=500,201`: the status of each `POST /v1/submissions` in turn (the last one
     ///   repeats; default `201`). Retries are off, so one tap is one request.
+    /// - `replies=500,201`: the status of each `POST /v1/sdk/feedback/{id}/replies` in turn (the
+    ///   last one repeats; `0` is no network); `replyDelay=2`: seconds each reply takes. A retry
+    ///   under the same `Idempotency-Key` gets the reply made then, as the server answers.
     /// - `methods=email,google,apple`: the config's `signIn.methods` (default all three).
     /// - `scheme=pintivsample`: the config's `signIn.callbackScheme` (default `pintivsample`;
     ///   `scheme=` leaves it out). Google and Apple show only when the app also registers it in
@@ -207,6 +210,9 @@ extension Pintiv {
             network.setOutboxEventSink(OutboxEvents.sink)
             // `-pintivDebugOutboxClear YES`: a UI test starts with no saved report (debug only).
             if UserDefaults.standard.bool(forKey: "pintivDebugOutboxClear") { network.outbox?.removeAll() }
+            // `-pintivDebugDraftClear YES`: a UI test starts with no kept draft, so an earlier
+            // test's unsent comment isn't offered back ("Continue your comment?") (debug only).
+            if UserDefaults.standard.bool(forKey: "pintivDebugDraftClear") { network.discardDraft() }
             // `-pintivDebugReviewAskClear YES`: App Review's tip starts not dismissed (debug only).
             if UserDefaults.standard.bool(forKey: "pintivDebugReviewAskClear") { ReviewAskStore.shared.clear() }
             OutboxCoordinator.shared.network = { network }
@@ -268,6 +274,10 @@ extension FeedbackSession {
 /// The stub's script, parsed.
 struct StubScript: Sendable {
     var submissions: [Int] = [201]
+    /// `replies=500,201`: the status of each `POST .../replies` in turn (the last one repeats;
+    /// empty: the pins stub answers each); `0` is no network. `replyDelay=2`: seconds each takes.
+    var replies: [Int] = []
+    var replyDelay: TimeInterval = 0
     var methods: [String] = ["email", "google", "apple"]
     var scheme: String? = "pintivsample"
     var delay: TimeInterval = 0.5
@@ -348,6 +358,11 @@ struct StubScript: Sendable {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
             guard parts.count == 2 else { continue }
             switch parts[0] {
+            case "replies":
+                replies = Array(parts[1].split(separator: ",").compactMap { Int($0) }
+                    .filter { $0 == 0 || (100...599).contains($0) }.prefix(20))
+            case "replyDelay":
+                if let seconds = TimeInterval(parts[1]), seconds.isFinite { replyDelay = min(30, max(0, seconds)) }
             case "submissions":
                 let statuses = parts[1].split(separator: ",").compactMap { Int($0) }.filter { (100...599).contains($0) }
                 if !statuses.isEmpty { submissions = Array(statuses.prefix(20)) }
@@ -490,6 +505,9 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
                                     myFeedbackExtras: script.myFeedbackExtras, archive: archive)
     }
 
+    /// How many replies were posted (for `replies=`).
+    private var replyCount = 0
+
     /// The idempotency keys seen, in order (for the stub's own checks).
     var keysForDebug: [String] { lock.pintivLocked { idempotencyKeys } }
 
@@ -600,6 +618,20 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
                 }
                 if fails {
                     return .success(HTTPResponse(status: 503, headers: json,
+                                                 body: Data(#"{"error":{"code":"internal","message":"stub"}}"#.utf8)))
+                }
+            }
+            // `replies=` and `replyDelay=`: a reply that takes its time, or fails (a server error, or
+            // no network), before the pins stub takes it.
+            if request.method == .post, request.path.hasSuffix("/replies"), !script.replies.isEmpty || script.replyDelay > 0 {
+                if script.replyDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(script.replyDelay * 1_000_000_000)) }
+                let status: Int = lock.pintivLocked {
+                    defer { replyCount += 1 }
+                    return script.replies.isEmpty ? 201 : script.replies[min(replyCount, script.replies.count - 1)]
+                }
+                if status == 0 { return .failure(.network) }
+                if status != 201 {
+                    return .success(HTTPResponse(status: status, headers: json,
                                                  body: Data(#"{"error":{"code":"internal","message":"stub"}}"#.utf8)))
                 }
             }
@@ -752,6 +784,8 @@ final class StubPins: @unchecked Sendable {
     private let lock = NSLock()
     /// Every screen's pins (fixtures first, then own ones), by screen name.
     private var screens: [String: [Pin]] = [:]
+    /// The replies made per `Idempotency-Key` (a retry under one gets the reply made then).
+    private var repliesByKey: [String: PinReply] = [:]
     private var screenOrder: [String] = []
     private var mineOrder: [String] = []
     private var rememberedKeys: Set<String> = []
@@ -912,9 +946,16 @@ final class StubPins: @unchecked Sendable {
         }
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text.unicodeScalars.count <= PinThread.maxReplyLength else { return Self.badRequest }
+        // A retry under the same `Idempotency-Key`: the reply made then, once, as the server answers.
+        let key = request.headers["Idempotency-Key"]
+        if let key, let made = lock.pintivLocked({ repliesByKey[key] }) {
+            return HTTPResponse(status: 201, headers: ["Content-Type": "application/json", "Idempotent-Replayed": "true"],
+                                body: (try? JSONSerialization.data(withJSONObject: replyJSON(made))) ?? Data())
+        }
         let reply = PinReply(id: UUID().uuidString.lowercased(), author: .you, text: text, createdAt: now(), images: images)
         let found: Bool = lock.pintivLocked {
-            updateLocked(id) { pin in
+            if let key, repliesByKey.count < 200 { repliesByKey[key] = reply }
+            return updateLocked(id) { pin in
                 pin.replies.append(reply)
                 if pin.replies.count > PinThread.maxReplies { pin.replies.removeFirst(pin.replies.count - PinThread.maxReplies) }
             }

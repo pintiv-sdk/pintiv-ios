@@ -921,6 +921,18 @@ final class FeedbackSession {
         // A drop (`reset()`, a host switch, `isEnabled = false`, the fail-safe): a text-only send's
         // toast goes too, open session or not.
         if kind == .dropped { SendToastWindow.shared.hide() }
+        // The threads' unsent words: a drop or pintiv turned off takes them all (they are never
+        // the next person's); the app leaving keeps them as they are; × and Done keep only those the
+        // server hasn't confirmed.
+        if kind == .dropped || kind == .turnedOff {
+            ThreadUnsent.shared.dropAll()
+        } else if phase != .idle, kind != .appLeft {
+            ThreadUnsent.shared.feedbackClosed()
+        }
+        // Pin mode closing: a notice's Open that only pin mode could follow goes (once it's closed).
+        if phase != .idle, kind != .dropped, kind != .turnedOff {
+            DispatchQueue.main.async { PintivFailSafe.run(.other) { ThreadUnsent.refreshNoticeOpen() } }
+        }
         guard phase != .idle else {
             // Nothing on screen, but an open may be waiting for its config: a drop (`reset()`, a
             // host switch, pintiv turned off) drops it too, so it never opens afterwards.
@@ -942,6 +954,9 @@ final class FeedbackSession {
         if let held = heldSend {
             heldSend = nil
             if kind == .dropped {
+                // Kept on the device for its sender (it was told "Sent"): its copy written at the
+                // tap becomes a saved report. A reset or another person kept it already.
+                held.model.services.sending.keepHeld(draftId: held.draftId)
                 held.drop()
                 held.model.services.sending.removeDraft(id: held.draftId)
                 held.model.invalidate()
@@ -1077,7 +1092,11 @@ final class FeedbackSession {
 
     /// Closes any open session and drops the test seams. For tests.
     func resetForTests() {
+        OverlayViewController.lastSeenKeyboard = 0
+        OverlayViewController.lastSeenKeyboardSize = .zero
         if isOpen { cancel() }
+        // The threads' unsent words are one test's own.
+        ThreadUnsent.shared.dropAll()
         SendToastWindow.shared.hide()
         lastOpenToVisibleMilliseconds = nil
         keptScreenshot = nil

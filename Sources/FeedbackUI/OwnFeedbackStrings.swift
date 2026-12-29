@@ -40,6 +40,9 @@ enum OwnFeedbackStrings {
     // Failures: the thread stays, and the line shows under the comment (or the reply).
     static let archiveFailed = "Couldn't archive. Try again."
     static let deleteFailed = "Couldn't delete. Try again."
+    // After the thread closed (the notice, feedback open or closed).
+    static let editNotSavedKept = "Your edit wasn't saved. It's kept in its thread to save again."
+    static let deleteFailedOpenIt = "Couldn't delete. Open it to try again."
     static let restoreFailed = "Couldn't restore. Try again."
     static let undoFailed = "Couldn't undo. Try again."
 

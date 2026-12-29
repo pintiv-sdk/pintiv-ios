@@ -85,6 +85,11 @@ struct ChooserContent: Equatable {
     }
 }
 
+extension EntryPresenting {
+    @_optimize(size) func showMyFeedbackAlone(_ model: MyFeedbackModel, scene: UIWindowScene?, theme: PintivTheme, showsPoweredBy: Bool,
+                             onFinish: @escaping @MainActor () -> Void) -> Bool { false }
+}
+
 /// Something that can be cancelled: a timeout (the screenshot banner's).
 @MainActor
 protocol EntryCancellable: AnyObject {
@@ -106,6 +111,10 @@ protocol EntryPresenting: AnyObject {
     func hideChooser(animated: Bool)
     /// Closes the chooser and opens `url` in a Safari view; false when it can't.
     func openLink(_ url: URL, onFinish: @escaping @MainActor () -> Void) -> Bool
+    /// Shows My feedback's sheet by itself (no chooser before it), over pintiv's own screens too, in
+    /// `scene`; false when it can't. `onFinish`: the sheet closed.
+    func showMyFeedbackAlone(_ model: MyFeedbackModel, scene: UIWindowScene?, theme: PintivTheme, showsPoweredBy: Bool,
+                             onFinish: @escaping @MainActor () -> Void) -> Bool
     /// Closes the chooser and shows My feedback's sheet in its place; false when it can't.
     /// `onFinish`: the sheet closed (Done, a swipe down).
     func showMyFeedback(_ model: MyFeedbackModel, theme: PintivTheme, showsPoweredBy: Bool,
@@ -431,6 +440,50 @@ final class EntryCoordinator {
             return
         }
         MyFeedbackEvents.emit(.opened)
+    }
+
+    /// Whether `openMyFeedback(threadId:)` can show My feedback now: nothing of the chooser flow is
+    /// up and the feature is on for this install. Memory only.
+    var canOpenMyFeedback: Bool {
+        guard state == .idle else { return false }
+        let services = servicesProvider()
+        guard let features = services?.features else { return false }
+        let setup = features.featuresSetup()
+        guard featureGate(.myFeedback, setup) else { return false }
+        let store = PintivStore.shared
+        return !MyFeedbackSessionState.shared.isFeatureOff(projectKey: store.read(\.projectKey), apiHost: store.read(\.apiHost),
+                                                           level: setup.levels.myFeedback)
+    }
+
+    /// Open on the notice that a reply wasn't sent: My feedback's sheet by itself, opening the
+    /// thread of the person's feedback `threadId` once the list is in (the words kept in it show in
+    /// its field), or the list with no id. False when it can't show now.
+    @discardableResult
+    @_optimize(size) func openMyFeedback(threadId: String?, scene given: UIWindowScene? = nil) -> Bool {
+        guard state == .idle else { return false }
+        let scene = given ?? PintivCapture.preferredScene()
+        let services = servicesProvider()
+        let setup = services?.features?.featuresSetup()
+        guard let model = makeMyFeedback(services: services, setup: setup) else { return false }
+        let presenter = presenterProvider()
+        generation += 1
+        let session = generation
+        model.opensThread = threadId
+        let shown = presenter.showMyFeedbackAlone(model, scene: scene, theme: brandedTheme(),
+                                                  showsPoweredBy: PoweredBy.isShown(setup),
+                                                  onFinish: { [weak self] in self?.myFeedbackFinished(session: session) })
+        guard shown else {
+            model.close()
+            return false
+        }
+        self.presenter = presenter
+        myFeedback = model
+        state = .myFeedback
+        observeSceneDisconnect(scene)
+        model.load()
+        FloatingButtonController.shared.refresh()
+        MyFeedbackEvents.emit(.opened)
+        return true
     }
 
     private func myFeedbackFinished(session: Int) {

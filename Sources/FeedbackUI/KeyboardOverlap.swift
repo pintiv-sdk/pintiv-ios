@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// How much of the overlay the keyboard covers, from the keyboard's frame in the overlay view's own
 /// coordinates. Pure layout math (no UIKit state), so it can be checked for each screen size and
@@ -40,4 +41,22 @@ enum KeyboardOverlap {
     static func maximum(bounds: CGRect, safeAreaTop: CGFloat) -> CGFloat {
         max(0, bounds.height - safeAreaTop - minimumRoomAbove)
     }
+
+    /// The keyboard a new comment's sheet rises onto before the keyboard's own notification says:
+    /// the last one seen in this launch (`seen`, above 0), else the system keyboard's usual share of
+    /// a phone's screen (its letters and its suggestions bar: 336 of 874 points upright, about half
+    /// the height turned). Within `maximum`.
+    static func expected(seen: CGFloat, bounds: CGRect, safeAreaTop: CGFloat) -> CGFloat {
+        let limit = maximum(bounds: bounds, safeAreaTop: safeAreaTop)
+        if seen.isFinite, seen > 0 { return min(seen, limit).rounded() }
+        guard bounds.height.isFinite, bounds.height > 0 else { return 0 }
+        // A little under the system keyboard's usual share, so the real one only ever lifts the
+        // sheet the rest of the way (never down again).
+        let share: CGFloat = bounds.height >= bounds.width ? 0.36 : 0.47
+        return min((bounds.height * share).rounded(), limit)
+    }
+
+    /// The system keyboard's own rise: its length and its curve (the notification's raw value).
+    static let riseDuration: TimeInterval = 0.35
+    static let riseCurve: UInt = 7
 }

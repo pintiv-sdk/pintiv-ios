@@ -131,6 +131,34 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         return true
     }
 
+    /// My feedback by itself: its own window (above pintiv's feedback overlay, so Open on a notice
+    /// shows it over pin mode too), then the sheet as from the chooser.
+    @_optimize(size) func showMyFeedbackAlone(_ model: MyFeedbackModel, scene: UIWindowScene?, theme: PintivTheme, showsPoweredBy: Bool,
+                             onFinish: @escaping @MainActor () -> Void) -> Bool {
+        guard let scene, scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive else {
+            return false
+        }
+        tearDownAll()
+        self.scene = scene
+        let window = PintivOverlayWindow(scene: scene)
+        window.windowLevel = Self.myFeedbackAloneLevel
+        window.accessibilityIdentifier = "pintiv.myFeedbackWindow"
+        window.rootViewController = EntryRootViewController()
+        window.applyPintivAppearance(theme)
+        previousKeyWindow = scene.windows.first { $0.isKeyWindow && $0 !== window }
+        window.isHidden = false
+        window.makeKey()
+        chooserWindow = window
+        guard showMyFeedback(model, theme: theme, showsPoweredBy: showsPoweredBy, onFinish: onFinish) else {
+            removeChooserWindow()
+            return false
+        }
+        return true
+    }
+
+    /// My feedback by itself sits above pintiv's feedback overlay (alert + 1), under the pills (alert + 3).
+    static let myFeedbackAloneLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 2)
+
     func showMyFeedback(_ model: MyFeedbackModel, theme: PintivTheme, showsPoweredBy: Bool,
                         onFinish: @escaping @MainActor () -> Void) -> Bool {
         guard let window = chooserWindow, let root = window.rootViewController else { return false }

@@ -108,10 +108,14 @@ extension PintivNetwork {
         let still = answer == .stillHappening
         // A screenshot over the API's 2 MB for an answer's image isn't kept: the answer goes without it.
         let screenshot = still ? image.flatMap { $0.count <= Self.maxFixAnswerImageBytes ? $0 : nil } : nil
+        // The answer's `Idempotency-Key`, made now: a saved answer's ID, so every try of it sends
+        // the same key and the server makes the answer once.
+        let key = UUID().uuidString.lowercased()
         guard let store = fixAnswers, let user = fixAnswerUser(credentials) else {
             // Nowhere to keep it (no folder, or the Keychain can't be read now): one try, as it is.
             let result: Result<Void, APIFailure> = await sendPinsRequest({
-                APIRequests.fixAskAnswer($0, askId: askId, answer: answer, text: text, image: screenshot, app: app)
+                APIRequests.fixAskAnswer($0, askId: askId, answer: answer, text: text, image: screenshot, app: app,
+                                         idempotencyKey: key)
             }, expecting: 200) { _ in () }
             if case .success = result { return .sent }
             return .dropped
@@ -120,7 +124,7 @@ extension PintivNetwork {
         if still, let text = APIRequests.fixAnswerText(text) { meta["text"] = text }
         if let version = app?.version { meta["appVersion"] = version }
         guard let body = try? JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys]) else { return .dropped }
-        let item = OutboxItem(id: UUID().uuidString, idempotencyKey: askId, createdAt: clock.now(),
+        let item = OutboxItem(id: key, idempotencyKey: askId, createdAt: clock.now(),
                               projectKey: credentials.projectKey, scope: credentials.scope,
                               apiBase: credentials.base?.urlString ?? "", installId: credentials.installId,
                               who: user.who, sessionHash: user.session, meta: body, screenshotBytes: 0, comment: "",
@@ -128,7 +132,8 @@ extension PintivNetwork {
         guard store.add(item, screenshot: screenshot).saved, let saved = store.item(id: item.id) else {
             // It couldn't be written (a full disk): one try, as it is.
             let result: Result<Void, APIFailure> = await sendPinsRequest({
-                APIRequests.fixAskAnswer($0, askId: askId, answer: answer, text: text, image: screenshot, app: app)
+                APIRequests.fixAskAnswer($0, askId: askId, answer: answer, text: text, image: screenshot, app: app,
+                                         idempotencyKey: key)
             }, expecting: 200) { _ in () }
             if case .success = result { return .sent }
             return .dropped
@@ -176,7 +181,8 @@ extension PintivNetwork {
         let app = meta["appVersion"].flatMap { AppBuild(version: $0, buildNumber: "0") }
         guard let answer = meta["answer"].flatMap(FixAskAnswer.init(rawValue:)),
               let request = APIRequests.fixAskAnswer(credentials, askId: item.idempotencyKey, answer: answer,
-                                                     text: meta["text"], image: image, app: app) else {
+                                                     text: meta["text"], image: image, app: app,
+                                                     idempotencyKey: item.id) else {
             _ = store.remove(id: item.id)
             return .dropped
         }

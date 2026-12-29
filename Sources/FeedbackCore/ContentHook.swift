@@ -196,6 +196,12 @@ public enum PintivContentHook {
 
     static var entries: [Entry] = []
 
+    /// True once a wrapper for a toolkit that draws every pixel itself (pintiv's Flutter package) said
+    /// it is in the app: a view of that toolkit it doesn't answer for at a capture (its finder found
+    /// none) is then covered whole at every level, "Hide nothing" included (`MaskCollector`). Without
+    /// the wrapper, such a view is covered at the other levels only.
+    public static var selfDrawingWrapperPresent = false
+
     /// Registers `provider` for `view`, replacing any earlier one for that view. Safe to call again.
     @_optimize(size)
     public static func register(_ provider: PintivContentProvider, for view: UIView) {
@@ -233,13 +239,13 @@ public enum PintivContentHook {
 
     /// The provider that answers for `view`: registered for it, found for it by a finder, or by a views finder.
     @_optimize(size)
-    static func provider(for view: UIView) -> PintivContentProvider? {
+    package static func provider(for view: UIView) -> PintivContentProvider? {
         entries.first(where: { $0.view === view || $0.found.contains { $0.view === view } })?.provider
     }
 
     /// Points each finder's entry at its view now (nil when there is none).
     @_optimize(size)
-    static func refreshFinders() {
+    package static func refreshFinders() {
         for index in entries.indices {
             if let viewsFinder = entries[index].viewsFinder {
                 var views: [UIView] = []
@@ -346,6 +352,21 @@ public enum PintivContentHook {
             let valid = entry.answer.flatMap { ContentAnswerCheck.validated($0, for: view, requireSettled: false) }
             lastAnswers.set(valid, for: view, at: now)
         }
+    }
+}
+
+extension PintivContentHook {
+    /// Keeps `answer`, asked while `view`'s content scrolls under pin mode, as the view's last answer
+    /// for placing pins (validated without the settled rule: the content is moving). An answer that
+    /// isn't usable leaves the last one as it was. True when it was kept.
+    @discardableResult
+    @_optimize(size)
+    package static func rememberLive(_ answer: PintivContentAnswer?, for view: UIView) -> Bool {
+        guard let answer, let valid = ContentAnswerCheck.validated(answer, for: view, requireSettled: false) else {
+            return false
+        }
+        lastAnswers.set(valid, for: view, at: CACurrentMediaTime())
+        return true
     }
 }
 

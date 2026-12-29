@@ -73,6 +73,13 @@ package struct RemoteConfig: Sendable, Equatable {
     /// in an answer to a request that identified the person (the identity token, the session or
     /// the install), and only for them: memory only, forgotten with `appUpdates`.
     package var fixAsk: FixAsk?
+    /// `configVersion`: the app's config version, moved by every save that changes this config.
+    /// Opaque (compared for equality only, and sent back as `since` to the change signal). Nil when
+    /// absent or not of the API's form (`digits.digits`).
+    package var configVersion: String?
+    /// `configChanges.enabled`: whether the SDK may wait on the change signal. False when absent
+    /// (an older server) or malformed.
+    package var configChangesEnabled: Bool = false
 
     package static let defaultMaxUploadBytes = 5_242_880
     static let maxExcludedScreens = 500
@@ -149,6 +156,19 @@ package struct RemoteConfig: Sendable, Equatable {
         buildReview = BuildReviewConfig.parse(object["reviewBuild"])
         stuckSignals = PinsJSON.bool(object["stuckSignals"]) ?? false
         fixAsk = FixAsk.parse(object["fixAsk"])
+        configVersion = RemoteConfig.validConfigVersion(object["configVersion"])
+        configChangesEnabled = PinsJSON.bool((object["configChanges"] as? [String: Any])?["enabled"]) ?? false
+    }
+
+    /// The config version when it is the API's form, `^[0-9]{1,18}\.[0-9]{1,18}$` (ASCII digits
+    /// only); nil for anything else.
+    package static func validConfigVersion(_ value: Any?) -> String? {
+        guard let text = value as? String, text.utf8.count <= 37 else { return nil }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ part in
+            (1...18).contains(part.utf8.count) && part.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+        }) else { return nil }
+        return text
     }
 
     /// `appName` trimmed, when it is a string of 1 to `maxAppNameLength` characters with no
@@ -258,6 +278,9 @@ package enum ConfigFetchKind: Sendable, Equatable {
     /// The check for "Is this fixed for you?" when the copy kept was fetched for someone else:
     /// within the hourly bound only.
     case person
+    /// The change signal said the config changed: asked at most one request every
+    /// `ConfigStore.changeFetchGap`, within the hourly bound.
+    case change
 
     /// The shortest time between two requests for an ask of this kind.
     package var gap: TimeInterval {
@@ -265,6 +288,7 @@ package enum ConfigFetchKind: Sendable, Equatable {
         case .moment: return ConfigStore.minFetchGap
         case .other: return ConfigStore.otherFetchGap
         case .person: return 0
+        case .change: return ConfigStore.changeFetchGap
         }
     }
 }
@@ -294,6 +318,9 @@ package final class ConfigStore: @unchecked Sendable {
     package static let minFetchGap: TimeInterval = 5
     /// No request within this long of the last one, for any other ask (`ConfigFetchKind.other`).
     package static let otherFetchGap: TimeInterval = 30
+    /// No request within this long of the last one, for a change the change signal announced
+    /// (`ConfigFetchKind.change`).
+    package static let changeFetchGap: TimeInterval = 1
     /// At most this many requests in any hour: half the API's per-install limit (120 an hour).
     package static let maxFetchesPerHour = 60
     /// A request that hasn't answered by then is dropped (and cancelled), so a stalled one can't
@@ -354,15 +381,46 @@ package final class ConfigStore: @unchecked Sendable {
     private var delivering = false
     /// The newest answer that came in while another was being delivered (older ones are skipped).
     private var pendingDelivery: (config: RemoteConfig, scope: String)?
+    /// Called, off the main thread and with no lock held, when a `304` kept the copy: the config
+    /// kept and its scope (the change signal learns the copy is still the API's).
+    private let onRevalidated: (@Sendable (RemoteConfig, String) -> Void)?
+    /// The `Retry-After` of the last request that failed with one (`429`, `503`), in seconds; nil
+    /// after any other end. Guarded by `lock`.
+    private var lastRetryAfter: TimeInterval?
 
     package init(clock: PintivClock,
                  timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
                      try await Task.sleep(nanoseconds: PintivNumber.nanoseconds(seconds))
                  },
-                 onFetched: (@Sendable (RemoteConfig, String) -> Void)? = nil) {
+                 onFetched: (@Sendable (RemoteConfig, String) -> Void)? = nil,
+                 onRevalidated: (@Sendable (RemoteConfig, String) -> Void)? = nil) {
         self.clock = clock
         self.timeoutWait = timeoutWait
         self.onFetched = onFetched
+        self.onRevalidated = onRevalidated
+    }
+
+    /// The `Retry-After` the last failed request came with (seconds), nil when it had none or the
+    /// last request didn't fail.
+    package var retryAfterOfLastFailure: TimeInterval? {
+        lock.pintivLocked { lastRetryAfter }
+    }
+
+    /// How long until the bounds of `kind` let a new request start for this scope: 0 when one
+    /// may start now (or one is running), else the time to the end of the gap, or to the moment
+    /// the oldest request of the last hour leaves the hourly bound.
+    package func waitBeforeRefresh(scope: String, kind: ConfigFetchKind) -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        if let inFlight, inFlight.key == scope { return 0 }
+        let now = clock.now()
+        guard !mayStartLocked(scope: scope, now: now, gap: kind.gap) else { return 0 }
+        var wait: TimeInterval = 0
+        if let last = fetchTimes.last { wait = max(wait, kind.gap - now.timeIntervalSince(last)) }
+        if fetchTimes.count >= ConfigStore.maxFetchesPerHour, let oldest = fetchTimes.first {
+            wait = max(wait, 3600 - now.timeIntervalSince(oldest))
+        }
+        return min(3600, max(0.1, wait))
     }
 
     private func lifetime(of config: RemoteConfig) -> TimeInterval {
@@ -483,7 +541,7 @@ package final class ConfigStore: @unchecked Sendable {
         let task = Task.detached(priority: .userInitiated) { [weak self] () -> RemoteConfig? in
             let result = await ConfigStore.send(request, transport: transport, timeoutWait: timeoutWait)
             guard let self else { return nil }
-            var answer = Answer.failed
+            var answer = Answer.failed(retryAfter: nil)
             if case .success(let response) = result {
                 if response.status == 200, var config = RemoteConfig(json: response.body) {
                     // The person's updates are theirs alone: tied to the token the request carried
@@ -496,6 +554,9 @@ package final class ConfigStore: @unchecked Sendable {
                     answer = .config(config, etag: ConfigStore.validETag(response.headers["etag"]))
                 } else if response.status == 304, etag != nil {
                     answer = .unchanged
+                } else if response.status == 429 || response.status == 503 {
+                    answer = .failed(retryAfter: RetryAfter.seconds(response.headers["retry-after"],
+                                                                    now: Date()))
                 }
             }
             // What was kept (without the person's updates and ask when they were forgotten
@@ -505,6 +566,8 @@ package final class ConfigStore: @unchecked Sendable {
             }
             if case .config = answer, let config = stored.config, let number = stored.number {
                 self.deliver(config, scope: key, number: number)
+            } else if case .unchanged = answer, let config = stored.config {
+                self.onRevalidated?(config, key)
             }
             return stored.config
         }
@@ -527,7 +590,9 @@ package final class ConfigStore: @unchecked Sendable {
         case config(RemoteConfig, etag: String?)
         /// `304 Not Modified` to a conditional request: the copy in use is still the API's.
         case unchanged
-        case failed
+        /// No config: a network error, a timeout or another status (with its `Retry-After`, for a
+        /// `429` or `503` that sent one).
+        case failed(retryAfter: TimeInterval?)
     }
 
     /// An `ETag` worth sending back: printable ASCII, at most `maxETagLength` characters.
@@ -599,6 +664,7 @@ package final class ConfigStore: @unchecked Sendable {
         defer { lock.unlock() }
         guard inFlight?.id == id else { return nil }
         inFlight = nil
+        if case .failed(let retryAfter) = answer { lastRetryAfter = retryAfter } else { lastRetryAfter = nil }
         let forgetsAppUpdates = forgetsAppUpdatesOfRunning == id
         if forgetsAppUpdates { forgetsAppUpdatesOfRunning = nil }
         switch answer {

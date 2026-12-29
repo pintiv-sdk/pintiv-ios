@@ -46,6 +46,8 @@ final class PinsLayerView: UIView {
 final class NumberedPinView: UIControl {
     /// Where it was when a scroll's offset-only frames began (nil: it doesn't follow them).
     var liveStart: CGPoint?
+    /// Its thread's card height as last laid out (0: not yet), to plan its next open.
+    var cardHeight: CGFloat = 0
     static let diameter: CGFloat = 28
     static let touchSide: CGFloat = 44
     /// The fixed pin's green (the design's #15803D; white on it reads at 5:1).
@@ -606,6 +608,32 @@ final class PinsModeController: NSObject {
     private var threadSizer: ((CGFloat) -> CGFloat)?
     private var threadPopover: PinThreadPopoverView?
     private var threadHeight: CGFloat = 0
+    /// The open card's side of its pin (true: below it), once its height is known: kept for this
+    /// open, so a card never flips sides as its content comes in.
+    private var threadPointsUp: Bool?
+    /// The next card's side and height, decided before anything moves (`bringToMiddleAndOpen`): it
+    /// opens there, the app having scrolled once to where it fits whole. Nil: none decided.
+    private var plannedCard: (pinId: String, pointsUp: Bool, height: CGFloat)?
+    /// The thread whose card closed last, loaded: opened again within `InstantPins.prefetchFresh` (a
+    /// step back to it), it reopens with its thread whole at once. One only; dropped on a new page.
+    private var keptModel: PinThreadModel?
+    private var keptAt = Date.distantPast
+    /// The next card fades in at its place (a step, a marker, a tap): set until it is placed.
+    private var fadesInNextCard = false
+    /// The card open when a step started, closed but left in sight (taking no touches, hidden from
+    /// VoiceOver): it stays on screen while the app moves, until the next card is placed and fades
+    /// in over it (never an empty gap).
+    private(set) var heldCard: UIView?
+    /// The held card's hosting controller, let go with it.
+    private var heldHost: UIViewController?
+    /// The held card's pin: a step back to it reopens it in place, not another opening.
+    private var heldThreadPinId: String?
+    private var heldCardGeneration = 0
+    /// How long a held card waits at most for the next one (a jump that opens nothing).
+    static let heldCardTimeout: TimeInterval = 1.2
+    /// The stepper's "N of M" during a jump: the value it goes to, shown from the jump's start, so
+    /// it changes once (the live order may shift while the app moves).
+    private var jumpValue: (selected: Int, total: Int)?
     /// The open thread's natural height, as its view reported it. For tests.
     var threadNaturalHeightForTests: CGFloat { threadHeight }
     private(set) weak var filtersHost: UIViewController?
@@ -848,6 +876,10 @@ final class PinsModeController: NSObject {
     /// The threads loaded ahead go (a new page, pin mode's end); `id`: only that pin's.
     @inline(never)
     func clearAhead(_ id: String? = nil) {
+        if id == nil {
+            keptModel?.cancel()
+            keptModel = nil
+        }
         var kept: [PinThreadModel] = []
         for model in ahead {
             if id == nil || model.pin.id == id { model.cancel() } else { kept.append(model) }
@@ -1130,8 +1162,33 @@ final class PinsModeController: NSObject {
         filterButton.isEnabled = true
         filterButton.accessibilityTraits = .button
         stepper.isHidden = controlsHidden || pins.isEmpty
-        markerAbove.isHidden = controlsHidden || offscreenPins(above: true).isEmpty
-        markerBelow.isHidden = controlsHidden || offscreenPins(above: false).isEmpty
+        markerAbove.isHidden = controlsHidden || holdsMarkers || offscreenPins(above: true).isEmpty
+        markerBelow.isHidden = controlsHidden || holdsMarkers || offscreenPins(above: false).isEmpty
+    }
+
+    /// The comment sheet is on its way down: "↑ N above" and "↓ N below" wait until it has closed.
+    private(set) var holdsMarkers = false
+
+    func holdMarkers() {
+        guard !holdsMarkers else { return }
+        holdsMarkers = true
+        applyVisibility()
+    }
+
+    /// The sheet has closed: the markers show, fading in (Reduce Motion too: a fade is no movement).
+    @_optimize(size)
+    func releaseMarkers(animated: Bool) {
+        guard holdsMarkers else { return }
+        holdsMarkers = false
+        guard !isTornDown else { return }
+        applyVisibility()
+        let shown = [markerAbove, markerBelow].filter { !$0.isHidden }
+        guard animated, !shown.isEmpty else { return }
+        let alpha = controlsAlpha
+        shown.forEach { $0.alpha = 0 }
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            shown.forEach { $0.alpha = alpha }
+        }
     }
 
     /// While a finger is down, every control fades (inside the overlay's animation).
@@ -1158,6 +1215,7 @@ final class PinsModeController: NSObject {
             guard point.x.isFinite, point.y.isFinite else { continue }
             view.bounds = CGRect(x: 0, y: 0, width: NumberedPinView.touchSide, height: NumberedPinView.touchSide)
             view.center = point
+            Self.applyClip(placement.clip, to: view, geometry: geometry)
         }
         for view in reviewPinViews {
             guard let pin = reviewPins.first(where: { $0.id == view.pinId }) else { continue }
@@ -1203,8 +1261,16 @@ final class PinsModeController: NSObject {
         stepperFrame = PinsWin.place([stepperFrame], avoiding: pinRects, within: band, axis: .horizontal).first ?? stepperFrame
         stepper.frame = stepperFrame
 
-        // The markers: below the strip and above the stepper, at their first pin's x.
+        // "↑ N above": always in the top row, centered between × and the filter button (fitted to
+        // the room between them). "↓ N below": above the stepper, at its first pin's x.
+        let topRow = Self.markerAboveFrame(close: placedClose, filter: filterButton.isHidden ? nil : filterButton.frame,
+                                           bounds: bounds, preferredWidth: markerAbove.preferredWidth,
+                                           keepOut: strip.keepOut)
         for marker in [markerAbove, markerBelow] {
+            if marker.isAbove {
+                marker.frame = topRow
+                continue
+            }
             let width = min(marker.preferredWidth, band.width)
             let first = nearestOffscreenPin(above: marker.isAbove)
             let targetX = first.flatMap { placements[$0.id] }.map { geometry.overlayPoint(forNormalized: $0.normalized).x }
@@ -1233,6 +1299,61 @@ final class PinsModeController: NSObject {
         liftMarkerBelow()
         layoutThread()
         return placedClose
+    }
+
+    /// A pin near a bar drawn over its list is cut where its content stops showing (`clip`, 0 to 1
+    /// of the screenshot); otherwise nothing masks it.
+    @_optimize(size)
+    static func applyClip(_ clip: CGRect?, to view: UIView, geometry: CanvasGeometry) {
+        guard let clip else {
+            if view.layer.mask != nil { view.layer.mask = nil }
+            return
+        }
+        let topLeft = geometry.overlayPoint(forNormalized: CGPoint(x: clip.minX, y: clip.minY))
+        let bottomRight = geometry.overlayPoint(forNormalized: CGPoint(x: clip.maxX, y: clip.maxY))
+        guard topLeft.x.isFinite, topLeft.y.isFinite, bottomRight.x.isFinite, bottomRight.y.isFinite,
+              let parent = view.superview else { return }
+        let inParent = CGRect(x: topLeft.x, y: topLeft.y, width: max(0, bottomRight.x - topLeft.x),
+                              height: max(0, bottomRight.y - topLeft.y))
+        let local = view.convert(inParent, from: parent)
+        let mask = view.layer.mask ?? CALayer()
+        mask.backgroundColor = UIColor.black.cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.frame = local
+        CATransaction.commit()
+        if view.layer.mask !== mask { view.layer.mask = mask }
+    }
+
+    /// "↑ N above"'s place: in the top row, level with ×, centered between × and the filter button
+    /// (the screen's middle when there is no filter button), never over either (8 pt clear).
+    /// A camera cutout between them (`keepOut`, the top row on the status bar's): the marker goes just
+    /// below it instead, still centered, so the cutout never hides it.
+    @_optimize(size)
+    static func markerAboveFrame(close: CGRect, filter: CGRect?, bounds: CGRect, preferredWidth: CGFloat,
+                                 keepOut: CGRect? = nil) -> CGRect {
+        let height = PinsEdgeMarker.height
+        let gap: CGFloat = 8
+        let left: CGFloat, right: CGFloat
+        if let filter {
+            left = min(close.maxX, filter.maxX) + gap
+            right = max(close.minX, filter.minX) - gap
+        } else {
+            // × alone: the middle of the screen, as wide as stays clear of × on both sides.
+            let half = bounds.midX - (close.midX < bounds.midX ? close.maxX : bounds.maxX - close.minX) - gap
+            left = bounds.midX - max(0, half)
+            right = bounds.midX + max(0, half)
+        }
+        let room = max(0, right - left)
+        let width = min(preferredWidth, room)
+        let x = ((left + right) / 2 - width / 2).rounded()
+        let y = (close.midY - height / 2).rounded()
+        let frame = CGRect(x: x, y: y, width: width, height: height)
+        guard let keepOut, !keepOut.isNull, keepOut.intersects(frame) else { return frame }
+        // Under the cutout: centered on the screen below it, as wide as the screen allows.
+        let below = min(preferredWidth, max(0, bounds.width - 2 * 16))
+        return CGRect(x: (bounds.midX - below / 2).rounded(), y: (keepOut.maxY + gap).rounded(), width: below,
+                      height: height)
     }
 
     /// Lays out again with the last strip (the canvas zoomed or panned).
@@ -1298,6 +1419,9 @@ final class PinsModeController: NSObject {
     @_optimize(size)
     func clearSelection() {
         selectedIndex = nil
+        // A jump the person took over (a drag of the app) is over: its count and its held card go.
+        jumpValue = nil
+        dropHeldCard()
         updateStepper()
     }
 
@@ -1316,7 +1440,11 @@ final class PinsModeController: NSObject {
 
     @_optimize(size)
     private func updateStepper() {
-        stepper.setValue(selected: selectedPosition.map { $0 + 1 }, total: pins.count)
+        if let jumpValue {
+            stepper.setValue(selected: jumpValue.selected, total: jumpValue.total)
+        } else {
+            stepper.setValue(selected: selectedPosition.map { $0 + 1 }, total: pins.count)
+        }
         stepper.isHidden = isSuppressed || isComposing || isSteppedAside || pins.isEmpty
     }
 
@@ -1343,6 +1471,7 @@ final class PinsModeController: NSObject {
         // One pin whose thread is already open: nothing changes, so nothing is felt.
         let wasShowing = isThreadOpen && selectedIndex == index
         selectedIndex = index
+        jumpValue = (position + 1, count)
         updateStepper()
         bringToMiddleAndOpen(pins[index], movesFocus: !fromAdjustable) { [weak self] in
             guard let self else { return }
@@ -1358,26 +1487,58 @@ final class PinsModeController: NSObject {
     @_optimize(size)
     @_semantics("optimize.sil.specialize.generic.never") @inline(never)
     private func bringToMiddleAndOpen(_ pin: PinSummary, movesFocus: Bool, then: @escaping () -> Void) {
+        holdCardForJump()
+        planAndJump(pin, movesFocus: movesFocus, then: then)
+    }
+
+    @_optimize(size)
+    @_semantics("optimize.sil.specialize.generic.never") @inline(never)
+    private func planAndJump(_ pin: PinSummary, movesFocus: Bool, then: @escaping () -> Void) {
         let placement = placements[pin.id]
+        // Decided once, before anything moves: the card's height (as last laid out, or as loaded
+        // ahead), its side, and where the pin goes for the whole card to fit. The app scrolls once.
+        plannedCard = nil
+        var towardY: CGFloat?
+        if let point = placement?.point, point.x.isFinite, point.y.isFinite, let room = cardRoom() {
+            let natural = expectedCardHeight(for: pin, width: room.width)
+            // With room to spare for a little more content (a measure off screen can be a few lines
+            // short of the card's own), so the whole card still fits as it grows, away from its pin.
+            let wanted = max(80, natural) + PinThreadPopoverView.arrowSize.height + (natural > 0 ? Self.cardSlack : 0)
+            let half = NumberedPinView.diameter / 2
+            let onScreen = placement?.kind != .offscreenAbove && placement?.kind != .offscreenBelow
+            let inView = onScreen && point.y - half >= room.top && point.y + half <= room.bottom
+            let plan = Self.planCard(pinY: point.y, pinHeight: NumberedPinView.diameter, inView: inView,
+                                     middleY: room.middle, wanted: wanted, topLimit: room.top, bottomLimit: room.bottom)
+            plannedCard = (pin.id, plan.pointsUp, natural)
+            towardY = plan.pinY
+        }
+        fadesInNextCard = true
         let open = { [weak self] in
-            guard let self, !self.isTornDown, !self.isSuppressed, !self.isComposing,
-                  let index = self.pins.firstIndex(where: { $0.id == pin.id }) else { return }
+            guard let self else { return }
+            self.jumpValue = nil
+            guard !self.isTornDown, !self.isSuppressed, !self.isComposing,
+                  let index = self.pins.firstIndex(where: { $0.id == pin.id }) else {
+                self.dropHeldCard()
+                self.plannedCard = nil
+                self.fadesInNextCard = false
+                if !self.isTornDown { self.updateStepper() }
+                return
+            }
             self.selectedIndex = index
             self.updateStepper()
             let kind = self.placements[pin.id]?.kind
             let anchor: ThreadAnchor = kind == .offscreenAbove || kind == .offscreenBelow
                 ? .marker(above: kind == .offscreenAbove) : .pin(pin.id)
             self.openThread(for: self.pins[index], anchor: anchor, movesFocus: movesFocus)
-            if case .pin = anchor { self.fitThreadPinId = pin.id }
             then()
         }
         guard let overlay else {
             open()
             return
         }
-        // When the app moves, the open thread goes with the frozen screen (`enterAppLive`); the new
-        // one opens where the pin lands.
-        overlay.bringToMiddle(point: placement?.point, source: placement?.source, then: open)
+        // When the app moves, the open thread stays as a held card; the new one fades in where the
+        // pin lands, on its decided side.
+        overlay.bringToMiddle(point: placement?.point, source: placement?.source, towardY: towardY, then: open)
     }
 
     // MARK: Taps
@@ -1390,15 +1551,42 @@ final class PinsModeController: NSObject {
         }
         selectedIndex = index
         updateStepper()
-        openThread(for: pins[index], anchor: .pin(sender.pinId))
-        fitThreadPinId = sender.pinId
-        PinsEventLog.emit(.opened)
+        // As a step does: the card's side and place decided first; the app scrolls once when the
+        // whole card doesn't fit beside the pin where it is.
+        bringToMiddleAndOpen(pins[index], movesFocus: true) { PinsEventLog.emit(.opened) }
     }
 
     /// Opens the thread of the pin numbered `number` (as a tap on it would). For tests and actions.
     func openPin(number: Int) {
         guard let view = pinViews.first(where: { $0.number == number }) else { return }
         pinTapped(view)
+    }
+
+    /// Open on the notice that a reply wasn't sent: the thread kept under `key` (`ThreadUnsent`)
+    /// opens in place when its pin is on this screen, its words in the field. False when it isn't.
+    @discardableResult
+    @_optimize(size) func openKeptThread(_ key: String) -> Bool {
+        guard overlay != nil, !isTornDown, !isComposing else { return false }
+        if key.hasPrefix("r:") {
+            let id = String(key.dropFirst(2))
+            guard reviewPins.contains(where: { $0.id == id }) else { return false }
+            openReviewPin(id: id)
+            return true
+        }
+        guard key.hasPrefix("f:") else { return false }
+        let id = String(key.dropFirst(2))
+        guard let index = pins.firstIndex(where: { $0.id == id }) else { return false }
+        selectedIndex = index
+        updateStepper()
+        bringToMiddleAndOpen(pins[index], movesFocus: true) { PinsEventLog.emit(.opened) }
+        return true
+    }
+
+    /// Whether the thread kept under `key` has its pin on this screen (`openKeptThread` opens it).
+    @_optimize(size) func hasKeptThreadPin(_ key: String) -> Bool {
+        guard overlay != nil, !isTornDown else { return false }
+        if key.hasPrefix("r:") { return reviewPins.contains { $0.id == String(key.dropFirst(2)) } }
+        return key.hasPrefix("f:") && pins.contains { $0.id == String(key.dropFirst(2)) }
     }
 
     /// "↑ n above" or "↓ n below": the nearest pin that way comes to the middle of the screen,
@@ -1442,14 +1630,15 @@ final class PinsModeController: NSObject {
 
     // MARK: The thread
 
-    @_optimize(size)
     private func openThread(for pin: PinSummary, anchor: ThreadAnchor, movesFocus: Bool = true) {
         guard overlay != nil, !isTornDown else { return }
         // A step to the pin already open reopens it in place: not another thread opened.
-        if threadModel?.pin.id != pin.id {
+        if (threadModel?.pin.id ?? heldThreadPinId) != pin.id {
             CommentEvents.threadOpened(from: .pinMode)
             if pin.fixed { AnswersEvents.fixedPinOpened() }
         }
+        heldThreadPinId = nil
+        let hadNewReply = pin.newReply
         var pin = pin
         if pin.mine, pin.newReply {
             // The server marks the reply seen with the thread's fetch; the dot goes now and stays
@@ -1466,7 +1655,15 @@ final class PinsModeController: NSObject {
         let index = ahead.firstIndex { $0.pin == pin }
         let fresh = Date().timeIntervalSince(aheadAt) <= InstantPins.prefetchFresh
         // A load ahead that failed is tried again as a new open (its failure stays quiet).
-        let model = index.flatMap { fresh && ahead[$0].loadState != .failed ? ahead.remove(at: $0) : nil }
+        // Opened again a moment after it closed: its thread as loaded then, whole before it shows (a
+        // new reply's thread is always fetched: its own load marks the reply seen).
+        let kept = keptModel.flatMap { kept in
+            kept.pin.id == pin.id && !hadNewReply && Date().timeIntervalSince(keptAt) <= InstantPins.prefetchFresh
+                && kept.reopen() ? kept : nil
+        }
+        keptModel = nil
+        let model = kept
+            ?? index.flatMap { fresh && ahead[$0].loadState != .failed ? ahead.remove(at: $0) : nil }
             ?? makeThreadModel(pin: pin, client: client)
         clearAhead(pin.id)
         presentThread(model, anchor: anchor, movesFocus: movesFocus)
@@ -1545,15 +1742,27 @@ final class PinsModeController: NSObject {
     /// Shows `model`'s thread (loading it, unless it was loaded ahead).
     private func presentThread(_ model: PinThreadModel, anchor: ThreadAnchor, movesFocus: Bool) {
         guard let overlay else { return }
+        let pinId = model.pin.id
         let host = UIHostingController(rootView: PinThreadView(model: model, theme: theme, onHeightChange: { [weak self] height in
             guard let self, height.isFinite, height > 0, abs(height - self.threadHeight) > 0.5 else { return }
             self.threadHeight = height
-            self.layoutThread()
+            self.pinViews.first { $0.pinId == pinId }?.cardHeight = height
+            // A card already in sight grows (or shrinks) on its side, away from its pin, animated.
+            let shown = self.threadPopover.map { $0.window != nil && $0.alpha > 0.01 } ?? false
+            if shown, self.overlay?.reduceMotion() == false {
+                UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                    self.layoutThread()
+                }
+            } else {
+                self.layoutThread()
+            }
         }, onClose: { [weak self] in self?.closeThread() }, onStep: { [weak self] delta in
             // After the gesture (or VoiceOver's action) ends: stepping replaces this popover.
             DispatchQueue.main.async { self?.step(by: delta) }
         }))
         threadModel = model
+        // What was typed in this item's thread before it closed comes back.
+        model.restoreUnsent()
         presentThread(host, sizer: { [weak host] width in
             host?.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height ?? 0
         }, anchor: anchor, overlay: overlay)
@@ -1563,10 +1772,168 @@ final class PinsModeController: NSObject {
         model.announceLoadingIfSlow()
         // The open pin never hides in a bubble: the clusters are redone before the card is placed.
         relayoutForThread()
+        crossFadeHeldCard()
         guard movesFocus, let popover = threadPopover else { return }
         focusMovesForTests += 1
         UIAccessibility.post(notification: .layoutChanged, argument: popover)
     }
+
+    /// Where a pin should sit for its thread's card (`wanted` tall, arrow included) to fit whole beside
+    /// it, and on which side (`pointsUp`: below the pin), all in the overlay's points. A pin in full
+    /// view (`inView`) stays where it is when the card fits there; else the middle (`middleY`), the
+    /// card below when it fits, else above; else as near the middle as the whole card allows; a card
+    /// taller than the room goes below a pin near the top and scrolls inside. Decided once, before the
+    /// app moves: the card never changes side afterwards.
+    @_optimize(size)
+    static func planCard(pinY current: CGFloat, pinHeight: CGFloat, inView: Bool, middleY: CGFloat, wanted: CGFloat,
+                         topLimit: CGFloat, bottomLimit: CGFloat) -> (pinY: CGFloat, pointsUp: Bool) {
+        let half = pinHeight / 2
+        func fitsBelow(_ y: CGFloat) -> Bool { y + half + 4 + wanted <= bottomLimit + 0.5 }
+        func fitsAbove(_ y: CGFloat) -> Bool { y - half - 4 - wanted >= topLimit - 0.5 }
+        if inView, current.isFinite {
+            if fitsBelow(current) { return (current, true) }
+            if fitsAbove(current) { return (current, false) }
+        }
+        if fitsBelow(middleY) { return (middleY, true) }
+        if fitsAbove(middleY) { return (middleY, false) }
+        let belowY = bottomLimit - wanted - 4 - half
+        if belowY - half >= topLimit + 8 { return (belowY, true) }
+        let aboveY = topLimit + wanted + 4 + half
+        if aboveY + half <= bottomLimit - 8 { return (aboveY, false) }
+        return (topLimit + 8 + half, true)
+    }
+
+    /// The room a planned card keeps spare beyond its expected height.
+    static let cardSlack: CGFloat = 48
+
+    /// The room a card has (above the stepper, below the top row) and its width, in the layer's points.
+    @_optimize(size)
+    private func cardRoom() -> (top: CGFloat, bottom: CGFloat, width: CGFloat, middle: CGFloat)? {
+        guard let strip = lastStrip else { return nil }
+        let bounds = strip.bounds, safe = strip.safe
+        let bottom = stepper.isHidden ? safe.maxY - Self.edgeMargin : stepper.frame.minY - Self.edgeMargin
+        let top = max(safe.minY, filterButton.frame.maxY) + Self.edgeMargin
+        let width = ThreadCardFrame.horizontal(containerMinX: bounds.minX, containerWidth: bounds.width,
+                                               pinMidX: bounds.midX).width
+        guard top < bottom, width > 0 else { return nil }
+        return (top, bottom, width, bounds.midY)
+    }
+
+    /// The height `pin`'s card will have: its last laid out height, else its thread's as loaded ahead
+    /// (measured off screen, once), else 0 (unknown: the smallest card).
+    @_optimize(size)
+    private func expectedCardHeight(for pin: PinSummary, width: CGFloat) -> CGFloat {
+        if let known = pinViews.first(where: { $0.pinId == pin.id })?.cardHeight, known.isFinite, known > 0 { return known }
+        let kept = keptModel.flatMap { $0.pin.id == pin.id ? $0 : nil }
+        guard let model = kept ?? ahead.first(where: { $0.pin.id == pin.id }), model.loadState == .loaded else { return 0 }
+        // Laid out in the layer (hidden), so it has the screen's traits as the card will, and read
+        // the way the card reports its own height.
+        var reported: CGFloat = 0
+        let sizer = UIHostingController(rootView: PinThreadView(model: model, theme: theme,
+                                                                onHeightChange: { reported = $0 }))
+        sizer.view.isHidden = true
+        sizer.view.frame = CGRect(x: 0, y: 0, width: width, height: 2_000)
+        layer.addSubview(sizer.view)
+        sizer.view.setNeedsLayout()
+        sizer.view.layoutIfNeeded()
+        sizer.view.removeFromSuperview()
+        let height = reported > 0 ? reported
+            : sizer.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return height.isFinite && height > 0 && height < 10_000 ? height : 0
+    }
+
+    /// A step starts with a card open: the card closes (its thread let go as any close) but stays
+    /// where it is while the app moves, until the next card fades in over it.
+    @_optimize(size)
+    private func holdCardForJump() {
+        dropHeldCard()
+        guard let popover = threadPopover, popover.superview === layer, !popover.isHidden else { return }
+        closeThread(holdingCard: true)
+        heldCardGeneration &+= 1
+        let generation = heldCardGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.heldCardTimeout) { [weak self] in
+            guard let self, self.heldCardGeneration == generation else { return }
+            self.fadeOutHeldCard()
+        }
+    }
+
+    /// The next card is placed: it fades in over the held picture, which fades out (Reduce Motion
+    /// too: a fade is no movement).
+    @_optimize(size)
+    private func crossFadeHeldCard() {
+        let fades = fadesInNextCard
+        fadesInNextCard = false
+        guard let popover = threadPopover else { return }
+        guard let still = heldCard else {
+            // No card before it: it fades in at its place.
+            if fades, popover.window != nil {
+                popover.alpha = 0
+                UIView.animate(withDuration: Self.cardFadeDuration, delay: 0,
+                               options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut]) {
+                    popover.alpha = 1
+                }
+            }
+            return
+        }
+        let host = heldHost
+        heldCard = nil
+        heldHost = nil
+        heldCardGeneration &+= 1
+        layer.bringSubviewToFront(still)
+        layer.insertSubview(popover, aboveSubview: still)
+        // The next card fades in over the open one, which stays solid under it (the app never shows
+        // through two half cards); once the next is whole, what's left of the open one fades out.
+        popover.alpha = 0
+        UIView.animate(withDuration: Self.cardFadeDuration, delay: 0,
+                       options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut]) {
+            popover.alpha = 1
+        } completion: { _ in
+            UIView.animate(withDuration: Self.heldCardFadeOut, delay: 0,
+                           options: [.beginFromCurrentState, .allowUserInteraction]) {
+                still.alpha = 0
+            } completion: { _ in
+                Self.remove(still, host: host)
+            }
+        }
+    }
+
+    /// How long what's left of the open card takes to go once the next one is whole.
+    static let heldCardFadeOut: TimeInterval = 0.1
+
+    /// Takes a held card and its hosting controller off the screen.
+    private static func remove(_ card: UIView, host: UIViewController?) {
+        host?.willMove(toParent: nil)
+        host?.view.removeFromSuperview()
+        host?.removeFromParent()
+        card.removeFromSuperview()
+    }
+
+    /// No card came after the step (nothing opened): the picture fades away.
+    @_optimize(size)
+    private func fadeOutHeldCard() {
+        heldThreadPinId = nil
+        guard let still = heldCard else { return }
+        let host = heldHost
+        heldCard = nil
+        heldHost = nil
+        heldCardGeneration &+= 1
+        UIView.animate(withDuration: Self.cardFadeDuration, delay: 0, options: [.beginFromCurrentState]) {
+            still.alpha = 0
+        } completion: { _ in
+            Self.remove(still, host: host)
+        }
+    }
+
+    private func dropHeldCard() {
+        heldCardGeneration &+= 1
+        heldThreadPinId = nil
+        if let card = heldCard { Self.remove(card, host: heldHost) }
+        heldCard = nil
+        heldHost = nil
+    }
+
+    /// The cross-fade between two threads' cards.
+    static let cardFadeDuration: TimeInterval = 0.15
 
     /// Puts a thread's hosting controller in a new popover (pin mode's, for every thread).
     private func presentThread(_ host: UIViewController, sizer: @escaping (CGFloat) -> CGFloat, anchor: ThreadAnchor,
@@ -1583,6 +1950,13 @@ final class PinsModeController: NSObject {
         threadPopover = popover
         threadAnchor = anchor
         threadHeight = 0
+        threadPointsUp = nil
+        // A card decided before the jump opens on that side, at that height.
+        if let plan = plannedCard, anchor == .pin(plan.pinId) {
+            threadPointsUp = plan.pointsUp
+            if plan.height > 0 { threadHeight = plan.height }
+        }
+        plannedCard = nil
         applyVisibility()
         // The hint pill makes way for the card.
         overlay.pinsThreadDidChange()
@@ -1591,15 +1965,30 @@ final class PinsModeController: NSObject {
     /// Closes the popover. Its thread's load is dropped; an upvote or reply already sent
     /// finishes and still reports (its events, and the pin's counts through `pinChanged`).
     /// `dropWork`: everything still running is dropped instead (the session ended).
-    func closeThread(dropWork: Bool = false) {
+    /// The thread's typed words stay for its item (`ThreadUnsent`), so it shows them again when it
+    /// reopens; a reply, a save or a delete in flight finishes either way.
+    /// `holdingCard`: the card stays in sight, taking no touches, as the held card of a step.
+    func closeThread(dropWork: Bool = false, holdingCard: Bool = false) {
         fitThreadPinId = nil
         guard let popover = threadPopover else { return }
+        if !dropWork, let model = threadModel, model.loadState == .loaded, model.sent == nil {
+            keptModel = model
+            keptAt = Date()
+        }
         if dropWork { threadModel?.cancel() } else { threadModel?.close() }
         if dropWork { reviewThreadModel?.cancel() } else { reviewThreadModel?.close() }
-        threadHost?.willMove(toParent: nil)
-        threadHost?.view.removeFromSuperview()
-        threadHost?.removeFromParent()
-        popover.removeFromSuperview()
+        if holdingCard, !dropWork {
+            popover.isUserInteractionEnabled = false
+            popover.accessibilityElementsHidden = true
+            heldCard = popover
+            heldHost = threadHost
+            heldThreadPinId = threadModel?.pin.id
+        } else {
+            threadHost?.willMove(toParent: nil)
+            threadHost?.view.removeFromSuperview()
+            threadHost?.removeFromParent()
+            popover.removeFromSuperview()
+        }
         threadPopover = nil
         threadHost = nil
         threadSizer = nil
@@ -1773,7 +2162,10 @@ final class PinsModeController: NSObject {
         let below = bottomLimit - (target.maxY + 4)
         let above = (target.minY - 4) - topLimit
         let wanted = max(80, natural.isFinite ? natural : 80) + arrow
-        let pointsUp = wanted <= below || below >= above
+        let pointsUp = threadPointsUp ?? (wanted <= below || below >= above)
+        // Its side is kept once its real height is in: it never flips as the thread loads or grows.
+        // (Chosen where the pin rests: not mid-scroll.)
+        if threadHeight > 0, threadPointsUp == nil, overlay?.appScroller.isMoving != true { threadPointsUp = pointsUp }
         var height = min(wanted, max(arrow + 60, pointsUp ? below : above))
         let x = across.x
         var y = pointsUp ? target.maxY + 4 : target.minY - 4 - height
@@ -1834,6 +2226,8 @@ final class PinsModeController: NSObject {
             ?? overlay.appSpot(under: CGPoint(x: target.midX, y: target.midY))
         guard let (point, source) = spot else { return }
         fitThreadPinId = nil
+        // The pin moves to where the whole card fits: its side is chosen again there.
+        threadPointsUp = nil
         // The overlay's points are the app window's here (the screenshot fills the screen, unzoomed).
         overlay.nudgeApp(point: point, source: source, toY: point.y + (y - target.midY))
     }
@@ -1991,6 +2385,8 @@ final class PinsModeController: NSObject {
             root.theme = theme
             host.rootView = root
         }
+        // App Review's open thread too (a UIKit card).
+        (threadHost as? ReviewPinThreadViewController)?.apply(theme: theme)
     }
 
     /// A fresh config's statuses: the open thread's chip, the filters and the next threads.
@@ -2017,6 +2413,8 @@ final class PinsModeController: NSObject {
     func tearDown() {
         guard !isTornDown else { return }
         isTornDown = true
+        dropHeldCard()
+        jumpValue = nil
         generation += 1
         loadTask?.cancel()
         loadTask = nil
@@ -2092,10 +2490,10 @@ extension PinsModeController {
         closeThread()
         selectedIndex = nil
         updateStepper()
-        let send: (@Sendable (String) async -> Result<PinReply, APIFailure>)?
+        let send: ReviewPinThreadModel.Send?
         let react: ReviewPinThreadModel.React?
         if let client = context.reviewClient, let app = context.review?.setup.app {
-            send = { text in await client.replyToReviewPin(pinId: id, text: text, app: app) }
+            send = { text, key in await client.replyToReviewPin(pinId: id, text: text, app: app, idempotencyKey: key) }
             react = { replyId, key, on in
                 await client.setReviewPinReaction(pinId: id, replyId: replyId, reaction: key, on: on, app: app)
             }
@@ -2103,7 +2501,8 @@ extension PinsModeController {
             send = nil
             react = nil
         }
-        let model = ReviewPinThreadModel(pin: pin, send: send, react: react)
+        let model = ReviewPinThreadModel(pin: pin, keyedSend: send, react: react)
+        model.restoreUnsent()
         model.onReplied = { [weak self] reply in self?.reviewPinReplied(id: id, reply: reply) }
         model.onReacted = { [weak self] target, reactions, key, on in
             guard let self, !self.isTornDown else { return }
@@ -2136,6 +2535,8 @@ extension PinsModeController {
     private func reviewPinReplied(id: String, reply: PinReply) {
         guard !isTornDown, let index = reviewPins.firstIndex(where: { $0.id == id }) else { return }
         var pin = reviewPins[index]
+        // A retry the server answered with the reply it made already (the same key): once.
+        guard !pin.replies.contains(where: { $0.id == reply.id }) else { return }
         pin.replies.append(reply)
         if pin.replies.count > ReviewPin.maxReplies { pin.replies.removeFirst(pin.replies.count - ReviewPin.maxReplies) }
         pin.replyCount += 1
@@ -2262,6 +2663,11 @@ final class PinsFeatureOffWatcher: PinsClient {
 
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure> {
         await watched(await inner.reply(feedbackId: feedbackId, text: text, images: images))
+    }
+
+    func reply(feedbackId: String, text: String, images: [Data],
+               idempotencyKey: String?) async -> Result<PinReply, APIFailure> {
+        await watched(await inner.reply(feedbackId: feedbackId, text: text, images: images, idempotencyKey: idempotencyKey))
     }
 
     func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure> {

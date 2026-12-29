@@ -47,7 +47,12 @@ enum PinElements {
             current = view.superview
             steps += 1
         }
-        return normalizedRect(target.convert(target.bounds, to: window), in: bounds)
+        // Cut where the target can be seen: never over a bar drawn above its list (a filter row).
+        let frame = target.convert(target.bounds, to: window)
+        let visible = PinViewTree.visibleArea(from: target.superview, in: window)
+        let shown = visible.isEmpty ? frame : frame.intersection(visible)
+        guard !shown.isNull else { return nil }
+        return normalizedRect(shown, in: bounds)
     }
 
     /// `rect` (window points) as a fraction of `bounds`, clipped to it; nil when it is empty,

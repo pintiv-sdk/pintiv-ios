@@ -106,6 +106,8 @@ final class FeedbackTriggers {
     /// Listens while the SDK is configured and enabled; otherwise stops and removes the banner.
     /// Called from `configure`, `isEnabled` and `reset`: cheap, idempotent.
     func refresh() {
+        // The change signal follows the same settings (configured, on, not stopped by an error).
+        ConfigChangeSignal.shared.settingsChanged()
         let settings = PintivStore.shared.snapshot
         if settings.isEnabled, settings.projectKey != nil, !PintivFailSafe.isTripped {
             arm()

@@ -573,8 +573,9 @@ package final class InstallIDStore: @unchecked Sendable {
     private let lock = NSLock()
     /// The memory copy, by defaults key: one entry per host used in this process.
     private var cached: [String: String] = [:]
-    /// After a reset forgot every host but this one (until the stored IDs are removed): any
-    /// other host's stored ID counts as gone. Guarded by `lock`.
+    /// After a reset forgot every host but this one (for the rest of the process, or until the next
+    /// reset): any other host's stored ID counts as gone (a host used again gets a new ID, then
+    /// cached). Guarded by `lock`.
     private var keepOnly: String?
     private let defaults: UserDefaults
 
@@ -612,11 +613,12 @@ package final class InstallIDStore: @unchecked Sendable {
         return id
     }
 
-    /// Writes the memory copy of `key`'s ID to the defaults, no lock held (nothing when memory
-    /// has none: a forgotten host's stored ID goes in `removeForgottenHosts()`).
+    /// Writes the memory copy of `key`'s ID to the defaults, no lock held. It's only called once an
+    /// ID is in memory, so memory without one means a reset forgot that host meanwhile: the stored
+    /// ID is removed then, so a write that lands after the reset's own removal never brings it back.
     private func store(key: String) {
         PintivSettingsWrite.settle({ lock.pintivLocked { cached[key] } }, write: { id in
-            if let id { defaults.set(id, forKey: key) }
+            if let id { defaults.set(id, forKey: key) } else { defaults.removeObject(forKey: key) }
         })
     }
 
@@ -642,10 +644,21 @@ package final class InstallIDStore: @unchecked Sendable {
         let prefix = InstallIDStore.defaultsKey + "."
         var stale = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) && $0 != keep }
         if keep != InstallIDStore.defaultsKey { stale.append(InstallIDStore.defaultsKey) }
-        // Only those not made again since (a host used again got a new ID).
-        let made = lock.pintivLocked { Set(cached.keys) }
-        for key in stale where !made.contains(key) { defaults.removeObject(forKey: key) }
-        lock.pintivLocked { if keepOnly == keep { keepOnly = nil } }
+        var removed: [String] = []
+        for key in stale {
+            // Only one not made again since, looked at just before its removal: each removal runs the
+            // app's observers of the defaults, which may use that host again (a new ID, stored).
+            guard lock.pintivLocked({ cached[key] == nil }) else { continue }
+            defaults.removeObject(forKey: key)
+            removed.append(key)
+        }
+        // A host used again while its stored ID was being removed (on another thread, or by an
+        // observer of that very removal): its new ID is written again, so the ID in use is stored.
+        for key in removed where lock.pintivLocked({ cached[key] != nil }) { store(key: key) }
+        // `keepOnly` stays set (until the next reset sets its own): a forgotten host never reads a
+        // stored ID back, so neither an overlapping reset ending first nor a write that lands late
+        // can hand the previous person's ID to the next one; a forgotten host used again gets a new
+        // ID, which is then cached.
     }
 
     /// Replaces `base`'s install ID with a new random one (`Pintiv.reset()`: the next user's

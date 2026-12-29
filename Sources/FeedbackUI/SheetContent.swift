@@ -40,6 +40,12 @@ struct SheetRootView: View {
                 .onPreferenceChange(DockTopBandHeightKey.self) { onTopBand($0) }
                 .foregroundColor(Color(theme.onSurface))
                 .ignoresSafeArea()
+                // Each comment gets a dock of its own, its height reporting with it: in the kept
+                // hosting controller, the next comment would start with the last one's measurements
+                // (its field's height after a long comment was sent, the Updates chip's frame) and
+                // report none of its own. Not the model's object identity: a freed comment's can
+                // come back for the next one.
+                .id(model.sheetIdentity)
         }
     }
 }
@@ -197,9 +203,13 @@ final class SheetContainerView: UIView {
     func show(_ content: SheetRootView, in parent: UIViewController) {
         if let host {
             host.rootView = content
+            measure(host)
             return
         }
         let controller = UIHostingController(rootView: content)
+        // The overlay places the sheet on the keyboard itself: the content never moves inside it
+        // for the keyboard (it would slide out over the sheet's top while the sheet rises).
+        if #available(iOS 16.4, *) { controller.safeAreaRegions.remove(.keyboard) }
         controller.view.backgroundColor = .clear
         // What doesn't fit gives way inside the sheet, never over the screen above it.
         controller.view.clipsToBounds = true
@@ -207,7 +217,40 @@ final class SheetContainerView: UIView {
         insertSubview(controller.view, aboveSubview: backdrop)
         controller.didMove(toParent: parent)
         host = controller
+        measure(controller)
         setNeedsLayout()
+    }
+
+    /// The width the content is measured at: the one the overlay will give the sheet (its own may
+    /// still be the last layout's, before a rotation is laid out). 0: the container's own.
+    var measureWidth: CGFloat = 0
+
+    /// Lays the content out now, at the sheet's width, so it reports its height before the sheet
+    /// is drawn (never a frame at a guessed height). The dock keeps its own height whatever room it
+    /// is given, and the container's next layout gives the content its real frame.
+    /// Laid out at its own height, never inside a 1 pt frame (its bottom-aligned content would get
+    /// its first frames far above the sheet, and slide down into place later), and outside any
+    /// animation, so no part of it moves on its own. A kept draft's field is measured in the same
+    /// pass (it reports its lines on the next turn otherwise, after a first frame one line tall).
+    private func measure(_ controller: UIHostingController<SheetRootView>) {
+        let width = measureWidth > 0 ? measureWidth : bounds.width
+        guard width > 0, width.isFinite, let view = controller.view else { return }
+        UIView.performWithoutAnimation {
+            layOut(view, width: width, controller: controller)
+            if controller.rootView.model.dockFocus.field?.measureNow() == true {
+                layOut(view, width: width, controller: controller)
+            }
+        }
+    }
+
+    private func layOut(_ view: UIView, width: CGFloat, controller: UIHostingController<SheetRootView>) {
+        let fitted = controller.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height
+        let height = SheetMeasure.height(fitted: fitted, current: view.bounds.height)
+        if view.bounds.width != width || abs(view.bounds.height - height) > 0.5 {
+            view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        }
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
     }
 
     /// Removes the hosted content (when the overlay closes).
@@ -228,10 +271,30 @@ final class SheetContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        host?.view.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - bottomInset))
+        // The content takes its frame at once, even inside the sheet's own animation: the sheet
+        // moves it as one piece, and its parts never animate their own layout (a field wiping in, a
+        // button row sliding in from above the sheet).
+        if let hosted = host?.view {
+            let frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - bottomInset))
+            if hosted.frame != frame {
+                UIView.performWithoutAnimation {
+                    hosted.frame = frame
+                    hosted.layoutIfNeeded()
+                }
+            }
+        }
         layoutBackdrop()
         handle.frame = CGRect(x: (bounds.width - DockHandleButton.size.width) / 2, y: max(0, handleTop),
                               width: DockHandleButton.size.width, height: DockHandleButton.size.height)
+    }
+}
+
+/// The height the sheet's content is first laid out at: its own fitted height; the frame it has
+/// when that can't be read (never less than 1 pt).
+enum SheetMeasure {
+    static func height(fitted: CGFloat, current: CGFloat) -> CGFloat {
+        if fitted.isFinite, fitted > 0, fitted < 10_000 { return fitted.rounded(.up) }
+        return max(current.isFinite ? current : 0, 1)
     }
 }
 

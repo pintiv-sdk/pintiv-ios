@@ -250,7 +250,19 @@ final class PinMagnifierView: UIView {
         isHidden = false
     }
 
+    /// Puts the screenshot in ahead of any drag, so a drag's first frames already show it (never
+    /// the empty, black disk while a new image is readied).
+    func prime(_ image: UIImage?) {
+        if imageView.image !== image { imageView.image = image }
+    }
+
+    /// Hidden, its screenshot kept for the next drag (the canvas holds the same image).
     func hide() {
+        isHidden = true
+    }
+
+    /// Hidden, its screenshot let go (the screenshot is freed or covered).
+    func clear() {
         isHidden = true
         imageView.image = nil
     }

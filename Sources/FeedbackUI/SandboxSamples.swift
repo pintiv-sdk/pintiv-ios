@@ -602,7 +602,9 @@ final class SampleThreadCardView: UIView {
             fireButton.setTitle("🔥 " + String(model.fireCount), for: .normal)
             fireButton.accessibilityLabel = SandboxSamplesStrings.fireLabel(model.fireCount)
             fireButton.accessibilityTraits = sampleButtonTraits(selected: model.fireReacted)
-            fireButton.layer.borderColor = theme.primary.resolvedColor(with: traits).cgColor
+            // Your own reaction's outline, as the real chips' (`ReactionChipColors`): readable on the
+            // card with any accent, light and dark.
+            fireButton.layer.borderColor = ReactionChipColors.edge(theme: theme, style: traits.userInterfaceStyle).cgColor
         }
         if let upvoteButton, let upvoteCount, let upvoteChevron {
             let upvoted = model.upvoted
@@ -611,8 +613,10 @@ final class SampleThreadCardView: UIView {
             upvoteCount.textColor = color
             upvoteChevron.tintColor = color
             upvoteButton.backgroundColor = upvoted ? theme.primaryContainer : .clear
-            upvoteButton.layer.borderColor = (upvoted ? theme.primary : theme.outlineVariant)
-                .resolvedColor(with: traits).cgColor
+            // The upvoted outline is the real upvote box's (`UpvoteBoxColors.accentOutline`).
+            upvoteButton.layer.borderColor = (upvoted
+                ? UpvoteBoxColors.accentOutline(theme: theme, style: traits.userInterfaceStyle)
+                : theme.outlineVariant.resolvedColor(with: traits)).cgColor
             upvoteButton.accessibilityLabel = SandboxSamplesStrings.upvoteLabel(model.upvotes)
             upvoteButton.accessibilityTraits = sampleButtonTraits(selected: upvoted)
         }

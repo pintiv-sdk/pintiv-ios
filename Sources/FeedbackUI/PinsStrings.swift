@@ -17,6 +17,16 @@ enum PinsStrings {
     static let sendReplyDisabledHint = "Write a reply first."
     static let sendingReply = "Sending"
     static let replyFailed = "Couldn't send. Try again."
+    /// A reply that failed after its thread closed (feedback open or closed): the notice.
+    static let replyNotSentKept = "Your reply wasn't sent. It's kept in its thread to send again."
+    /// Several replies failed after their threads closed: the notice's words.
+    @_optimize(size) static func repliesNotSentKept(_ count: Int) -> String {
+        count <= 1 ? replyNotSentKept : "\(count) replies weren't sent. They're kept in their threads to send again."
+    }
+    /// The notice's button: the thread (or My feedback) with the words kept.
+    static let openKept = "Open"
+    static let openKeptHint = "Opens the thread with your words, to send them again."
+    static let openKeptManyHint = "Opens My feedback, where your words are kept in their threads."
     static let replyFailedHint = "Sends your reply again."
     static let loadFailed = "Couldn't load this thread."
     static let tryAgain = "Try again"

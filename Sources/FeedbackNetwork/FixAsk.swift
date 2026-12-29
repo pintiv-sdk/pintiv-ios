@@ -163,12 +163,16 @@ extension APIRequests {
     /// `still_happening` only), `multipart/form-data` with `answer`, `text` and `image`. The text
     /// is trimmed and goes only when something is left, cut to 1,000 UTF-16 code units; text and image go
     /// with `still_happening` only (dropped otherwise, as the server would refuse them). Nil for a
-    /// bad ID, or an image that isn't a JPEG or PNG.
+    /// bad ID, or an image that isn't a JPEG or PNG. `idempotencyKey`: the answer's own key, the
+    /// same on each retry of it (left out when it isn't one the API takes).
     package static func fixAskAnswer(_ credentials: RequestCredentials, askId: String, answer: FixAskAnswer,
                                      text: String? = nil, image: Data? = nil, app: AppBuild? = .current,
+                                     idempotencyKey: String? = nil,
                                      boundary: String = Multipart.makeBoundary()) -> APIRequest? {
         guard let id = validFeedbackId(askId) else { return nil }
         var headers = fixAskHeaders(credentials, app: app)
+        // The same key on every try of one answer: the server makes it once.
+        if let key = idempotencyKey.flatMap(validIdempotencyKey) { headers["Idempotency-Key"] = key }
         let still = answer == .stillHappening
         let trimmed = still ? fixAnswerText(text) : nil
         let body: Data

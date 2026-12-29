@@ -62,6 +62,12 @@ final class KMPBridge: NSObject {
     @_optimize(size)
     func setPintivEnabled(_ enabled: Bool) { Pintiv.isEnabled = enabled }
 
+    /// `Pintiv.holdsPrompts`: memory only, false at each launch; it can be set before `configure`. Newer than the
+    /// bridge's other selectors: pintiv-kmp checks that it's answered before each send.
+    @objc(setHoldsPrompts:)
+    @_optimize(size)
+    func setHoldsPrompts(_ held: Bool) { Pintiv.holdsPrompts = held }
+
     @objc(setThemeValues:)
     @_optimize(size)
     func setThemeValues(_ values: NSDictionary) {

@@ -650,6 +650,16 @@ public enum Pintiv {
         }
     }
 
+    /// Wrapper SDKs only (SPI): a wrapper for a toolkit that draws every pixel itself (pintiv's Flutter
+    /// package) says it is in the app, so a view of that toolkit it can't answer for at a capture is
+    /// covered whole at every level, "Hide nothing" included. Safe from any thread.
+    @_spi(PintivWrapper)
+    public static func setSelfDrawingWrapperPresent() {
+        PintivFailSafe.run(.capture) {
+            PintivFailSafe.onMain(.capture) { PintivContentHook.selfDrawingWrapperPresent = true }
+        }
+    }
+
     /// Carries a view finder to the main thread.
     private final class UncheckedFinder: @unchecked Sendable {
         let finder: @MainActor () -> UIView?
@@ -772,6 +782,9 @@ public enum Pintiv {
             EmojiPickerStore.shared.clear()
             EmojiPickerData.release()
         }
+        // The threads' unsent words go whatever else there is to forget: typed with nothing else
+        // set, they are never the next person's.
+        PintivFailSafe.onMain(.identity) { ThreadUnsent.shared.dropAll() }
         guard resetHasSomethingToForget else {
             PintivUILog.debug("reset: nothing set since the last reset; nothing to forget")
             return
@@ -1235,8 +1248,19 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// The person answered it (property: `answer`: `fixed`, or `still_happening` once their reply
     /// was sent). Never what they typed or the screenshot.
     case reporterAskAnswered
-    /// The person put it off: Not now, ✕ or a tap outside the card (sent to pintiv as Not now).
+    /// The person put it off: ✕ or a tap outside the card (sent to pintiv as Not now).
     case reporterAskDismissed
+    /// Its short reply ("Not yet") showed the preview of the attached screen: the exact, masked
+    /// image that will be sent. Once per card. Never the image.
+    case reporterAskPreviewShown
+    /// "Hide something" opened the attached screen large in the hide tool.
+    case reporterAskHideOpened
+    /// The hide tool's Done covered at least one more part of the attached screen (the boxes are
+    /// painted into the image before it leaves the phone). Never the image or where the boxes are.
+    case reporterAskHideUsed
+    /// Open on the notice that a reply wasn't sent after its thread closed: the thread (or My
+    /// feedback, for several or for a pin not on this screen) opened with the words kept.
+    case replyNotSentOpenTapped
 
     init?(_ event: NetworkEvent) {
         switch event {

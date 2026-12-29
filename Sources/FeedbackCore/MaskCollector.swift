@@ -65,7 +65,8 @@ struct MaskCollector {
     /// which has no answers yet (so their web views are listed in `webViewsToScan`), and for the
     /// render's walks, where one that `content` didn't ask is covered whole.
     let providedViews: [UIView]
-    /// The self-drawing toolkits' view classes this app has (`selfDrawingHostNames`), empty at `none`.
+    /// The self-drawing toolkits' view classes this app has (`selfDrawingHostNames`), empty at `none`
+    /// unless the toolkit's pintiv package is in the app (`selfDrawingWrapper`).
     private let selfDrawingHosts: [AnyClass]
 
     private(set) var visitedViews = 0
@@ -82,14 +83,17 @@ struct MaskCollector {
 
     init(viewLimit: Int = 20_000, maskLimit: Int = 1_000, hiding: ScreenshotHiding = .standard,
          webFields: WebFieldScans = WebFieldScans(), content: PintivContentAnswers = PintivContentAnswers(),
-         providedViews: [UIView] = []) {
+         providedViews: [UIView] = [], selfDrawingWrapper: Bool = false) {
         self.viewLimit = viewLimit
         self.maskLimit = maskLimit
         self.hiding = hiding
         self.webFields = webFields
         self.content = content
         self.providedViews = providedViews
-        selfDrawingHosts = hiding == .none ? [] : Self.selfDrawingHostClasses()
+        // With the toolkit's pintiv package in the app, a view of it the package didn't answer for (its
+        // finder found none at this capture) is covered at `none` too: the package's fields are never
+        // left to a level that trusts it to answer.
+        selfDrawingHosts = hiding == .none && !selfDrawingWrapper ? [] : Self.selfDrawingHostClasses()
     }
 
     /// The class names of views a UI toolkit draws every pixel of itself, so the walk can't find the

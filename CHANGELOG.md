@@ -3,6 +3,142 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.10.0] - 2026-12-28
+
+### Added
+
+- The question after a release: "Not yet"'s reply shows, under "Attach this screen", a small picture
+  of the exact, masked image that will be sent, "This is what the team gets" and "Hide something",
+  which opens the image large in the hide tool. Covered parts are painted into the image on the
+  phone (off the main thread) before it's sent, and the uncovered image isn't kept. Turned off, the
+  picture goes and no image is sent. New events: `reporterAskPreviewShown`, `reporterAskHideOpened`
+  and `reporterAskHideUsed`.
+- The notice that a reply wasn't sent after its thread closed has Open: the thread opens with the
+  typed words in its field, in place when its pin is on the screen in pin mode, otherwise from My
+  feedback (offline too). For several, "2 replies weren't sent. They're kept in their threads to
+  send again." and Open goes to My feedback. New event: `replyNotSentOpenTapped`.
+
+- Scrolling in pin mode reaches Flutter screens (with pintiv's Flutter package, whose lists aren't
+  scroll views): a drag on a Flutter view goes to the package, which scrolls the list under the
+  finger with the app's own physics (bounce, fling, a page view's snap), and nothing in the app is
+  tapped. Pins ride along with their widgets frame by frame, "↑ N above" and "↓ N below" count live,
+  the hint hides while the finger is down, and once the list settles a new masked screenshot is
+  taken, as with a native list. The stepper and the markers bring a pin in a Flutter list to the
+  middle the same way. `pinModeScrolled` counts the scroll, with the axis the list moved along. A
+  package that doesn't say in time whether anything scrolls (half a second) or when it settled (4
+  seconds) is let go: pin mode never waits on it. (Wrapper SPI: `PintivContentScrolling`.)
+
+### Changed
+
+- The question after a release fits ideas as well as problems: "The team changed this in X. Does it
+  work for you?", "Yes, it works", "Not yet", "What's missing?" and "Thanks! The team will see that
+  it works." The card has no Not now button: ✕ or a tap outside still puts it off, with the same
+  timing and event. What's sent and the event names are unchanged.
+
+- A change made in pintiv's dashboard now reaches an app that is open within about a second, with
+  nothing opened: the floating button, its tip and anything of pintiv's on screen take it then, as
+  they do with the settings fetched on a return to the foreground. While the app is in the foreground
+  with pintiv configured and on, and once settings already fetched say the server allows it
+  (`configChanges.enabled`), the SDK keeps one request waiting on `GET /v1/sdk/config/changes`
+  (held by the server up to about 25 seconds, dropped after 60); when the settings' version moves, it
+  asks for them again with `If-None-Match` (a `304` keeps the ones in use). Nothing new at launch,
+  and nothing in the background: going to the background cancels the request at once. After a
+  failure it waits a random time up to a backoff from 1 second doubling to 60; a `429`, a `401` or
+  `403`, or the server's switch off stop it until settings fetched later allow it again, and the
+  SDK's own fetches (at each open, when the floating button first shows, on each return to the
+  foreground) bring changes as before. No public API change.
+- Screenshot privacy in an app built with pintiv's Flutter package: a Flutter view the package can't
+  answer for at a capture (its finder finds no view then, say a second engine's) is covered whole at
+  every level, "Hide nothing" included, as one that doesn't answer in time. The package says it is in
+  the app when it registers. Without the package, the rule is as before (covered at the other levels).
+- A pin on a widget of a Flutter view that the package says isn't on screen (a row scrolled under an
+  app bar that doesn't scroll, still inside the view) goes to the "above" or "below" marker instead
+  of showing over the bar.
+
+### Fixed
+
+- Pin mode feels solid and smooth:
+  - The comment sheet opens as one piece. It is laid out whole before its first frame (the field
+    no longer wipes in cut short, and the buttons never draw above the sheet). It rises at once, in
+    the keyboard's own curve and with the screen behind it, to where the keyboard will be (the
+    keyboard last seen at that screen size, else the system keyboard's usual height), so the keyboard
+    arrives under it and nothing moves twice. With no software keyboard it settles on the bottom
+    edge after a moment. A sheet that opens with a kept draft has the draft's height from its first
+    frame. With Reduce Motion it fades in where it sits.
+  - After Send, the new pin is drawn on its item in every frame while the sheet falls and the
+    screen slides back. It no longer shows on the next row's item first.
+  - A keyboard that comes late (a busy or slow phone) never takes the comment sheet down and up
+    again: the sheet waits for it, up to 4 s, and only rises the rest of the way when it comes; its
+    field and buttons stay in it all along. "Continue your comment?", the tour's tip and the Sent
+    notice are in their places before they show (the card fades in there), never carried across
+    the screen from its top left corner as pin mode opens.
+  - "Drag the pin to move it." sits beside the pin it's about, never on it: over the pin and its
+    outline, or under them when there's no room above, between the top buttons and the comment
+    sheet, its pointer at the pin. It fades in there once the sheet has risen. With no room beside
+    the pin (a small phone, the largest text, landscape) it isn't shown, and it isn't counted as
+    seen until it has been on the screen.
+  - Turning the phone while a comment is written (or a reply typed, or the filters open) moves
+    nothing: the sheet, its words, the pin and the keyboard stay where they are, and the screen
+    behind doesn't jump. pintiv's screen keeps the screenshot's orientation, and the keyboard's
+    changes during the turn are read once it is over.
+  - Picking up a pin no longer moves the screen under the finger. The screen holds still until the
+    pin is let go, then settles. It still moves up when the pin is dragged toward the sheet, to
+    reach what the sheet covers. The magnifier shows the screen from its first frame (never a black
+    disk).
+  - Going to a thread (next, previous, a swipe on the card, "above" and "below", a tap on its pin)
+    is one motion. Before anything moves, the card's height, its side of the pin and where the pin
+    must sit for the whole card to fit are decided, and the app scrolls once, to there (not at all
+    when the card already fits where the pin is). The open card stays on screen, solid, while the
+    app moves, and the next one fades in over it at its final place, side and size, the app never
+    showing through either: no empty moment, no pop, no second scroll, and it never flips to the
+    other side. A thread opened again a moment after it closed shows whole at once. Content that comes later grows the
+    card away from its pin, animated. A card that can't fit whole scrolls inside. A pin already in
+    full view isn't scrolled to, so a sideways row no longer moves for it. The counter changes
+    once, at the start of the jump.
+  - Pins and the element outline stop at a bar the app draws over its list, such as a fixed header
+    with a search field, a filter row or a bottom bar. A pin whose item scrolled under the bar isn't
+    drawn and counts in "above" or "below". A pin partly under it is cut at the bar's edge.
+  - "↑ N above" sits in the top row, centered between × and the filter button. Both markers wait
+    until the comment sheet has closed, then fade in.
+  - "Tap anywhere to leave feedback" shows once each time pin mode opens, and fades in and out.
+    "Comment on the whole screen" keeps its place when the Sent notice goes (the notice makes way
+    for it).
+- An App Review thread open when a new accent color arrived kept the old one until it was opened
+  again; it now takes the new colors at once, keeping what's typed.
+- A reply is never posted twice: each reply (on feedback, in My feedback and on App Review's pins)
+  and each answer to "Is this fixed for you?" sends an `Idempotency-Key`, made at the first Send
+  and sent again by "Try again" for the same words, so a retry whose first answer was lost gets
+  the reply the server already made.
+- A typed reply or edit is no longer lost when its thread closes (a tap outside the card, the
+  stepper, another pin, a swipe, leaving the app): it is kept per item while feedback is open and
+  shows again when the thread reopens. A sideways swipe no longer steps to another pin while a
+  field has the keyboard.
+- A reply, edit or delete already sent is no longer cut short when its thread or feedback closes:
+  it finishes, in the app's background time when it leaves the front. Its words stay on the device
+  (in memory) until the server has them. A failure that comes after the thread closed is said at
+  the bottom of the screen ("Your reply wasn't sent. It's kept in its thread to send again.", "Your
+  edit wasn't saved. It's kept in its thread to save again." or "Couldn't delete. Open it to try
+  again."), and the thread shows the words and "Try again" when it reopens.
+- A comment shown as "Sent" during its 5 seconds of Undo is now written to the device at the tap
+  (as a report the outbox sends at a later launch if the app ends meanwhile), and Undo deletes it.
+  pintiv's own error guard keeps it as a saved report instead of deleting it. A switch of API host
+  during those seconds still deletes it, as every report saved for another host is deleted.
+- Your own reaction now has an outline you can see with every brand color, light and dark. The
+  outline is the same as the upvoted box's: on a dark card it's the accent, moved toward white just
+  far enough to read at 4.5:1 against the card, so a near-black or deep violet accent no longer disappears. In
+  light mode a very light accent that barely shows on the card gets the dark ink outline instead, on
+  your own reaction and on the upvoted box alike. This applies to the thread and to pin mode's
+  threads.
+- The comment sheet opens at its real height every time: the next comment no longer starts with
+  the last one's measurements (its field's height after a long comment, the Updates chip's place),
+  and the sheet is measured at its own width before it is drawn, never shown at a guessed height
+  first. One keyboard request per open.
+- A `reset()` never removes an install ID made while it removes the other API hosts' IDs: a host
+  used again during the reset (by an observer of the app's settings, say) kept using an ID stored
+  nowhere, and the next launch would have made another, splitting that person's feedback in two.
+- The Kotlin Multiplatform bridge answers `setHoldsPrompts:`, so pintiv's Kotlin Multiplatform SDK
+  can set `Pintiv.holdsPrompts`. No new public Swift API.
+
 ## [0.9.1] - 2026-12-25
 
 The fixes from an outside review of the SDK, and buttons that stay visible with any brand color.

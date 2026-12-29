@@ -172,6 +172,8 @@ enum ContentAnchoring {
     struct Located {
         weak var view: UIView?
         let rect: CGRect
+        /// Whether any of it is on screen, as the wrapper measured it (inside what clips it).
+        var shows = true
     }
 
     /// Every `content:` target of the last answers of the wrapper views in `window`, the first answer's
@@ -187,7 +189,7 @@ enum ContentAnchoring {
                 guard let rect = candidate.box.rect,
                       let target = target(route: candidate.route, id: candidate.id, source: candidate.source),
                       index[target] == nil else { continue }
-                index[target] = Located(view: view, rect: rect)
+                index[target] = Located(view: view, rect: rect, shows: candidate.visible)
             }
         }
         return index
@@ -215,7 +217,26 @@ enum ContentAnchoring {
         }
         let viewFrame = view.convert(view.bounds, to: window)
         let visible = resolver.visibleArea(from: view).intersection(viewFrame)
-        return PinTargetResolver.Location(frame: view.convert(found.rect, to: window), visible: visible.isNull ? .zero : visible)
+        let frame = view.convert(found.rect, to: window)
+        let area = visible.isNull ? CGRect.zero : visible
+        return PinTargetResolver.Location(frame: frame, visible: found.shows ? area : hiding(frame, from: area))
+    }
+
+    /// The part of `area` (window points) a pin on `frame` can show in when the wrapper says none of
+    /// the target is on screen (a row scrolled under a bar that doesn't scroll, still inside the view):
+    /// `area` cut off at the frame's edge, on the side of the frame, so the pin goes to the edge marker
+    /// ("above" or "below") instead of floating over what covers it. `area` as it is when the frame
+    /// is already outside it.
+    static func hiding(_ frame: CGRect, from area: CGRect) -> CGRect {
+        guard area.width > 0, area.height > 0, frame.intersects(area), frame.minY.isFinite, frame.maxY.isFinite else {
+            return area
+        }
+        if frame.midY < area.midY {
+            let top = min(max(area.minY, frame.maxY + 0.5), area.maxY)
+            return CGRect(x: area.minX, y: top, width: area.width, height: max(0, area.maxY - top))
+        }
+        let bottom = max(min(area.maxY, frame.minY - 0.5), area.minY)
+        return CGRect(x: area.minX, y: area.minY, width: area.width, height: max(0, bottom - area.minY))
     }
 
     /// Whether `view` is `scope` or inside it (always, with no scope), as `PinTargetResolver.inScope`.
