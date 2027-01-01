@@ -31,34 +31,12 @@ package struct FeedbackEdited: Sendable, Equatable {
     }
 }
 
-/// Where an archive or a restore came from, as the archive routes' `from` takes it (for pintiv's
-/// counts only). A server that doesn't know a value counts it as `other` and never refuses it.
-package enum ArchiveSource: String, Sendable, Equatable, CaseIterable {
-    /// The ⋯ menu on the person's own feedback.
-    case menu
-    /// My feedback, or its Archived list.
-    case myFeedback = "my_feedback"
-    /// Undo on the "Archived" toast.
-    case toast
-}
-
 extension APIRequests {
     /// `GET /v1/sdk/me/feedback`, or with `archived=true` the person's archived feedback.
     package static func myFeedback(_ credentials: RequestCredentials, archived: Bool) -> APIRequest? {
         guard var request = myFeedback(credentials) else { return nil }
         if archived { request.query = [.init(name: "archived", value: "true")] }
         return request
-    }
-
-    /// `POST` (archive) or `DELETE` (restore) `/v1/sdk/me/feedback/{id}/archive?from=…` (nil for
-    /// an ID that can't sit in a path). No body.
-    package static func archive(_ credentials: RequestCredentials, feedbackId: String, archived: Bool,
-                                from: ArchiveSource) -> APIRequest? {
-        guard let id = validFeedbackId(feedbackId) else { return nil }
-        return APIRequest(operationId: archived ? "archiveSdkMyFeedback" : "restoreSdkMyFeedback",
-                          method: archived ? .post : .delete, path: "/v1/sdk/me/feedback/\(id)/archive",
-                          headers: pinsHeaders(credentials), body: nil, base: credentials.base,
-                          query: [.init(name: "from", value: from.rawValue)])
     }
 
     /// `PATCH /v1/sdk/feedback/{id}` with the JSON `{ text }`: the person's own comment, edited (nil

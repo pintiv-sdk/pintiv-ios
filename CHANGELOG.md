@@ -3,6 +3,73 @@
 All notable changes to the pintiv iOS SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [Unreleased]
+
+## [0.11.0] - 2026-12-31
+
+### Added
+
+- Someone else's feedback: its thread's ⋯ offers Report ("What’s wrong with it?", four reasons; then
+  "Reported. You won’t see it again." with Undo) and Hide ("Hide everything from Sam?": their pins,
+  comments and reactions go for the person, who can bring them back from My feedback › Hidden
+  people with Show again). Never on the person's own feedback or the team's replies. A server
+  without these routes keeps ⋯ as before (Close), with nothing said. New events, the web SDK's for
+  the same steps with its properties: `reportStarted`, `feedbackReported` (`target`, `reason`),
+  `reportUndone`, `reportFailed` (`target`: `feedback`), `hidePersonStarted`, `personHidden`,
+  `personHideFailed`, `hiddenPeopleShown` and `hiddenPeopleOpened` (`count`), `personShownAgain`
+  and `personShowAgainFailed`; and iOS's own `reportHideMenuShown`, `myFeedbackLeaveFeedbackShown`
+  and `myFeedbackLeaveFeedbackTapped` (no properties).
+- My feedback with nothing sent yet has one button, Leave feedback, which opens feedback.
+- The where-to-find tip by pintiv's floating button: when the app shows the floating button and has
+  neither a tour anchor nor the project's words, the tip ("Something to change? Tap here and point
+  at it.", with "Got it") sits just above the button from the third visit, once. Counted as the
+  anchored tip (`tourTipShown`, `tourTipDone` with `tip: where_to_find`); a tap on the button
+  counts it done.
+- `edgeMarkerClicked` (no properties): a tap on "↑ n above" or "↓ n below" in pin mode, which goes
+  to the next pin out of sight that way.
+
+### Changed
+
+- pintiv turns with the app: the screenshot, the comment sheet, its buttons and the keyboard turn
+  together (the overlay no longer holds the orientation the screenshot was taken in). With a comment
+  open, its screenshot stays, fitted to the new size; in pin mode with nothing open, a new
+  screenshot is taken once the turn ends. After each turn and keyboard change the keyboard never
+  stays over the sheet. Sideways, × and the filter stand in the side margins beside the cutout.
+- "Continue your comment?" always continues, on any screen: the comment comes back on its own
+  screenshot and is sent with the screen and pin it was written on. "Go back to the screen where
+  you wrote it to continue" is gone.
+- The three first-time tips are gone (where to tap, "Drag the pin to move it." and the one after
+  the first send, with "Skip tips"): pin mode already says "Tap anywhere". The project config's
+  older `tips` setting is ignored, and `tourSkipped` is never sent. `Pintiv.tour.resetPinModeTips()`
+  and `Pintiv.tour.show()` are deprecated and do nothing. The where-to-find tip is the one tip left,
+  and it shows once per install, whichever kind showed (anchored, the project's words or by the
+  floating button). Its bubble takes the approved look: 14 pt corners, 15 pt text, "Got it" in
+  14 pt semibold.
+- Edge markers ("↑ 2 above", "↓ 1 below") are 34 pt tall with 14 pt semibold text that grows with
+  the text size up to xLarge, take taps on a 44 pt tall area, and VoiceOver says what a tap does
+  ("Goes to the next one and opens its thread.").
+- Archive left the person's own feedback: no Archive in the thread's ⋯ and no Archived list in My
+  feedback (Delete covers it). What someone archived on an earlier version shows in My feedback
+  again. `feedbackArchived` and `feedbackRestored` stay in `PintivEvent` but iOS no longer sends
+  them.
+- The person's own upvote box is always there and reads other people's upvotes; it isn't a button
+  (a tap does nothing, VoiceOver reads "4 upvotes" as text) and never shows as upvoted.
+- My feedback: "1 new reply" (was "1 new reply from the team"), "What you send from this app shows
+  here, with any replies.", and the title in semibold.
+- The notice after a screenshot follows its approved look: a 52 × 72 thumbnail of the top of the
+  screen, 14 pt text under the title, a smaller Send and a drawn ×; its words, its 6 seconds and
+  pintiv's own masked capture are unchanged.
+
+### Fixed
+
+- With the phone sideways and the keyboard up, a new pin is shown whole above the comment sheet:
+  the screen moves up only as far as the room above the sheet allows, and the pin's top never goes
+  past the screen's top edge, × or the filter button. Where there isn't room for the whole pin, its
+  top stays in view and the sheet's edge covers only its tip. Upright, nothing changes.
+- "Comment on the whole screen", "Sent. Tap anywhere for another." and the pins' stepper step
+  aside for a pin just sent under them, as they do for the other pins, where there is room beside
+  it (a phone turned sideways): the pin someone just sent stays in sight.
+
 ## [0.10.0] - 2026-12-28
 
 ### Added

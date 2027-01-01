@@ -330,6 +330,47 @@ enum TopStripGeometry {
         visual.insetBy(dx: -(touchSide - buttonSide) / 2, dy: -(touchSide - buttonSide) / 2)
     }
 
+    /// Sideways, with a side margin of at least 44 pt on each side the buttons use (a phone with a
+    /// camera cutout): × at the top of the leading margin and the filter at the top of the trailing
+    /// one, centered in it, inside the display's rounded corner and above the cutout's widest
+    /// state, so they cover none of the app's title and buttons. Nil where there's no such margin
+    /// (upright, an iPad, a phone without a cutout, or no room above the cutout): laid out as before.
+    static func marginLayout(bounds: CGRect, safeAreaInsets: UIEdgeInsets, hasFilter: Bool, cornerRadius: CGFloat,
+                             sideCutoutLength: CGFloat?) -> Layout? {
+        guard bounds.width > bounds.height, bounds.width.isFinite, bounds.height.isFinite else { return nil }
+        let left = safeAreaInsets.left, right = safeAreaInsets.right
+        guard left >= touchSide, !hasFilter || right >= touchSide else { return nil }
+        let radius = cornerRadius.isFinite ? max(0, cornerRadius) : 0
+        let half = buttonSide / 2
+        /// The visual button's center height in a margin `width` wide: below the top inset, and
+        /// inside the corner's curve (2 pt in from it).
+        func centerY(margin width: CGFloat) -> CGFloat {
+            let centerX = width / 2
+            var y = top + half
+            let reach = radius - half - 2
+            if radius > 0, centerX < radius {
+                let across = radius - centerX
+                y = max(y, across < reach ? radius - (reach * reach - across * across).squareRoot() : radius)
+            }
+            return y.rounded(.up)
+        }
+        let closeY = centerY(margin: left)
+        let filterY = hasFilter ? centerY(margin: right) : closeY
+        // Clear of the cutout, centered on the side, at its widest (with the gap).
+        let length = sideCutoutLength.map { $0.isFinite ? max(0, $0) : widestIslandWidth } ?? widestIslandWidth
+        let keepOutTop = bounds.midY - length / 2 - cutoutGap
+        guard max(closeY, filterY) + touchSide / 2 <= keepOutTop else { return nil }
+        let close = CGRect(x: bounds.minX + (left - buttonSide) / 2, y: bounds.minY + closeY - half,
+                           width: buttonSide, height: buttonSide)
+        let filter = hasFilter
+            ? CGRect(x: bounds.maxX - right + (right - buttonSide) / 2, y: bounds.minY + filterY - half,
+                     width: buttonSide, height: buttonSide)
+            : nil
+        let edge = (touchSide - buttonSide) / 2
+        let band = bounds.insetBy(dx: minimumEdge + edge, dy: 0)
+        return Layout(close: close, filter: filter, keepOut: nil, band: band, clearsWidestIsland: true)
+    }
+
     /// The top strip's layout. `close` and `filter` are the visual buttons (36 pt circles), their
     /// touch targets 4 pt around them.
     struct Layout: Equatable {
@@ -351,8 +392,15 @@ enum TopStripGeometry {
     /// Lays out × (leading) and, with `hasFilter`, the filter button (trailing) in `bounds`.
     /// `inStrip`: the status bar is hidden, so they go in its strip (beside `cutout` on portrait
     /// phones); otherwise below the status bar, inside the safe area.
+    /// `cornerRadius`: the display's corner (the largest), which a button in a side margin stays
+    /// inside. `sideCutoutLength`: in landscape, how far along the side the camera cutout reaches at
+    /// its widest (nil: a 250 pt island is assumed).
     static func layout(bounds: CGRect, safeAreaInsets: UIEdgeInsets, cutout: CGRect?, inStrip: Bool,
-                       hasFilter: Bool) -> Layout {
+                       hasFilter: Bool, cornerRadius: CGFloat = 0, sideCutoutLength: CGFloat? = nil) -> Layout {
+        if let margins = marginLayout(bounds: bounds, safeAreaInsets: safeAreaInsets, hasFilter: hasFilter,
+                                      cornerRadius: cornerRadius, sideCutoutLength: sideCutoutLength) {
+            return margins
+        }
         let side = buttonSide
         let leading = bounds.minX + max(inset, safeAreaInsets.left)
         let trailing = bounds.maxX - max(inset, safeAreaInsets.right)

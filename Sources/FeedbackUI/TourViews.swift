@@ -1,56 +1,37 @@
 import UIKit
 
-// The intro tour's bubbles (the where-to-find tips and the three step tips): the dark tour tip
-// (12 pt corners, 12/14/10/14 padding, 14 pt medium text on a 20 pt line), and under the text one
-// footer row: the step dots (step tips only, 1 to 3 of 3) at its leading edge and the action
-// ("Got it" or "Skip tips") at its trailing edge. A 14 × 8 pointer aims at what the tip is about.
-// Only the action takes touches: a tap anywhere else on the bubble reaches what is under it. The
-// anchored where-to-find tip also dims the app (black, 45%) around the anchored view, which stays
-// lit inside a 2 pt accent outline (pintiv blue, or Branding's accent).
+// The where-to-find tip's bubble: the dark tour tip (14 pt corners, 14/16/14/16 padding, 15 pt
+// medium text on a 22 pt line), and under the text one footer row with the action ("Got it", 14 pt
+// semibold) at its trailing edge. The anchored tip's 14 × 8 pointer aims at the anchored view; the
+// floating button's tip sits just above the button with no pointer. Only the action takes
+// touches: a tap anywhere else on the bubble reaches what is under it. The anchored tip also dims
+// the app (black, 45%) around the anchored view, which stays lit inside a 2 pt accent outline
+// (pintiv blue, or Branding's accent).
 
 /// One tour tip's bubble.
 final class TourTipView: UIView {
     static let pointerHeight: CGFloat = 8
     private static let pointerHalfWidth: CGFloat = 7
-    private static let cornerRadius: CGFloat = 12
-    static let padding = UIEdgeInsets(top: 12, left: 14, bottom: 10, right: 14)
+    static let cornerRadius: CGFloat = 14
+    static let padding = UIEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
     /// The space between the text and the footer row.
     static let footerGap: CGFloat = 10
     /// The footer row's height (the dots and the action share it).
     static let footerHeight: CGFloat = 20
     /// The text's size and line (scaled with Dynamic Type).
-    static let fontSize: CGFloat = 14
-    static let lineHeight: CGFloat = 20
-    /// The dots: 6 pt, 6 pt apart; the current one opaque, the others at 35%.
-    static let dotSize: CGFloat = 6
-    static let dotSpacing: CGFloat = 6
-    static let stepCount = 3
-    /// The design's widths: 280 pt for the after-send tip, else 300 pt; the unanchored
-    /// where-to-find tip spans the screen less 16 pt a side.
+    static let fontSize: CGFloat = 15
+    static let lineHeight: CGFloat = 22
+    /// "Got it"'s size (semibold, scaled with Dynamic Type).
+    static let actionFontSize: CGFloat = 14
+    /// The design's width: 300 pt; the unanchored where-to-find tip spans the screen less 16 pt a
+    /// side.
     static func preferredWidth(for tip: TourTip) -> CGFloat? {
-        switch tip {
-        case .whereToFindText: return nil
-        case .afterSend: return 280
-        default: return 300
-        }
-    }
-
-    /// The step a pin mode tip is (1 to 3 of 3); nil for the where-to-find tips, which have no
-    /// dots.
-    static func step(for tip: TourTip) -> Int? {
-        switch tip {
-        case .tap: return 1
-        case .adjust: return 2
-        case .afterSend: return 3
-        default: return nil
-        }
+        tip == .whereToFindText ? nil : 300
     }
 
     let tip: TourTip
     let label = UILabel()
     let button = UIButton(type: .system)
-    /// The step dots (hidden from VoiceOver, which reads "Tip 1 of 3" instead).
-    private(set) var dots: [UIView] = []
     private let bubble = UIView()
     private let pointer = CAShapeLayer()
     private var theme: PintivTheme
@@ -89,30 +70,19 @@ final class TourTipView: UIView {
         label.adjustsFontForContentSizeCategory = true
         label.isAccessibilityElement = false
         addSubview(label)
-        if Self.step(for: tip) != nil {
-            for _ in 0..<Self.stepCount {
-                let dot = UIView()
-                dot.isUserInteractionEnabled = false
-                dot.isAccessibilityElement = false
-                dot.layer.cornerRadius = Self.dotSize / 2
-                addSubview(dot)
-                dots.append(dot)
-            }
-        }
         var configuration = UIButton.Configuration.plain()
         configuration.contentInsets = .zero
         button.configuration = configuration
         button.maximumContentSizeCategory = .accessibilityLarge
         button.accessibilityLabel = title
-        button.accessibilityHint = title == TourStrings.skipTips ? TourStrings.skipTipsHint : TourStrings.gotItHint
+        button.accessibilityHint = TourStrings.gotItHint
         button.accessibilityIdentifier = "pintiv.tour.\(tip.rawValue).button"
         button.addTarget(self, action: #selector(buttonTapped), for: .touchUpInside)
         addSubview(button)
         applyStyle()
-        // VoiceOver reads the tip as one element ("Tip 1 of 3" as its value), then its button.
+        // VoiceOver reads the tip as one element, then its button.
         let element = UIAccessibilityElement(accessibilityContainer: self)
         element.accessibilityLabel = [message, secondLine].compactMap { $0 }.joined(separator: " ")
-        element.accessibilityValue = Self.step(for: tip).map(TourStrings.stepOf)
         element.accessibilityTraits = .staticText
         element.accessibilityIdentifier = "pintiv.tour.\(tip.rawValue)"
         textElement = element
@@ -133,6 +103,11 @@ final class TourTipView: UIView {
 
     private var font: UIFont {
         UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: Self.fontSize, weight: .medium),
+                                                             compatibleWith: traitCollection)
+    }
+
+    private var actionFont: UIFont {
+        UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: Self.actionFontSize, weight: .semibold),
                                                              compatibleWith: traitCollection)
     }
 
@@ -168,16 +143,16 @@ final class TourTipView: UIView {
         label.frame = CGRect(x: inner.minX, y: inner.minY, width: inner.width, height: textHeight(width: inner.width))
         let rowHeight = footerRowHeight
         let rowY = label.frame.maxY + Self.footerGap
-        for (index, dot) in dots.enumerated() {
-            dot.frame = CGRect(x: inner.minX + CGFloat(index) * (Self.dotSize + Self.dotSpacing),
-                               y: rowY + (rowHeight - Self.dotSize) / 2, width: Self.dotSize, height: Self.dotSize)
-        }
         // The action, its text on the row's trailing edge; its touch area 44 pt tall and 8 pt wider.
         let title = button.titleLabel?.intrinsicContentSize ?? .zero
         let width = min(inner.width, ceil(title.width)) + 16
         let height = max(44, rowHeight)
         button.frame = CGRect(x: inner.maxX - width + 8, y: rowY + rowHeight / 2 - height / 2, width: width, height: height)
-        textElement?.accessibilityFrameInContainerSpace = bubble.frame
+        // The text's element ends where the action's row starts: a touch on "Got it" (VoiceOver's
+        // finger, or a hit test) finds the button, never the text over it.
+        textElement?.accessibilityFrameInContainerSpace = CGRect(x: bubble.frame.minX, y: bubble.frame.minY,
+                                                                 width: bubble.frame.width,
+                                                                 height: max(0, rowY - bubble.frame.minY))
         drawPointer()
     }
 
@@ -222,12 +197,8 @@ final class TourTipView: UIView {
             .font: font, .paragraphStyle: paragraph, .foregroundColor: theme.onInverseSurface,
             .baselineOffset: max(0, (line - font.lineHeight) / 4),
         ])
-        let current = Self.step(for: tip).map { $0 - 1 }
-        for (index, dot) in dots.enumerated() {
-            dot.backgroundColor = theme.onInverseSurface.withAlphaComponent(index == current ? 1 : 0.35)
-        }
         var title = AttributeContainer()
-        title.font = font
+        title.font = actionFont
         title.foregroundColor = theme.tipAction.resolvedColor(with: traitCollection)
         button.configuration?.attributedTitle = AttributedString(buttonTitle, attributes: title)
         setNeedsLayout()
@@ -246,8 +217,10 @@ enum TourTipLayout {
     /// pointer 39 pt in from the bubble's leading edge.
     static let spotlightGap: CGFloat = 4
     static let spotlightPointerInset: CGFloat = 39
-    /// The comment-box tip: 4 pt from the pin, its outline and the comment sheet's top.
-    static let sheetGap: CGFloat = 4
+    /// The floating button's tip: 12 pt above the button (below it when there's no room above),
+    /// at least 8 pt in from the safe area's sides.
+    static let buttonGap: CGFloat = 12
+    static let buttonSideMargin: CGFloat = 8
     /// The unanchored tip: 8 pt above a tab bar, else 16 pt above the safe area's bottom.
     static let tabBarGap: CGFloat = 8
 
@@ -255,16 +228,6 @@ enum TourTipLayout {
         var frame: CGRect
         var pointerX: CGFloat
         var pointer: TourTipView.Pointer
-    }
-
-    /// Pointing at `target`: under it when its center is in the top half, above it otherwise,
-    /// aligned to its side, inside the safe area less the margins (`PinHerePromptLayout`'s rule).
-    static func pointing(at target: CGRect, bubbleSize: CGSize, bounds: CGRect, safe: CGRect,
-                         topLimit: CGFloat? = nil) -> Placement {
-        let placement = PinHerePromptLayout.placement(bubbleSize: bubbleSize, pointerHeight: TourTipView.pointerHeight,
-                                                      anchor: target, bounds: bounds, safe: safe,
-                                                      stripBottom: topLimit ?? safe.minY - PinHerePromptLayout.gap)
-        return Placement(frame: placement.frame, pointerX: placement.pointerX, pointer: placement.pointsUp ? .up : .down)
     }
 
     /// The anchored tip: under the spotlit view, its leading edge on the view's, the pointer 39 pt
@@ -295,44 +258,31 @@ enum TourTipLayout {
                          pointerX: width / 2, pointer: .none)
     }
 
-    /// Centered on `center` (the pin-mode tip in the hint pill's place), inside the safe area less
-    /// the margins and below `topLimit`.
-    static func centered(on center: CGPoint, bubbleSize: CGSize, bounds: CGRect, safe: CGRect,
-                         topLimit: CGFloat) -> Placement {
-        let area = safe.insetBy(dx: margin, dy: 0)
+    /// The floating button's tip: just above the button, its trailing edge on the button's when
+    /// the button is on the screen's trailing half (its leading edge on the button's otherwise),
+    /// under the button when there's no room above it, and beside it (toward the screen's middle)
+    /// when there's room neither above nor below (a short screen sideways, large text), so it never
+    /// lies under the button, which would cover "Got it". No pointer. Inside the safe area, at
+    /// least 8 pt from its sides.
+    static func aboveButton(_ button: CGRect, bubbleSize: CGSize, bounds: CGRect, safe: CGRect) -> Placement {
+        let area = safe.insetBy(dx: buttonSideMargin, dy: 0)
         let width = max(0, min(bubbleSize.width, area.width))
-        let minY = max(safe.minY, topLimit)
-        let maxY = max(minY, safe.maxY - margin - bubbleSize.height)
-        let y = min(maxY, max(minY, (center.y - bubbleSize.height / 2).rounded()))
-        let x = min(area.maxX - width, max(area.minX, (center.x - width / 2).rounded()))
-        return Placement(frame: CGRect(x: x, y: y, width: width, height: bubbleSize.height), pointerX: width / 2,
-                         pointer: .none)
-    }
-
-    /// The comment-box tip beside the dropped pin, its pointer at the pin: over the pin and its
-    /// outline (`outline`) when there's room under `topLimit` (the top buttons), else under them
-    /// above `bottomLimit` (the sheet), else over or under the pin alone; nil when there's no room
-    /// beside the pin at all (it never covers the pin). Inside the safe area less the margins.
-    @_optimize(size)
-    static func besidePin(_ pin: CGRect, outline: CGRect?, bubbleSize: CGSize, safe: CGRect, topLimit: CGFloat,
-                          bottomLimit: CGFloat) -> Placement? {
-        let area = safe.insetBy(dx: margin, dy: 0)
-        let width = max(0, min(bubbleSize.width, area.width))
-        let height = bubbleSize.height + TourTipView.pointerHeight
-        let x = max(area.minX, min((pin.midX - width / 2).rounded(), area.maxX - width))
-        let pointerX = min(max(pin.midX - x, min(16, width / 2)), max(width - 16, width / 2))
-        var box = outline?.union(pin) ?? pin
-        for _ in 0..<2 {
-            let over = box.minY - sheetGap - height
-            let under = box.maxY + sheetGap
-            if over >= max(safe.minY, topLimit) || under + height <= bottomLimit {
-                let fits = over >= max(safe.minY, topLimit)
-                return Placement(frame: CGRect(x: x, y: fits ? over : under, width: width, height: height),
-                                 pointerX: pointerX, pointer: fits ? .down : .up)
-            }
-            box = pin
+        let height = bubbleSize.height
+        let trailing = button.midX >= bounds.midX
+        let preferredX = trailing ? button.maxX - width : button.minX
+        var x = max(area.minX, min(preferredX, area.maxX - width))
+        let above = button.minY - buttonGap - height
+        let below = button.maxY + buttonGap
+        let y: CGFloat
+        if above >= safe.minY {
+            y = above
+        } else if below + height <= safe.maxY {
+            y = below
+        } else {
+            y = max(safe.minY, safe.maxY - height)
+            x = trailing ? max(area.minX, button.minX - buttonGap - width) : min(area.maxX - width, button.maxX + buttonGap)
         }
-        return nil
+        return Placement(frame: CGRect(x: x, y: y, width: width, height: height), pointerX: width / 2, pointer: .none)
     }
 
     /// The widest a bubble gets: the screen less 16 pt a side, inside the safe area.
@@ -373,7 +323,7 @@ final class TourWindowPresenter: TourPresenting {
     static let level = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue - 2)
 
     func show(_ tip: TourTip, lines: (String, String?), spotlight: TourSpotlight?, bottomLimit: CGFloat?,
-              theme: PintivTheme, onGotIt: @escaping @MainActor () -> Void,
+              button: CGRect?, theme: PintivTheme, onGotIt: @escaping @MainActor () -> Void,
               onAnchorTouched: @escaping @MainActor () -> Void,
               onTouchedOutside: @escaping @MainActor () -> Void) -> Bool {
         guard let scene = PintivCapture.preferredScene(), scene.activationState == .foregroundActive else { return false }
@@ -386,7 +336,7 @@ final class TourWindowPresenter: TourPresenting {
         let tipView = TourTipView(tip: tip, message: lines.0, secondLine: lines.1, button: TourStrings.gotIt, theme: theme)
         tipView.onButton = onGotIt
         let controller = TourTipViewController(tipView: tipView, spotlight: spotlight, bottomLimit: bottomLimit,
-                                               onOutsideTap: onTouchedOutside, onAnchorTouched: onAnchorTouched)
+                                               button: button, onOutsideTap: onTouchedOutside, onAnchorTouched: onAnchorTouched)
         window.rootViewController = controller
         window.applyPintivAppearance(theme)
         window.isHidden = false
@@ -414,6 +364,10 @@ final class TourWindowPresenter: TourPresenting {
 
     func retarget(_ spotlight: TourSpotlight) {
         controller?.retarget(spotlight)
+    }
+
+    func retargetButton(_ button: CGRect) {
+        controller?.retargetButton(button)
     }
 
     func hide() {
@@ -536,22 +490,25 @@ final class TourScrimView: UIView {
     }
 }
 
-/// Lays out one tip in its window: under the spotlit anchor (anchored tip), or at the bottom
-/// (unanchored tip).
+/// Lays out one tip in its window: under the spotlit anchor (anchored tip), just above pintiv's
+/// floating button (the floating button's tip), or at the bottom (unanchored tip).
 final class TourTipViewController: UIViewController {
     let tipView: TourTipView
     private(set) var spotlight: TourSpotlight?
     private let bottomLimit: CGFloat?
+    /// The floating button's frame, in the screen's coordinates (the floating button's tip).
+    private(set) var button: CGRect?
     let scrim = TourScrimView()
     private let onOutsideTap: @MainActor () -> Void
     private let onAnchorTouched: @MainActor () -> Void
     private var touchHandled = false
 
-    init(tipView: TourTipView, spotlight: TourSpotlight?, bottomLimit: CGFloat? = nil,
+    init(tipView: TourTipView, spotlight: TourSpotlight?, bottomLimit: CGFloat? = nil, button: CGRect? = nil,
          onOutsideTap: @escaping @MainActor () -> Void = {}, onAnchorTouched: @escaping @MainActor () -> Void = {}) {
         self.tipView = tipView
         self.spotlight = spotlight
         self.bottomLimit = bottomLimit
+        self.button = button
         self.onOutsideTap = onOutsideTap
         self.onAnchorTouched = onAnchorTouched
         super.init(nibName: nil, bundle: nil)
@@ -612,6 +569,12 @@ final class TourTipViewController: UIViewController {
         view.setNeedsLayout()
     }
 
+    func retargetButton(_ button: CGRect) {
+        guard button != self.button else { return }
+        self.button = button
+        view.setNeedsLayout()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let bounds = view.bounds
@@ -625,6 +588,9 @@ final class TourTipViewController: UIViewController {
             scrim.cutout = local
             scrim.cornerRadius = spotlight.cornerRadius
             placement = TourTipLayout.spotlight(local, bubbleSize: size, bounds: bounds, safe: safe)
+        } else if let button, let screen {
+            let local = view.convert(button, from: screen.coordinateSpace)
+            placement = TourTipLayout.aboveButton(local, bubbleSize: size, bounds: bounds, safe: safe)
         } else {
             let limit = bottomLimit.flatMap { y -> CGFloat? in
                 guard let screen else { return nil }

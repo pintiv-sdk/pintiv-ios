@@ -90,8 +90,13 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     private(set) var theme: PintivTheme
     /// The config's `display` (tint and border); nil without one (the theme's dim, and the border).
     private(set) var display: DisplayConfig?
-    /// The orientation the screenshot was taken in; the overlay keeps it.
+    /// The orientation the screenshot was taken in. The overlay doesn't hold it: it turns as the app
+    /// does (`appOrientations`).
     let capturedOrientation: UIInterfaceOrientation
+    /// The orientations the app's own screen allows now, asked each time UIKit asks the overlay: the
+    /// overlay turns with the app, the keyboard with both, and in an app that doesn't turn nothing
+    /// turns. Given by the session (`.all` with no app window: UIKit still keeps to the app's Info.plist).
+    var appOrientations: () -> UIInterfaceOrientationMask = { .all }
 
     private(set) var mode: Mode = .capturing
     private(set) var pin = PinModel()
@@ -106,6 +111,17 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// The overlay's size that keyboard was seen at: it is used again only at the same size (a
     /// keyboard turned with the phone, or in another window size, is another height).
     static var lastSeenKeyboardSize: CGSize = .zero
+    /// The keyboard seen at each overlay size in this launch (a few sizes at most): a turn lays the
+    /// sheet out on the new size's keyboard (`turnWillBegin`).
+    static var keyboardBySize: [(size: CGSize, height: CGFloat)] = []
+    static let maxKeyboardSizes = 6
+
+    /// The keyboard a turn to `size` expects: the one last seen at it, else the usual share.
+    static func expectedKeyboard(for size: CGSize) -> CGFloat {
+        if let seen = keyboardBySize.last(where: { $0.size == size })?.height, seen > 0 { return seen }
+        return KeyboardOverlap.expected(seen: 0, bounds: CGRect(origin: .zero, size: size), safeAreaTop: 0)
+    }
+
     /// The newest anticipation's number: an older one's end does nothing to it.
     private var anticipationGeneration = 0
 
@@ -169,17 +185,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     var appScrollAllowed: () -> Bool = { true }
     /// The scroll was pintiv's nudge to fit the open thread: VoiceOver stays on it when the screen freezes again.
     private var focusesThreadOnRefreeze = false
-    /// The tour's tap tip ("Tap the spot your feedback is about…") in the hint pill's place, and the drag tip
-    /// ("Drag the pin to move it…") near the pin.
-    private(set) var tapTip: TourTipView?
-    private(set) var adjustTip: TourTipView?
-    /// The tap tip waits for pinHere's spread to settle (it takes the prompt's place).
-    private var wantsTapTip = false
-    /// pinHere's button, for the tap tip's pointer (nil: the tip sits in the hint pill's place).
-    fileprivate var tapTipAnchor: CGRect?
-    private var adjustTipObservers: Set<AnyCancellable> = []
-    /// The tour. A seam for tests.
-    var tour: @MainActor () -> TourCoordinator = { TourCoordinator.shared }
     private var dragTipOffset: CGPoint = .zero
     private var lastLaidOutSize: CGSize = .zero
     /// Pin mode with pins on: nil with pins off (0.2.0's pin mode, unchanged).
@@ -289,7 +294,16 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     /// A rotation is under way: the keyboard's frames are kept, not laid out (the view's own
     /// coordinates aren't final yet), until it ends.
     private(set) var isRotating = false
+    /// How many times the keyboard was put down for standing over the sheet. For tests.
+    private(set) var sheetClearings = 0
+    /// The keyboard frame last put down for standing over the sheet (window coordinates).
+    private var lastClearedKeyboard: CGRect?
     private var rotationGeneration = 0
+    #if DEBUG
+    /// Tests: where the keyboard really is, in place of the keyboard layout guide (nil: can't be read,
+    /// empty: none is docked; `settleAfterTurn`). Debug builds only.
+    var realKeyboardForTests: (() -> CGRect?)?
+    #endif
     private weak var review: ScreenshotReviewViewController?
     /// What's sent, while it shows (the dock's Screenshot switch); let go when it closes.
     private(set) var whatsSent: WhatsSentHostingController?
@@ -360,22 +374,43 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    // MARK: Orientation: the overlay keeps the screenshot's orientation.
+    // MARK: Orientation: the overlay turns with the app.
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        Self.mask(for: capturedOrientation)
+        // Asked again while the app answers (an app that asks the key window, pintiv's now, for its
+        // own answer): the last answer, never a loop.
+        guard !isAskingApp else { return lastAppOrientations }
+        isAskingApp = true
+        defer { isAskingApp = false }
+        let mask = appOrientations()
+        lastAppOrientations = mask.isEmpty ? .all : mask
+        return lastAppOrientations
     }
 
-    override var shouldAutorotate: Bool { false }
+    /// The app is being asked for its orientations (`supportedInterfaceOrientations`).
+    private var isAskingApp = false
+    /// The app's last answer (`.all` before the first).
+    private var lastAppOrientations: UIInterfaceOrientationMask = .all
 
-    static func mask(for orientation: UIInterfaceOrientation) -> UIInterfaceOrientationMask {
-        switch orientation {
-        case .portrait: return .portrait
-        case .portraitUpsideDown: return .portraitUpsideDown
-        case .landscapeLeft: return .landscapeLeft
-        case .landscapeRight: return .landscapeRight
-        default: return .all
+    override var shouldAutorotate: Bool { true }
+
+    /// The orientations the app's window allows: its root view controller's, or a full-screen
+    /// controller's it presents (as UIKit asks them). `.all` without one (UIKit still keeps to the
+    /// app's Info.plist).
+    @_optimize(size)
+    static func orientations(of window: UIWindow?) -> UIInterfaceOrientationMask {
+        guard let root = window?.rootViewController else { return .all }
+        var top = root
+        for _ in 0..<ScreenName.maxDepth {
+            guard let presented = top.presentedViewController, !presented.isBeingDismissed else { break }
+            if presented.modalPresentationStyle == .fullScreen || presented.modalPresentationStyle == .overFullScreen {
+                top = presented
+            } else {
+                break
+            }
         }
+        let mask = top.supportedInterfaceOrientations
+        return mask.isEmpty ? .all : mask
     }
 
     override var canBecomeFirstResponder: Bool { true }
@@ -610,24 +645,102 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    /// A turn lays the overlay out again, also one that keeps its size (a half turn, landscape
-    /// left to right): the border's corners follow the interface's orientation, and a screen's
-    /// corners can differ (iPhone19,4's outer screen).
-    /// With the keyboard up, the keyboard's overlap is worked out again once the turn has ended, in
-    /// the new coordinates: a frame read during it could leave the dock off the top of the screen.
+    /// A turn (or, on an iPad, a new window size) lays the overlay out again in the system's own
+    /// animation, also one that keeps its size (a half turn, landscape left to right): the border's
+    /// corners follow the interface's orientation, and a screen's corners can differ (iPhone19,4's
+    /// outer screen). The picture, the sheet, the buttons and the keyboard turn together.
+    /// With a comment being written (or a thread, the drawing tools, a sent pin on show) the
+    /// picture stays the one that was taken, fitted into the new size; in pin mode with nothing open,
+    /// the app shows live through the turn and a new picture is taken once it has ended, as after a
+    /// scroll (`retakesAfterTurn`). The keyboard's overlap is worked out again once the turn has
+    /// ended, in the new coordinates: a frame read during it could leave the dock off the screen.
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
-        rotationWillBegin()
-        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+        // A half turn (landscape left to right) keeps the size but not the app's layout.
+        let retakes = turnWillBegin(to: size, rotates: !coordinator.targetTransform.isIdentity)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
             PintivFailSafe.onMain(.sheet) {
-                self?.rotationDidEnd()
                 self?.view.setNeedsLayout()
+                self?.view.layoutIfNeeded()
             }
+        }, completion: { [weak self] _ in
+            PintivFailSafe.onMain(.sheet) { self?.turnDidEnd(retakes: retakes) }
+        })
+    }
+
+    /// A turn or a new size begins: the keyboard's frames wait for its end, and in pin mode with
+    /// nothing open the app shows live through it. Returns whether a new picture is taken at its end.
+    @discardableResult
+    func turnWillBegin(to size: CGSize, rotates: Bool) -> Bool {
+        let retakes = isViewLoaded && (size != view.bounds.size || rotates) && retakesAfterTurn
+        rotationWillBegin()
+        // With the keyboard up, the sheet turns onto the keyboard the new size will have (the last
+        // seen at that size, else the usual one), so it never waits behind the turned keyboard
+        // until the turn's end, which reads the real one.
+        if isViewLoaded, keyboardOverlap > 0, size != view.bounds.size || rotates {
+            keyboardOverlap = Self.expectedKeyboard(for: size)
         }
+        if retakes {
+            enterAppLive(tracksSentPins: false)
+            // The tint covers the whole live app through the turn (the picture's own tint is its
+            // old size's), so no frame shows the app without it.
+            canvas.tintView.isHidden = true
+            view.backgroundColor = screenshotTint
+        }
+        return retakes
+    }
+
+    /// The turn has ended: laid out in the final size, the keyboard read again, the new picture taken.
+    func turnDidEnd(retakes: Bool) {
+        rotationDidEnd()
+        view.setNeedsLayout()
+        if retakes { retakeAfterTurn() }
+    }
+
+    /// Whether a turn takes a new picture of the app once it has ended: pin mode with nothing open on
+    /// the picture (no comment, thread, drawing tools, pin waiting to drop again or `pinHere` prompt),
+    /// and the app may move under it (`appScrollAllowed`). "Continue your comment?" stays through it
+    /// (Continue brings back the draft's own picture).
+    /// Nor with the pins of comments sent in this pin mode on show: they stay on what they point at
+    /// on the picture taken (they can't be found again on a new one).
+    var retakesAfterTurn: Bool {
+        guard mode == .screenshot, composer == nil, !isSheetUp, pendingRedrop == nil,
+              !sentPins.contains(where: { !$0.isHidden || $0.isScrolledAway }),
+              pinsMode?.isThreadOpen != true, drawing?.isOpen != true, pinHereStage == nil,
+              discardPrompt == nil, presentedViewController == nil else { return false }
+        return appScrollAllowed()
+    }
+
+    /// The turn has ended with the app live under pin mode: the new picture is taken (once the app
+    /// has laid itself out: a scroll still coasting takes it at its own end).
+    func retakeAfterTurn() {
+        guard isAppLive, !isAwaitingRefreeze, mode == .screenshot else { return }
+        if appScroller.isMoving || contentScroller.isActive { return }
+        appScrollSettled()
+    }
+
+    /// The phone turned to `orientation`: when the app allows it and the interface isn't in it yet,
+    /// a turn is coming, and the keyboard's frames are held from now (its transition follows; with
+    /// none, `rotationWillBegin`'s own wait lets them go).
+    func deviceTurned(_ orientation: UIDeviceOrientation) {
+        guard isViewLoaded, !isRotating, keyboardOverlap > 0 else { return }
+        let target: UIInterfaceOrientation
+        switch orientation {
+        case .portrait: target = .portrait
+        case .portraitUpsideDown: target = .portraitUpsideDown
+        case .landscapeLeft: target = .landscapeRight
+        case .landscapeRight: target = .landscapeLeft
+        default: return
+        }
+        guard let current = view.window?.windowScene?.interfaceOrientation, current != target,
+              supportedInterfaceOrientations.contains(UIInterfaceOrientationMask(rawValue: 1 << UInt(target.rawValue)))
+        else { return }
+        rotationWillBegin()
     }
 
     func rotationWillBegin() {
         isRotating = true
+        keyboardFrameGeneration &+= 1
         rotationGeneration &+= 1
         let generation = rotationGeneration
         // A turn whose end never comes (the view left its window meanwhile) doesn't keep the
@@ -640,21 +753,102 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    /// The phone turned to `orientation`. With the overlay held in one orientation, the keyboard's
-    /// frames wait for the turn to end (as `rotationWillBegin` holds them), then the last is read.
-    @_optimize(size)
-    func deviceTurned(_ orientation: UIDeviceOrientation) {
-        guard isViewLoaded, orientation.isPortrait || orientation.isLandscape,
-              Self.mask(for: capturedOrientation) != .all else { return }
-        rotationWillBegin()
-    }
-
-    /// The turn has ended: the keyboard's last frame is read again in the view's final coordinates.
+    /// The turn has ended: the keyboard's last frame is read again in the view's final coordinates
+    /// (and the sheet checked against it, `keepSheetClearOfKeyboard`).
     func rotationDidEnd() {
         guard isRotating else { return }
         isRotating = false
+        lastClearedKeyboard = nil
         guard isViewLoaded, !keyboardObservers.isEmpty else { return }
-        keyboardWillChange(to: lastKeyboardScreenFrame, duration: 0.25)
+        // The keyboard went down during the turn (or its last frame is the old size's) and the field
+        // still has the focus: its frame for the new size comes just after the turn's end. The sheet
+        // stays on the keyboard expected until it does (`keyboardAfterTurnWait` at most), never down behind it
+        // and up again, and a stale frame is never taken for a keyboard over the sheet.
+        if keyboardOverlap > 0, !isLastKeyboardDocked, isEditingInOverlay {
+            relayoutAfterKeyboard(duration: 0)
+            settleAfterTurn(3)
+            return
+        }
+        keyboardWillChange(to: lastKeyboardScreenFrame, duration: 0.25, force: true)
+    }
+
+    /// No keyboard frame for the new size came in the wait: the last one is the old size's (or none)
+    /// and is never taken for the keyboard's place (read in the new size it ends mid-view, and the
+    /// sheet would go down behind a keyboard that is up). Where the keyboard really is decides, at
+    /// the wait's end and then every 0.6 s until about 3 s after the turn (`checksLeft`), unless the
+    /// keyboard's own notice comes first: a docked keyboard takes the sheet onto it; none (a hardware
+    /// keyboard) lets it down at the last check; one that can't be read leaves the sheet on the
+    /// keyboard expected at this size.
+    @_optimize(size)
+    func settleAfterTurn(_ checksLeft: Int) {
+        let generation = keyboardFrameGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + (checksLeft == 3 ? Self.keyboardAfterTurnWait : 0.6)) { [weak self] in
+            PintivFailSafe.run(.sheet) {
+                // Not after a keyboard notice, a newer turn or the overlay's end (each bumps the generation).
+                guard let self, !self.isRotating, self.keyboardFrameGeneration == generation,
+                      let view = self.viewIfLoaded, let window = view.window
+                else { return }
+                // Where the keyboard really is, from the keyboard layout guide (unless a test says): nil
+                // when it can't be read, empty when none is docked (the guide stands on the safe area's bottom).
+                let guide = view.keyboardLayoutGuide.layoutFrame
+                var real: CGRect? = guide.height <= view.safeAreaInsets.bottom + 1 ? .zero : guide
+                #if DEBUG
+                if let realKeyboardForTests = self.realKeyboardForTests { real = realKeyboardForTests() }
+                #endif
+                if let frame = real, KeyboardOverlap.isDocked(keyboard: frame, bounds: view.bounds) {
+                    self.keyboardWillChange(to: view.convert(frame, to: window.screen.coordinateSpace), duration: 0.25, force: true)
+                } else if real == .zero, checksLeft == 0 {
+                    self.keyboardWillChange(to: nil, duration: 0.25, force: true)
+                }
+                // The field kept the focus but no keyboard came back (a turn begun while it was still
+                // rising): it is asked for again, once.
+                if checksLeft == 3, self.lastKeyboardScreenFrame == nil, let field = self.editingViewInOverlay {
+                    PintivUILog.debug("no keyboard after the turn: asked again")
+                    field.reloadInputViews()
+                }
+                if checksLeft > 0 { self.settleAfterTurn(checksLeft - 1) }
+            }
+        }
+    }
+
+    /// The keyboard's last frame is docked in the view as it is now (nil, or a frame from before
+    /// the turn, isn't: the keyboard's own frame for the new size is still to come).
+    private var isLastKeyboardDocked: Bool {
+        guard let frame = lastKeyboardScreenFrame, let window = view.window else { return false }
+        let local = view.convert(window.convert(frame, from: window.screen.coordinateSpace), from: window)
+        // This size's own: as wide as the view and ending on its bottom edge (a bigger window's
+        // frame reaches past a smaller one's edge and would read as a sliver of keyboard).
+        let bounds = view.bounds
+        return KeyboardOverlap.isDocked(keyboard: local, bounds: bounds) && abs(local.maxY - bounds.maxY) <= 1
+            && abs(local.width - bounds.width) <= 1
+    }
+
+    /// How long after a turn's end the keyboard's own frame is waited for (the simulator's comes up
+    /// to 0.8 s after).
+    static let keyboardAfterTurnWait: TimeInterval = 1.2
+    /// How long the sheet waits before following a keyboard that goes down while the field keeps
+    /// the focus (a turn starting).
+    static let keyboardDownWait: TimeInterval = 0.3
+    /// How long a keyboard over the sheet is given before it's put down (`keepSheetClearOfKeyboard`).
+    static let keyboardConfirmWait: TimeInterval = 0.35
+
+    /// Bumped by each keyboard notification (`keyboardWillChange`), each turn's start and the
+    /// keyboard's observers going: a wait or a check begun before it does nothing.
+    private var keyboardFrameGeneration = 0
+
+    /// Something in the overlay has the keyboard focus (the comment field, a reply).
+    /// Looked for in the overlay's own views (a bounded walk: it runs once at a turn's end).
+    private var isEditingInOverlay: Bool { editingViewInOverlay != nil }
+
+    private var editingViewInOverlay: UIView? {
+        var stack: [UIView] = [view]
+        var seen = 0
+        while let next = stack.popLast(), seen < 4000 {
+            seen += 1
+            if next.isFirstResponder { return next }
+            stack.append(contentsOf: next.subviews)
+        }
+        return nil
     }
 
     override func viewDidLayoutSubviews() {
@@ -667,6 +861,9 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         canvasContainer.transform = .identity
         canvasContainer.frame = bounds
         canvas.frame = canvasContainer.bounds
+        // A new size refits the picture now, so the shift below (and the pins) use its new place,
+        // in the same pass (never a jump once the turn has ended).
+        if sizeChanged { canvas.layoutIfNeeded() }
         canvasContainer.transform = CGAffineTransform(translationX: 0, y: -sheetShift)
         sentPinsHost.transform = .identity
         sentPinsHost.frame = bounds
@@ -686,13 +883,25 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         let cutout = usesStatusBarStrip
             ? CutoutGeometry.cutout(model: cutoutModel, bounds: bounds, safeAreaTop: view.safeAreaInsets.top, isPad: isPad)
             : nil
+        // Sideways, × and the filter go in the side margins beside the cutout when there's room.
+        var sideCutoutLength: CGFloat?
+        if !isPad, bounds.width > bounds.height {
+            let upright = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
+            let side = max(view.safeAreaInsets.left, view.safeAreaInsets.right)
+            sideCutoutLength = CutoutGeometry.cutout(model: cutoutModel, bounds: upright, safeAreaTop: side, isPad: false)
+                .map { TopStripGeometry.widestCutout($0, in: upright).width }
+        }
         let strip = TopStripGeometry.layout(bounds: bounds, safeAreaInsets: view.safeAreaInsets, cutout: cutout,
-                                            inStrip: usesStatusBarStrip, hasFilter: pinsMode?.showsNumberedPins == true && mode == .screenshot)
+                                            inStrip: usesStatusBarStrip, hasFilter: pinsMode?.showsNumberedPins == true && mode == .screenshot,
+                                            cornerRadius: isPad ? 0 : borderView.cornerRadii.largest,
+                                            sideCutoutLength: sideCutoutLength)
         topStrip = strip
         cancelButton.frame = strip.close
         #if DEBUG
         layoutDebugIsland(cutout: cutout)
         #endif
+        // The sent pins first: the pins' controls keep clear of them where they are now.
+        layoutSentPins()
         if let pinsMode, mode == .screenshot {
             // In this layout pass: the pins are laid out just below, no new pass needed.
             if sizeChanged { pinsMode.place(inLayoutPass: true) }
@@ -716,7 +925,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
                             width: pillSize.width, height: pillSize.height)
 
         layoutPinHerePrompt(safe: safe)
-        layoutTapTip(safe: safe)
         layoutSentChrome(safe: safe)
         layoutDraftOffer(safe: safe)
         layoutSamples(bounds: bounds, safe: safe)
@@ -727,6 +935,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             updateShift(animated: false)
         }
         layoutPin()
+        keepSentNoticeOffSentPins(safe: safe)
         // "Discard your comment?" stays over everything (a toast or card raised above meanwhile too).
         if let discardPrompt { view.bringSubviewToFront(discardPrompt) }
     }
@@ -745,7 +954,8 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// The most the sheet can be: what is left above the keyboard (below the safe area's top). With
-    /// the keyboard up, a band stays above the sheet: a tap there puts the keyboard away.
+    /// the keyboard up, a band of the screenshot stays above the sheet: a tap there moves the pin,
+    /// and the keyboard stays up (text-only, with no screenshot, a tap outside the sheet puts it away).
     private var sheetRoomAvailable: CGFloat {
         let keyboard = sheetKeyboard
         return view.bounds.height - keyboard - view.safeAreaInsets.top - (keyboard > 0 ? 40 : 8)
@@ -779,7 +989,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         // The sheet's surface reaches on down to the bottom edge, behind the keyboard.
         sheet.reachBelow = max(0, bounds.height - (y + height))
         sheet.reachSideways = max(0, (bounds.width - width) / 2)
-        layoutAdjustTip()
         layoutUpdatesPopover()
     }
 
@@ -871,7 +1080,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         samples?.ownPinMoved(tip: tip)
         pinView.accessibilityValue = PintivStrings.pinValue(position)
         if !magnifier.isHidden { showMagnifier(tip: tip) }
-        layoutAdjustTip()
     }
 
     /// The dashed outline around the element under the pin, with the image (and the sheet's shift).
@@ -912,7 +1120,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         outlineRect = PinElements.frame(atNormalized: position, in: window)
         layoutElementOutline()
-        layoutAdjustTip()
     }
 
     /// The magnifier over `tip`: it follows the image (and the sheet's shift) with the pin.
@@ -961,7 +1168,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
             self.pinsMode?.setControlsAlpha(alpha)
             self.drawing?.setControlsAlpha(alpha)
             self.samples?.setControlsAlpha(alpha)
-            self.tapTip?.alpha = alpha
         }
         if UIAccessibility.isReduceMotionEnabled {
             changes()
@@ -1007,7 +1213,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         endSandboxSamples()
         endDrawing()
         endPinHere()
-        endTourTips()
         endRedrop()
         endAppLive()
         mode = .textOnly
@@ -1077,7 +1282,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         endSandboxSamples()
         endDrawing()
         endPinHere()
-        endTourTips()
         endRedrop()
         endAppLive()
         releaseScreenshot()
@@ -1106,12 +1310,7 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
 
     /// Whether `point` (overlay coordinates) is on × or the filter button, with an 8 pt margin.
     func isOnTopControls(_ point: CGPoint) -> Bool {
-        var frames: [CGRect] = []
-        if !cancelButton.isHidden { frames.append(cancelButton.frame) }
-        if let filter = pinsMode?.filterButton, !filter.isHidden, let parent = filter.superview {
-            frames.append(parent.convert(filter.frame, to: view))
-        }
-        return frames.contains { $0.insetBy(dx: -8, dy: -8).contains(point) }
+        topButtonFrames().contains { $0.insetBy(dx: -8, dy: -8).contains(point) }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -1203,11 +1402,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         if isNew {
             // pinHere: the prompt goes once a pin drops, whichever way (a tap, VoiceOver).
             hidePinHerePrompt()
-            // The tap tip asked for this tap: done (the drag tip shows once the comment box opens).
-            if tapTip != nil {
-                removeTapTip()
-                tour().done(.tap)
-            }
             // The session puts the composer in the sheet first, so the sheet rises with it (a
             // re-drop: the same composer, read from `pendingRedrop` before it's cleared).
             delegate?.overlayDidPlacePin()
@@ -1291,7 +1485,6 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         guard mode == .screenshot, let position = pin.position else { return }
         dragStartPosition = position
         holdsShift = true
-        adjustTipStepDone()
         Haptics.dragStarted()
         showMagnifier(tip: geometry.overlayPoint(forNormalized: position))
     }
@@ -1444,12 +1637,39 @@ final class OverlayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         var unshifted = geometry
         unshifted.sheetShift = 0
-        let tipY = unshifted.overlayPoint(forNormalized: position).y
-        let wanted = CanvasGeometry.sheetShift(forUnshiftedTipY: tipY, viewportHeight: view.bounds.height,
+        let tip = unshifted.overlayPoint(forNormalized: position)
+        let wanted = CanvasGeometry.sheetShift(forUnshiftedTipY: tip.y, viewportHeight: view.bounds.height,
                                                sheetHeight: view.bounds.height - sheetTop,
-                                               margin: Self.pinMargin)
+                                               margin: Self.pinMargin, pinHeight: Self.pinReachAboveTip,
+                                               topLimit: pinTopLimit(tipX: tip.x))
         sheetShift = CanvasGeometry.heldShift(current: sheetShift, wanted: wanted, holding: holdsShift)
         applyShift(animated: animated)
+    }
+
+    /// How far the drawn pin reaches above its tip: its body and the edge around it.
+    static let pinReachAboveTip: CGFloat = PinView.bodyHeight + PinView.edgeWidth
+
+    /// The room kept between the pin's top and what is above it (the screen's top, × or the filter
+    /// button) when the screen moves up for the sheet.
+    static let pinTopGap: CGFloat = 4
+
+    /// The highest the pin's top may go when the screen moves up for the sheet: below the safe
+    /// area's top, and below × and the filter button when the pin is under one of them.
+    @_optimize(size)
+    private func pinTopLimit(tipX: CGFloat) -> CGFloat {
+        PinTopLimit.limit(tipX: tipX, safeTop: view.safeAreaInsets.top, buttons: topButtonFrames(),
+                          halfWidth: PinView.bodyWidth / 2 + PinView.edgeWidth, gap: Self.pinTopGap,
+                          pinHeight: Self.pinReachAboveTip, sheetTop: sheetTop)
+    }
+
+    /// × and the filter button as they show (overlay coordinates).
+    private func topButtonFrames() -> [CGRect] {
+        var frames: [CGRect] = []
+        if !cancelButton.isHidden { frames.append(cancelButton.frame) }
+        if let filter = pinsMode?.filterButton, !filter.isHidden, let parent = filter.superview {
+            frames.append(parent.convert(filter.frame, to: view))
+        }
+        return frames
     }
 
     /// The screenshot, the person's pin and the other pins (in their own layer, outside the
@@ -1626,7 +1846,7 @@ extension OverlayViewController {
     /// until a pin drops: not while the dock is up, the drawing tools are open, a tour tip or
     /// pinHere's prompt has its place, a pin's thread (or App Review's tip) is open, a bubble of pins is spread out,
     /// or after a Send (the toast says a
-    /// tap comments again), nor over the archive toast. While the pin waits to drop again it reads
+    /// tap comments again), nor over the report toast. While the pin waits to drop again it reads
     /// "Your comment is kept. Tap where to pin it.". With pins on it sits under their layer, so a pin is never hidden by it.
     @_optimize(size)
     func updatePillVisibility() {
@@ -1639,7 +1859,7 @@ extension OverlayViewController {
             hintSpent = true
         }
         let hidden = !showsRedropPill && (mode != .screenshot || isSheetUp || discardPrompt != nil || drawing?.isOpen == true
-            || tapTip != nil || sentInPinMode || hintSpent || cardShown || pinsMode?.archiveToast != nil
+            || sentInPinMode || hintSpent || cardShown || pinsMode?.reportToast != nil
             || pinsMode?.askCard != nil || draftOffer != nil || pinsMode?.clusters.isSpread == true
             || !pinHerePrompt.isHidden || pinHereStage == .spreading || samples?.isCardOpen == true || isAppLive)
         setPillHidden(hidden)
@@ -1660,7 +1880,7 @@ extension OverlayViewController {
         }
     }
 
-    /// A pin's thread or the archive toast came or went: the pill makes way for it, and comes back
+    /// A pin's thread or the report toast came or went: the pill makes way for it, and comes back
     /// after.
     func pinsThreadDidChange() {
         updatePillVisibility()
@@ -1739,9 +1959,6 @@ extension OverlayViewController {
 
     /// A sample card opened or closed: the hint pill hides while one is open (as the preview's).
     func sampleCardDidToggle() {
-        // The tour's tap tip sits where the hint does: it hides under an open card too (and comes
-        // back when it closes, still waiting for the first tap).
-        tapTip?.isHidden = samples?.isCardOpen == true
         updatePillVisibility()
     }
 
@@ -1886,7 +2103,6 @@ extension OverlayViewController {
         pendingRedrop = via
         redropKeyboardHeight = keyboardOverlap > 0 ? keyboardOverlap : lastKeyboardOverlap
         anticipatedKeyboard = 0
-        removeAdjustTip()
         composer?.hideUpdatesPopover()
         removeUpdatesPopover()
         let animate = !UIAccessibility.isReduceMotionEnabled
@@ -1967,7 +2183,6 @@ extension OverlayViewController {
     @_optimize(size)
     private func showDiscardPrompt() {
         guard discardPrompt == nil else { return }
-        removeAdjustTip()
         composer?.hideUpdatesPopover()
         removeUpdatesPopover()
         dropKeyboard()
@@ -2010,7 +2225,6 @@ extension OverlayViewController {
     /// feedback", the pins' controls, × and the filter button.
     private func discardComment() {
         let animate = !UIAccessibility.isReduceMotionEnabled
-        removeAdjustTip()
         removeUpdatesPopover()
         dropKeyboard()
         if pin.isPlaced {
@@ -2379,11 +2593,12 @@ extension OverlayViewController {
 
     func observeKeyboard() {
         guard keyboardObservers.isEmpty else { return }
+        // The keyboard layout guide, live from now, for the checks after a turn (`settleAfterTurn`).
+        _ = view.keyboardLayoutGuide
         let center = NotificationCenter.default
-        // The phone turned while the overlay keeps the screenshot's orientation (it doesn't turn,
-        // so no transition tells it): the keyboard's frames during the turn are the turned
-        // interface's, and read here they would put the sheet (and the screen's shift) away for a
-        // moment, twice. They're kept for the turn's end (1.5 s), as during the overlay's own turn.
+        // The system puts the keyboard down as a turn starts, before the overlay hears of the turn:
+        // the phone turning to an orientation the app allows holds the keyboard's frames from then
+        // (`deviceTurned`), so the sheet doesn't go down behind the keyboard first.
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         keyboardObservers.append(center.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil,
                                                     queue: .main) { [weak self] _ in
@@ -2404,6 +2619,7 @@ extension OverlayViewController {
     }
 
     func stopObservingKeyboard() {
+        keyboardFrameGeneration &+= 1
         if !keyboardObservers.isEmpty { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
         keyboardObservers.forEach { NotificationCenter.default.removeObserver($0) }
         keyboardObservers = []
@@ -2415,36 +2631,104 @@ extension OverlayViewController {
     /// The frame is converted into the view's own coordinates; a keyboard that isn't docked at the
     /// view's bottom covers nothing, and the overlap is limited so the field, × and the buttons keep
     /// room above it (`KeyboardOverlap`). During a rotation the frame is only kept, for its end.
-    func keyboardWillChange(to screenFrame: CGRect?, duration: TimeInterval, curve: UInt? = nil) {
+    /// `force`: lays the sheet out again even when the overlap is the same (a turn's end: the view's
+    /// size changed under it).
+    func keyboardWillChange(to screenFrame: CGRect?, duration: TimeInterval, curve: UInt? = nil, force: Bool = false) {
         lastKeyboardScreenFrame = screenFrame.flatMap { $0.isEmpty ? nil : $0 }
+        keyboardFrameGeneration &+= 1
         guard !isRotating, isViewLoaded, let window = view.window else { return }
         var local: CGRect?
+        var inWindow: CGRect?
         if let screenFrame, !screenFrame.isEmpty {
-            let inWindow = window.convert(screenFrame, from: window.screen.coordinateSpace)
-            local = view.convert(inWindow, from: window)
+            let converted = window.convert(screenFrame, from: window.screen.coordinateSpace)
+            inWindow = converted
+            local = view.convert(converted, from: window)
         }
-        if let local, local.intersects(view.bounds), KeyboardOverlap.isSideways(keyboard: local, bounds: view.bounds) {
-            // The phone turned while the overlay keeps the screenshot's orientation: the keyboard
-            // turned with it and would cover the field and its buttons down one side. It goes down
-            // (a tap on the field brings it back), so the field, ×, the pin and the buttons stay
-            // in sight and usable.
-            view.endEditing(true)
+        // The keyboard going down while the field keeps the focus: the system does that as a turn
+        // starts, before the overlay hears of the turn. The sheet waits a moment (a turn holds it
+        // up, onto the turned keyboard) before it goes down.
+        let goingDown = local.map { $0.height < 1 || $0.minY >= view.bounds.maxY - 1 } ?? true
+        if goingDown, !force, keyboardOverlap > 0, isEditingInOverlay {
+            let generation = keyboardFrameGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.keyboardDownWait) { [weak self] in
+                PintivFailSafe.run(.sheet) {
+                    guard let self, !self.isRotating, self.keyboardFrameGeneration == generation else { return }
+                    self.keyboardWillChange(to: self.lastKeyboardScreenFrame, duration: duration, curve: curve, force: true)
+                }
+            }
+            return
         }
+        defer { keepSheetClearOfKeyboard(inWindow, window: window, duration: duration) }
         let overlap = KeyboardOverlap.overlap(keyboard: local, bounds: view.bounds, safeAreaTop: view.safeAreaInsets.top)
         if overlap > 0 {
             lastKeyboardOverlap = overlap
             Self.lastSeenKeyboard = overlap
             Self.lastSeenKeyboardSize = view.bounds.size
+            let size = view.bounds.size
+            Self.keyboardBySize.removeAll { $0.size == size }
+            Self.keyboardBySize.append((size, overlap))
+            if Self.keyboardBySize.count > Self.maxKeyboardSizes { Self.keyboardBySize.removeFirst() }
         }
         // A re-drop laid the dock out on the keyboard it expected: from now on, the real one.
         let anticipated = anticipatedKeyboard
         anticipatedKeyboard = 0
-        guard abs(overlap - keyboardOverlap) > 0.5 || abs(overlap - anticipated) > 0.5 && anticipated > 0 else {
+        guard force || abs(overlap - keyboardOverlap) > 0.5 || abs(overlap - anticipated) > 0.5 && anticipated > 0 else {
             keyboardOverlap = overlap
             return
         }
         keyboardOverlap = overlap
         relayoutAfterKeyboard(duration: duration, curve: curve)
+    }
+
+    /// The one check, after each turn and each keyboard frame: the sheet (its field, × and Send)
+    /// is in sight above the keyboard, the keyboard under it in the same direction (both frames in
+    /// the window's coordinates, `KeyboardOverlap.isSheetClear`). When it isn't, whatever the
+    /// cause (a keyboard turned another way than the overlay, a frame no layout can clear), the
+    /// keyboard goes down and the sheet is laid out again on the bottom edge: never a sheet behind
+    /// a keyboard. A tap on the field brings the keyboard back.
+    @_optimize(size)
+    /// `confirmed`: checked again a moment later. Right after a turn, the keyboard's frame read in
+    /// the window's coordinates can still be half the old orientation's (the simulator gave a turned
+    /// keyboard the upright width): only a keyboard still over the sheet a moment later, with no
+    /// newer frame since, is put down.
+    func keepSheetClearOfKeyboard(_ keyboard: CGRect?, window: UIWindow, duration: TimeInterval, confirmed: Bool = false) {
+        guard isSheetUp, !isRisePending, !sheet.isHidden, !isRotating, let keyboard else { return }
+        let sheetFrame = view.convert(sheet.frame, to: window)
+        guard !KeyboardOverlap.isSheetClear(keyboard: keyboard, sheet: sheetFrame, window: window.bounds) else { return }
+        guard confirmed else {
+            let generation = keyboardFrameGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.keyboardConfirmWait) { [weak self] in
+                PintivFailSafe.run(.sheet) {
+                    guard let self, self.keyboardFrameGeneration == generation, let window = self.view.window,
+                          let frame = self.lastKeyboardScreenFrame else { return }
+                    let again = window.convert(frame, from: window.screen.coordinateSpace)
+                    self.keepSheetClearOfKeyboard(again, window: window, duration: duration, confirmed: true)
+                }
+            }
+            return
+        }
+        // The same keyboard back where it was just put down (the person tapped the field again, an
+        // iPad's undocked keyboard they placed there): it stays, never down and up in a loop.
+        if let cleared = lastClearedKeyboard, abs(cleared.minX - keyboard.minX) < 1, abs(cleared.minY - keyboard.minY) < 1,
+           abs(cleared.width - keyboard.width) < 1, abs(cleared.height - keyboard.height) < 1 {
+            return
+        }
+        // A keyboard docked the same way, only taller than the room the sheet keeps above it
+        // (`KeyboardOverlap.maximum`), stays: put down, it would come back with the next tap on the
+        // field and go again.
+        let local = view.convert(keyboard, from: window)
+        if KeyboardOverlap.isDocked(keyboard: local, bounds: view.bounds),
+           keyboardOverlap >= KeyboardOverlap.maximum(bounds: view.bounds, safeAreaTop: view.safeAreaInsets.top) - 0.5 {
+            return
+        }
+        PintivUILog.debug("the keyboard stood over the sheet: put down, the sheet laid out again (keyboard \(keyboard), sheet \(sheetFrame), window \(window.bounds), rotating \(isRotating))")
+        sheetClearings &+= 1
+        lastClearedKeyboard = keyboard
+        lastKeyboardScreenFrame = nil
+        keyboardOverlap = 0
+        anticipatedKeyboard = 0
+        view.endEditing(true)
+        relayoutAfterKeyboard(duration: duration)
     }
 
     /// The dock, the sent chrome and the screen's shift follow the keyboard (in its animation).
@@ -2458,8 +2742,10 @@ extension OverlayViewController {
             if targeted {
                 self.layoutSheet()
                 self.sheet.layoutIfNeeded()
-                self.layoutSentChrome(safe: self.view.bounds.inset(by: self.view.safeAreaInsets))
+                let safe = self.view.bounds.inset(by: self.view.safeAreaInsets)
+                self.layoutSentChrome(safe: safe)
                 if self.pin.isPlaced { self.updateShift(animated: false) }
+                self.keepSentNoticeOffSentPins(safe: safe)
             } else {
                 self.view.setNeedsLayout()
                 self.view.layoutIfNeeded()
@@ -2716,20 +3002,11 @@ extension OverlayViewController {
         } else {
             UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: fade)
         }
-        guard !byTap else {
-            wantsTapTip = false
-            return
-        }
+        guard !byTap else { return }
         Haptics.pinModeReady()
         guard mode == .screenshot, !pin.isPlaced, !isSheetUp else { return }
         // VoiceOver starts on "Comment on the whole screen", its way in (the prompt follows it).
         let voiceOverStart: UIView? = UIAccessibility.isVoiceOverRunning && !wholeScreenPill.isHidden ? wholeScreenPill : nil
-        if wantsTapTip {
-            // The tap tip takes the prompt's place (pointing at the button, when there is one).
-            wantsTapTip = false
-            showTapTip()
-            return
-        }
         if pinHereAnchor != nil {
             pinHerePrompt.isHidden = false
             view.setNeedsLayout()
@@ -3105,7 +3382,8 @@ extension OverlayViewController {
     /// on every frame) and the controls; the hint hides until the screen freezes again.
     /// `keepsThread`: the open thread stays and follows its pin (pintiv's nudge to fit it).
     @_optimize(size)
-    func enterAppLive(keepsThread: Bool = false) {
+    /// `tracksSentPins`: the sent pins follow their content (a scroll); a turn has none on show.
+    func enterAppLive(keepsThread: Bool = false, tracksSentPins: Bool = true) {
         // A new scroll while the last one's screenshot is being taken: that one is let go (the
         // session uses only the latest), and the screen freezes once this one settles.
         isAwaitingRefreeze = false
@@ -3115,7 +3393,8 @@ extension OverlayViewController {
             _ = pinsMode?.collapseSpread()
         }
         // "Continue your comment?" is about the screenshot as it was: it goes (the draft stays kept).
-        hideDraftOffer()
+        // A turn keeps it: the app is the same screen, turned.
+        if tracksSentPins { hideDraftOffer() }
         if isAppLive {
             // The person's drag still coasting is counted before this scroll takes over.
             countPersonScroll()
@@ -3126,11 +3405,10 @@ extension OverlayViewController {
         }
         isAppLive = true
         endPinHere()
-        removeTapTip()
         hideMagnifier()
         samples?.closeCard()
         // The pins of comments sent here (Undo and Delete still work) follow their content.
-        trackSentPins()
+        if tracksSentPins { trackSentPins() } else { sentTracks = [] }
         frozenImage = canvas.imageView.image ?? frozenImage
         canvas.imageView.image = nil
         view.backgroundColor = .clear
@@ -3255,6 +3533,7 @@ extension OverlayViewController {
         if canvas.imageView.image == nil, let frozenImage { canvas.imageView.image = frozenImage }
         frozenImage = nil
         if mode != .screenshot { sentTracks = [] }
+        canvas.tintView.isHidden = false
         if mode == .screenshot {
             settleSentPins()
             view.backgroundColor = .black
@@ -3390,152 +3669,6 @@ extension OverlayViewController {
         beginAppDrag(on: target, translation: shift)
         endAppDrag(velocity: .zero)
         return true
-    }
-}
-
-// MARK: The tour's tap and drag tips
-
-extension OverlayViewController {
-    /// The tap tip in place of "Tap anywhere to leave feedback" (or of pinHere's prompt, once its spread
-    /// settles), when the tour allows it. Called as pin mode opens.
-    func offerTapTip() {
-        guard mode == .screenshot, !pin.isPlaced, tapTip == nil, tour().shouldShow(.tap) else { return }
-        if pinHereStage == .spreading {
-            wantsTapTip = true
-            return
-        }
-        showTapTip()
-    }
-
-    fileprivate func showTapTip() {
-        guard mode == .screenshot, !pin.isPlaced, !isSheetUp, tapTip == nil else { return }
-        let tip = TourTipView(tip: .tap, message: TourStrings.tap, button: TourStrings.skipTips, theme: theme)
-        tip.onButton = { [weak self] in self?.skipTips(from: .tap) }
-        tapTipAnchor = pinHereAnchor
-        view.insertSubview(tip, belowSubview: sheet)
-        tapTip = tip
-        pill.isHidden = true
-        pinHerePrompt.isHidden = true
-        tip.alpha = areControlsFaded ? 0 : 1
-        tour().markShown(.tap)
-        placeNow()
-        tip.announce()
-    }
-
-    fileprivate func layoutTapTip(safe: CGRect) {
-        guard let tapTip else { return }
-        let bounds = view.bounds
-        let size = tapTip.bubbleSize(maxWidth: TourTipLayout.maxWidth(bounds: bounds, safe: safe))
-        var stripBottom = cancelButton.frame.maxY
-        if let pinsMode { stripBottom = max(stripBottom, pinsMode.filterButton.frame.maxY) }
-        let placement: TourTipLayout.Placement
-        if let anchor = tapTipAnchor {
-            placement = TourTipLayout.pointing(at: anchor, bubbleSize: size, bounds: bounds, safe: safe,
-                                               topLimit: stripBottom)
-        } else {
-            placement = TourTipLayout.centered(on: CGPoint(x: pill.frame.midX, y: pill.frame.midY), bubbleSize: size,
-                                               bounds: bounds, safe: safe, topLimit: stripBottom + 16)
-        }
-        tapTip.pointerDirection = placement.pointer
-        tapTip.frame = placement.frame
-        tapTip.pointerCenterX = placement.pointerX
-    }
-
-    /// The tap tip goes (its tap came, a drag left pin mode, or the overlay closes).
-    fileprivate func removeTapTip() {
-        wantsTapTip = false
-        guard let tip = tapTip else { return }
-        tapTip = nil
-        tapTipAnchor = nil
-        tip.removeFromSuperview()
-        updatePillVisibility()
-    }
-
-    /// The drag tip near the pin when the comment box first opens (after a pin drops), when the tour allows
-    /// it. Typing or dragging the pin closes it.
-    func offerAdjustTip() {
-        guard mode == .screenshot, pin.isPlaced, adjustTip == nil, let composer, tour().shouldShow(.adjust) else { return }
-        let tip = TourTipView(tip: .adjust, message: TourStrings.adjust, button: TourStrings.skipTips, theme: theme)
-        tip.onButton = { [weak self] in self?.skipTips(from: .adjust) }
-        tip.isHidden = true
-        tip.alpha = 0
-        view.insertSubview(tip, belowSubview: sheet)
-        adjustTip = tip
-        composer.$comment.dropFirst().sink { [weak self] text in
-            guard !text.isEmpty else { return }
-            DispatchQueue.main.async { self?.adjustTipStepDone() }
-        }.store(in: &adjustTipObservers)
-        layoutAdjustTip()
-    }
-
-    /// The drag tip beside the pin, its pointer at it, between the top buttons and the sheet (where
-    /// the sheet and the screen's shift end up). No room beside the pin: hidden until there is.
-    @_optimize(size)
-    fileprivate func layoutAdjustTip() {
-        guard let adjustTip else { return }
-        let bounds = view.bounds
-        let safe = bounds.inset(by: view.safeAreaInsets)
-        let size = adjustTip.bubbleSize(maxWidth: TourTipLayout.maxWidth(bounds: bounds, safe: safe))
-        var outline: CGRect?
-        if let shown = elementOutline, !shown.isHidden { outline = shown.frame.offsetBy(dx: 0, dy: -sheetShift) }
-        // Under the top strip (× and the filter button share its row), above the sheet.
-        guard mode == .screenshot, pin.isPlaced, isSheetUp,
-              let placement = TourTipLayout.besidePin(pinView.frame, outline: outline, bubbleSize: size, safe: safe,
-                                                      topLimit: cancelButton.frame.maxY + 8,
-                                                      bottomLimit: sheetTop - TourTipLayout.sheetGap) else {
-            adjustTip.isHidden = true
-            return
-        }
-        // On the same side it moves with the pin (in the keyboard's or the shift's animation);
-        // showing again or changing sides, it's put there at once, never slid over the pin or sheet.
-        let animates = UIView.areAnimationsEnabled
-        if adjustTip.isHidden || adjustTip.pointerDirection != placement.pointer { UIView.setAnimationsEnabled(false) }
-        adjustTip.pointerDirection = placement.pointer
-        adjustTip.frame = placement.frame
-        adjustTip.pointerCenterX = placement.pointerX
-        adjustTip.layoutIfNeeded()
-        UIView.setAnimationsEnabled(animates)
-        adjustTip.isHidden = false
-        // Clear until it's first on the screen; then seen from now, and it fades in once the sheet has risen.
-        guard adjustTip.alpha == 0 else { return }
-        tour().markShown(.adjust)
-        UIView.animate(withDuration: 0.2, delay: KeyboardOverlap.riseDuration,
-                       options: [.allowUserInteraction, .overrideInheritedDuration, .overrideInheritedCurve]) {
-            adjustTip.alpha = 1
-        }
-        adjustTip.announce()
-    }
-
-    /// The person did what the drag tip asks (typed, or dragged the pin): it closes, done if it showed.
-    func adjustTipStepDone() {
-        guard let tip = adjustTip else { return }
-        let shown = tip.alpha > 0
-        removeAdjustTip()
-        if shown { tour().done(.adjust) }
-    }
-
-    fileprivate func removeAdjustTip() {
-        adjustTipObservers = []
-        guard let tip = adjustTip else { return }
-        adjustTip = nil
-        tip.removeFromSuperview()
-    }
-
-    /// "Skip tips": the remaining tips end for good.
-    func skipTips(from tip: TourTip) {
-        switch tip {
-        case .tap: removeTapTip()
-        case .adjust: removeAdjustTip()
-        default: break
-        }
-        tour().skip(from: tip)
-        UIAccessibility.post(notification: .layoutChanged, argument: nil)
-    }
-
-    /// Every tip goes at once, silently (text-only, or the overlay closes).
-    func endTourTips() {
-        removeTapTip()
-        removeAdjustTip()
     }
 }
 
@@ -3783,6 +3916,27 @@ extension OverlayViewController {
         pinsMode?.keepMarkerClear(of: notes)
     }
 
+    /// The person's own pins just sent, as they show (overlay coordinates).
+    func shownSentPinFrames() -> [CGRect] {
+        sentPins.filter { !$0.isHidden && $0.superview != nil }.map { $0.convert($0.bounds, to: view) }
+    }
+
+    /// "Sent. Tap anywhere for another." slides sideways off a pin just sent under it (where there is
+    /// room beside it, as with the phone sideways), never onto "Comment on the whole screen".
+    @_optimize(size)
+    fileprivate func keepSentNoticeOffSentPins(safe: CGRect) {
+        guard let toast = undoToast, !toast.isHidden, let parent = toast.superview else { return }
+        let sent = shownSentPinFrames()
+        guard !sent.isEmpty else { return }
+        var avoid = sent
+        if !wholeScreenPill.isHidden { avoid.append(wholeScreenPill.frame) }
+        let band = CGRect(x: safe.minX + 8, y: view.bounds.minY, width: max(0, safe.width - 16), height: view.bounds.height)
+        let frame = parent.convert(toast.frame, to: view)
+        guard let placed = PinsWin.place([frame], avoiding: avoid, within: band, axis: .horizontal).first,
+              placed != frame else { return }
+        toast.frame = parent.convert(placed, from: view)
+    }
+
     fileprivate func layoutSentPins() {
         let hidden = mode != .screenshot || canvasContainer.isHidden
         // A reload that brought the server's copy of a sent pin: that one shows, not both.
@@ -3853,7 +4007,7 @@ extension OverlayViewController {
         return true
     }
 
-    /// A sent pin deleted (or archived): it goes from the screen.
+    /// A sent pin deleted: it goes from the screen.
     func removeSentPin(_ record: SentPin) {
         guard let index = sentPins.firstIndex(where: { $0.record === record }) else { return }
         let view = sentPins.remove(at: index)
@@ -3939,6 +4093,11 @@ extension OverlayViewController {
         if let stepper = pinsMode?.stepper, !stepper.isHidden, stepper.superview != nil, !stepper.frame.isEmpty {
             bottom = min(bottom, stepper.convert(stepper.bounds, to: view).minY - 8)
         }
+        // Above "Reported. You won’t see it again." while it shows, so its Undo stays in sight and
+        // a tap on it never lands on Continue (the toast keeps its place above the stepper).
+        if let toast = pinsMode?.reportToast, !toast.isHidden, toast.superview != nil, !toast.frame.isEmpty {
+            bottom = min(bottom, toast.convert(toast.bounds, to: view).minY - 8)
+        }
         card.frame = CGRect(x: (view.bounds.width - width) / 2, y: bottom - size.height, width: width,
                             height: size.height)
         view.bringSubviewToFront(card)
@@ -3958,7 +4117,6 @@ extension OverlayViewController {
         guard mode == .screenshot else { return }
         hideDraftOffer()
         hidePinHerePrompt()
-        removeTapTip()
         if let position { _ = pin.place(at: position) }
         refreshElementOutline()
         showComposer(model)
@@ -3983,7 +4141,6 @@ extension OverlayViewController {
               presentedViewController == nil else { return }
         AnswersEvents.wholeScreenStarted(from: isVoiceOverRunning() ? .voiceover : .pill)
         hidePinHerePrompt()
-        removeTapTip()
         hideMagnifier()
         if pin.isPlaced {
             pin.remove()
@@ -4043,15 +4200,18 @@ extension OverlayViewController {
         guard !wholeScreenPill.isHidden else { return }
         let size = wholeScreenPill.sizeThatFits(CGSize(width: max(0, safe.width - 32), height: .greatestFiniteMagnitude))
         // Not the Sent notice: the pill keeps its place when the notice goes (the notice makes way).
-        var chrome: [UIView] = ([pinsMode?.archiveToast, pinsMode?.askCard] as [UIView?]).compactMap { $0 }
+        var chrome: [UIView] = ([pinsMode?.reportToast, pinsMode?.askCard] as [UIView?]).compactMap { $0 }
         if let pinsMode { chrome += [pinsMode.stepper, pinsMode.markerBelow] }
         // The sandbox samples' label keeps its place (laid out just before): the pill goes above it.
         if let samples, !samples.layer.isHidden { chrome.append(samples.label) }
         let frames = chrome.filter { !$0.isHidden && $0.superview != nil }.map { $0.convert($0.bounds, to: view) }
         var frame = WholeScreenLayout.pillFrame(size: size, bounds: bounds, safe: safe, chrome: frames)
-        if let pinsMode {
+        // The person's own pins just sent count as pins too: the pill never sits on one.
+        let sent = shownSentPinFrames()
+        if pinsMode != nil || !sent.isEmpty {
             let band = CGRect(x: safe.minX + 8, y: bounds.minY, width: max(0, safe.width - 16), height: bounds.height)
-            frame = PinsWin.place([frame], avoiding: pinsMode.obstacleRects, within: band, axis: .horizontal).first ?? frame
+            frame = PinsWin.place([frame], avoiding: (pinsMode?.obstacleRects ?? []) + sent, within: band,
+                                  axis: .horizontal).first ?? frame
         }
         wholeScreenPill.frame = frame
         // The Sent notice goes above the pill when they'd meet (8 pt apart).

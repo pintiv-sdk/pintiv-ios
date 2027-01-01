@@ -78,6 +78,9 @@ package enum UsageEventSpec {
     ]
 
     private static let count = Prop(.count, required: true)
+    /// What a report is on, as the spec's `on` (the feedback, or an app user's reply).
+    private static let reportTarget = Prop(.oneOf(["feedback", "reply"]), required: true)
+    private static let reportOn = ["on": reportTarget]
     private static let step = Prop(.oneOf(steps), required: true)
     private static let tip = Prop(.oneOf(tourTips), required: true)
 
@@ -196,6 +199,26 @@ package enum UsageEventSpec {
         "reporterAskHideOpened": [:],
         "reporterAskHideUsed": [:],
         "replyNotSentOpenTapped": [:],
+        // Reporting someone else's feedback and hiding a person, and My feedback's Hidden people: the
+        // web SDK's events, with its properties (what was reported and why, how many are hidden;
+        // never the comment, a name or an ID). Then iOS's own: the ⋯ with Report and Hide, and the
+        // empty My feedback's button.
+        "reportStarted": reportOn,
+        "feedbackReported": ["on": reportTarget,
+                             "reason": Prop(.oneOf(["spam", "abusive", "private_information", "something_else"]),
+                                            required: true)],
+        "reportUndone": reportOn,
+        "reportFailed": reportOn,
+        "hidePersonStarted": [:],
+        "personHidden": [:],
+        "personHideFailed": [:],
+        "hiddenPeopleShown": ["count": count],
+        "hiddenPeopleOpened": ["count": count],
+        "personShownAgain": [:],
+        "personShowAgainFailed": [:],
+        "reportHideMenuShown": [:],
+        "myFeedbackLeaveFeedbackShown": [:],
+        "myFeedbackLeaveFeedbackTapped": [:],
         "screenshotPromptShown": [:],
         "screenshotPromptAccepted": [:],
         "screenshotPromptDismissed": [:],
@@ -236,6 +259,12 @@ package enum UsageEventSpec {
         // `sdk_feedback_archived` and `sdk_feedback_restored`, apart from the server's own counts.
         "feedbackArchived": ["from": Prop(.oneOf(["menu"]), required: true)],
         "feedbackRestored": ["from": Prop(.oneOf(["toast", "my_feedback"]), required: true)],
+        // Marking your own feedback as resolved, its Undo, reopening it, and a failure of any of them.
+        // `scope`: for everyone (its status moved) or for the person only.
+        "ownResolveMarked": ["scope": Prop(.oneOf(["everyone", "you"]), required: true)],
+        "ownResolveUndone": ["scope": Prop(.oneOf(["everyone", "you"]), required: true)],
+        "ownResolveReopened": ["scope": Prop(.oneOf(["everyone", "you"]), required: true)],
+        "ownResolveFailed": ["action": Prop(.oneOf(["mark", "undo", "reopen"]), required: true)],
         // The spec takes any one emoji as `emoji` (and the five keys, which iOS sends for those);
         // `on` is what was reacted to and `from` where it was picked (the web and iOS send both: iOS
         // `long_press`, `frequent`, `search` and `picker`).

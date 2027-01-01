@@ -82,11 +82,10 @@ final class PinThreadModel: ObservableObject {
 
     /// The ⋯ menu's actions on the person's own feedback.
     enum OwnAction: Equatable {
-        case archive
         case delete
     }
 
-    /// Archive or Delete: nothing, the request in flight, or the last one failed (its line shows
+    /// Delete: nothing, the request in flight, or the last one failed (its line shows
     /// under the comment; the thread stays).
     enum OwnActionState: Equatable {
         case idle
@@ -123,15 +122,18 @@ final class PinThreadModel: ObservableObject {
     /// The owner's image picker: called with how many more images fit and a completion that takes
     /// the picked images (already shrunk JPEGs). Nil: no attach button.
     var onPickImages: ((Int, @escaping ([Data]) -> Void) -> Void)?
-    /// The host's handling of the person's own feedback once the server took it: archived (for
-    /// them only) or deleted (for everyone). The ⋯ menu offers Archive and Delete, and the
-    /// person's own replies Delete, only when the host sets both (pin mode does). Called even
-    /// after the popover closed (the pin still goes); never after `cancel()`.
-    var onArchived: ((PinSummary) -> Void)?
+    /// The host's handling of the person's own feedback once the server deleted it (for
+    /// everyone). The ⋯ menu offers Edit and Delete, and the person's own replies Delete, only
+    /// when the host sets it (pin mode does). Called even after the popover closed (the pin still
+    /// goes); never after `cancel()`.
     var onDeleted: ((PinSummary) -> Void)?
-    /// The project's My feedback is on: only then does ⋯ offer Archive (My feedback › Archived is
-    /// where it comes back from). The host sets it.
-    var archiveAllowed = false
+    /// The server has the report and hide routes (the host asked it): only then does ⋯ on
+    /// someone else's feedback offer Report and Hide. Without them it offers Close, as before.
+    var moderationAllowed = false
+    /// The host's sheets for someone else's feedback: Report's reasons, and Hide's confirmation
+    /// (with the name the menu showed). Both set: ⋯ can offer them.
+    var onRequestReport: ((PinSummary) -> Void)?
+    var onRequestHide: ((PinSummary, String?) -> Void)?
     /// A load is on its way.
     var isLoading: Bool { loadTask != nil }
     /// A just-sent pin's thread: its own words until it lands, every call waiting for its ID.
@@ -171,7 +173,7 @@ final class PinThreadModel: ObservableObject {
     @Published private(set) var replyImages: [AttachedImage] = []
     /// The last reply went in without its images (the organization's storage is full).
     @Published private(set) var imagesRefused = false
-    /// Archive or Delete on the comment.
+    /// Delete on the comment.
     @Published private(set) var ownActionState: OwnActionState = .idle
     /// The person's own reply whose delete is in flight (one at a time).
     @Published private(set) var deletingReplyId: String?
@@ -558,15 +560,49 @@ final class PinThreadModel: ObservableObject {
     /// The comment is the person's own (the thread says so once in; until then, the pin).
     var isMine: Bool { author == .you }
 
-    /// The host handles Archive and Delete (pin mode).
-    var hostManagesOwnFeedback: Bool { onArchived != nil && onDeleted != nil }
+    /// The upvote box's state as drawn: never upvoted on the person's own feedback, even when an
+    /// older version recorded an upvote there (its count stays the server's).
+    var shownUpvoted: Bool { isMine ? false : upvoted }
 
-    /// The ⋯ menu offers the person's own actions (Edit, Archive, Delete): their own feedback, in
+    /// The host handles Delete (pin mode).
+    var hostManagesOwnFeedback: Bool { onDeleted != nil }
+
+    /// The ⋯ menu offers the person's own actions (Edit, Delete): their own feedback, in
     /// a host that handles them. Never on anyone else's.
     var showsOwnActions: Bool { isMine && hostManagesOwnFeedback && client != nil }
 
-    /// ⋯ offers Archive: with My feedback on (`archiveAllowed`) only.
-    var canArchive: Bool { showsOwnActions && archiveAllowed }
+    /// ⋯ on someone else's feedback offers Report and Hide: never on the person's own or the
+    /// team's, never on a pin not on the server yet, and only when the server has those routes
+    /// and the host shows their sheets.
+    var showsModeration: Bool {
+        !isMine && author != .team && moderationAllowed && client != nil && !isCancelled && !isClosed
+            && onRequestReport != nil && onRequestHide != nil && sent == nil && !InstantPins.isLocal(pin.id)
+    }
+
+    /// The author's name for "Hide Sam": a name only when the server gives one (a signed-in or
+    /// identified person); nil otherwise ("this person").
+    var hideName: String? {
+        guard let byline, byline.kind == .identified else { return nil }
+        return byline.name
+    }
+
+    /// Someone else's ⋯ opened: counted when it offers Report and Hide.
+    func othersMenuOpened() {
+        guard showsModeration else { return }
+        ModerationEvents.emit(.menuShown)
+    }
+
+    /// ⋯ › Report: the host's reasons sheet.
+    func requestReport() {
+        guard showsModeration else { return }
+        onRequestReport?(pin)
+    }
+
+    /// ⋯ › Hide: the host's confirmation.
+    func requestHide() {
+        guard showsModeration else { return }
+        onRequestHide?(pin, hideName)
+    }
 
     /// ⋯ offers Edit: the thread is in, no editor open, and the team hasn't acted (no team reply,
     /// and no `409 edit_closed` yet: a status the team set shows only through that refusal).
@@ -578,16 +614,17 @@ final class PinThreadModel: ObservableObject {
     /// The editor shows in place of the comment (the reactions, replies and reply field hide).
     var isEditing: Bool { editState != .idle }
 
-    /// The ⋯ card's rows for `menu`: on the feedback Edit (while it can be edited), Archive (with
-    /// My feedback on), then Delete; on a reply, Delete alone.
+    /// The ⋯ card's rows for `menu`: on the feedback Edit (while it can be edited), then Delete; on
+    /// a reply, Delete alone; on someone else's feedback Report and Hide, or Close on a server
+    /// without them.
     func menuItems(for menu: OwnMenu) -> [OwnMenuCard.Item] {
         switch menu {
         case .feedback:
-            return (canEdit ? [.edit] : []) + (canArchive ? [.archive] : []) + [.delete]
+            return (canEdit ? [.edit] : []) + [.delete]
         case .reply:
             return [.delete]
         case .others:
-            return [.close]
+            return showsModeration ? [.report, .hidePerson(hideName)] : [.close]
         }
     }
 
@@ -612,7 +649,7 @@ final class PinThreadModel: ObservableObject {
         }
     }
 
-    /// Archive or Delete can start now (nothing else of the kind in flight, the thread open).
+    /// Delete can start now (nothing else of the kind in flight, the thread open).
     var canStartOwnAction: Bool {
         showsOwnActions && !isCancelled && !isClosed && !isOwnActionWorking
     }
@@ -622,10 +659,9 @@ final class PinThreadModel: ObservableObject {
         return false
     }
 
-    /// The failure line under the comment, if the last Archive or Delete failed.
+    /// The failure line under the comment, if the last Delete failed.
     var ownActionFailure: String? {
         switch ownActionState {
-        case .failed(.archive): return OwnFeedbackStrings.archiveFailed
         case .failed(.delete): return OwnFeedbackStrings.deleteFailed
         default: return nil
         }
@@ -650,7 +686,7 @@ final class PinThreadModel: ObservableObject {
         pendingDelete = target
     }
 
-    /// Whether `target`'s Delete (and, for the feedback, Archive) can start now. A reply's goes by
+    /// Whether `target`'s Delete can start now. A reply's goes by
     /// the reply alone: the person's own reply on anyone's feedback.
     func canStart(_ target: DeleteTarget) -> Bool {
         switch target {
@@ -676,14 +712,6 @@ final class PinThreadModel: ObservableObject {
         case .feedback: deleteFeedback()
         case .reply(let id): deleteReply(id: id)
         }
-    }
-
-    /// ⋯ › Archive: hidden for the person only (`POST /v1/sdk/me/feedback/{id}/archive`, `from`
-    /// `menu`). On success the host closes the thread and takes the pin off; on failure the
-    /// thread stays with "Couldn't archive. Try again." Nothing is saved for later.
-    func archive() {
-        guard canArchive else { return }
-        startOwnAction(.archive)
     }
 
     /// ⋯ › Edit: the comment becomes the field, holding its text (the view puts the cursor at the
@@ -737,7 +765,6 @@ final class PinThreadModel: ObservableObject {
     @_optimize(size)
     private func startOwnAction(_ action: OwnAction) {
         guard canStartOwnAction, let client else { return }
-        if action == .archive, waitsForLanding({ [weak self] in self?.startOwnAction(.archive) }) { return }
         ownActionState = .working(action)
         // A just-sent pin not on the server yet: Undo during the hold, else withdrawn (the host's).
         if action == .delete, let sent, let deleteSent = onDeleteSent {
@@ -751,11 +778,7 @@ final class PinThreadModel: ObservableObject {
         // Holds the model until the request ends (see `toggleUpvote`): a result that comes after
         // the popover closed still takes the pin off (a delete's failure after feedback closed is said).
         ownActionTask = Task {
-            let result: Result<Void, APIFailure>
-            switch action {
-            case .archive: result = await client.setArchived(feedbackId: id, archived: true, from: .menu)
-            case .delete: result = await client.deleteFeedback(feedbackId: id)
-            }
+            let result = await client.deleteFeedback(feedbackId: id)
             if let started {
                 self.unsentSendEnded(started, failure: result.failureValue, notice: .delete) {
                     $0.feedbackDeleteFailed = result.failureValue.map { ThreadUnsent.isTold($0) && $0 != .editClosed } ?? false
@@ -880,8 +903,6 @@ final class PinThreadModel: ObservableObject {
         upvoteTask?.cancel()
         reactionTasks.values.forEach { $0.cancel() }
         replyReactionTasks.values.forEach { $0.cancel() }
-        // An archive is only hidden for the person: dropped as before.
-        if case .working(.archive) = ownActionState { ownActionTask?.cancel() }
         loadTask = nil
         upvoteTask = nil
         reactionTasks = [:]
@@ -891,6 +912,8 @@ final class PinThreadModel: ObservableObject {
     /// The upvote box, the only way to the upvote: flips at once, and goes back if the server
     /// says no. One at a time: a tap while one is in flight is ignored.
     func toggleUpvote(from source: UpvoteSource = .box) {
+        // The person's own feedback: the box only shows the count, so nothing happens.
+        guard !isMine else { return }
         personActed()
         guard !isCancelled, !isClosed, !isTogglingUpvote, let client else { return }
         if waitsForLanding({ [weak self] in self?.toggleUpvote(from: source) }) { return }
@@ -1274,22 +1297,14 @@ final class PinThreadModel: ObservableObject {
         switch result {
         case .success:
             ownActionState = .idle
-            switch action {
-            case .archive:
-                CommentEvents.archived(from: .menu)
-                PintivAccessibility.announce(OwnFeedbackStrings.archivedAnnouncement)
-                onArchived?(pin)
-            case .delete:
-                // A just-sent pin's Delete during Undo's seconds is Undo (`commentUndone`, counted by the host).
-                if sent?.deleteCountsAsDeleted ?? true { CommentEvents.deleted() }
-                if sent?.state != .deleted { sent?.markDeleted() }
-                PintivAccessibility.announce(OwnFeedbackStrings.deletedAnnouncement)
-                onDeleted?(pin)
-            }
+            // A just-sent pin's Delete during Undo's seconds is Undo (`commentUndone`, counted by the host).
+            if sent?.deleteCountsAsDeleted ?? true { CommentEvents.deleted() }
+            if sent?.state != .deleted { sent?.markDeleted() }
+            PintivAccessibility.announce(OwnFeedbackStrings.deletedAnnouncement)
+            onDeleted?(pin)
         case .failure:
             ownActionState = .failed(action)
-            PintivAccessibility.announce(action == .archive ? OwnFeedbackStrings.archiveFailed
-                                         : OwnFeedbackStrings.deleteFailed)
+            PintivAccessibility.announce(OwnFeedbackStrings.deleteFailed)
             PinsViewLog.debug("own feedback action failed")
         }
     }
@@ -1533,7 +1548,8 @@ struct PinThreadView: View {
             GeometryReader { proxy in
                 let button = proxy[anchor]
                 let items = model.menuItems(for: menu)
-                let size = menuSize.height > 0 ? menuSize : OwnMenuCard.size(rows: items.count)
+                let size = menuSize.height > 0 ? menuSize
+                    : OwnMenuCard.size(rows: items.count, plain: items.contains { $0.isPlain })
                 let below = button.maxY - 6
                 let top = below + size.height <= proxy.size.height - 4 ? below : max(4, button.minY + 6 - size.height)
                 let left = min(max(4, button.maxX - 6 - size.width), max(4, proxy.size.width - 4 - size.width))
@@ -1615,11 +1631,12 @@ struct PinThreadView: View {
     private func pick(_ item: OwnMenuCard.Item, in menu: OwnMenu) {
         switch (item, menu) {
         case (.edit, .feedback): model.startEdit()
-        case (.archive, .feedback): model.archive()
         case (.delete, .feedback): model.requestDelete(.feedback)
         case (.delete, .reply(let id)): model.requestDelete(.reply(id))
         case (.close, _): onClose?()
-        case (.edit, _), (.archive, _), (.delete, .others): break
+        case (.report, .others): model.requestReport()
+        case (.hidePerson, .others): model.requestHide()
+        case (.edit, _), (.delete, .others), (.report, _), (.hidePerson, _): break
         }
     }
 
@@ -1713,8 +1730,8 @@ struct PinThreadView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if !model.isEditing {
-                    ThreadUpvoteBox(count: model.upvotes, upvoted: model.upvoted, isBusy: model.isTogglingUpvote,
-                                    theme: theme) { model.toggleUpvote(from: .box) }
+                    ThreadUpvoteBox(count: model.upvotes, upvoted: model.shownUpvoted, isBusy: model.isTogglingUpvote,
+                                    isInteractive: !model.isMine, theme: theme) { model.toggleUpvote(from: .box) }
                 }
             }
             switch model.loadState {
@@ -1801,7 +1818,7 @@ struct PinThreadView: View {
             Spacer(minLength: 0)
             if let onClose {
                 if model.showsOwnActions {
-                    // Edit (until the team acts), Archive (with My feedback on), then Delete (red),
+                    // Edit (until the team acts), then Delete (red),
                     // in pintiv's own card. Opening it never puts the keyboard up.
                     Button {
                         holdReplyFocus()
@@ -1814,11 +1831,12 @@ struct PinThreadView: View {
                     .accessibilityLabel(PinsStrings.moreActions)
                     .accessibilityIdentifier("pintiv.thread.more")
                 } else {
-                    // Someone else's feedback: Close, in the same card (the system menu handed the
-                    // keyboard to the reply field as it closed).
+                    // Someone else's feedback: Report and Hide (Close on a server without them), in
+                    // the same card (the system menu handed the keyboard to the reply field as it closed).
                     Button {
                         holdReplyFocus()
                         openMenu = openMenu == .others ? nil : .others
+                        if openMenu == .others { PintivFailSafe.run(.pins) { model.othersMenuOpened() } }
                     } label: {
                         PinIcon(systemName: "ellipsis", theme: theme)
                     }
@@ -2254,46 +2272,59 @@ enum UpvoteBoxColors {
 /// The upvote: an up chevron over the count in a 44 × 48 box at the right of the feedback.
 /// Not upvoted it is gray on the surface; yours takes the accent (`UpvoteBoxColors`), readable
 /// in every state and theme. A tap while one is in flight shows it dimmed and does nothing (the
-/// model ignores it).
+/// model ignores it). On the person's own feedback (`isInteractive` false) it is the same box,
+/// never upvoted, and not a button: no press effect, and VoiceOver reads "4 upvotes" as text.
 private struct ThreadUpvoteBox: View {
     let count: Int
     let upvoted: Bool
     let isBusy: Bool
+    var isInteractive = true
     let theme: PintivTheme
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let colors = UpvoteBoxColors.colors(theme: theme, upvoted: upvoted, style: colorScheme == .dark ? .dark : .light)
-        Button(action: action) {
-            VStack(spacing: 2) {
-                UpChevron()
-                    .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                    .frame(width: 10, height: 5)
-                    .padding(.horizontal, 1)
-                    .padding(.vertical, 1)
-                    .foregroundColor(Color(colors.chevron))
-                Text("\(max(0, count))")
-                    .monospacedDigit()
-                    .pinsFont(13, .semibold, .footnote)
-                    .foregroundColor(Color(colors.count))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(minWidth: 44, minHeight: 48)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(colors.fill)))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(colors.border), lineWidth: 1.5))
-            .opacity(isBusy ? 0.8 : 1)
-            .contentShape(Rectangle())
+        if isInteractive {
+            Button(action: action) { face(upvoted: upvoted, dimmed: isBusy) }
+                .buttonStyle(PressableStyle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(PinsStrings.upvoteBoxLabel(count: count, upvoted: upvoted))
+                .accessibilityAddTraits(upvoted ? [.isButton, .isSelected] : [.isButton])
+                .accessibilityIdentifier("pintiv.thread.upvote")
+                .threadLayoutProbe("pintiv.thread.upvote")
+        } else {
+            face(upvoted: false, dimmed: false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(MyFeedbackStrings.upvotes(max(0, count)))
+                .accessibilityAddTraits(.isStaticText)
+                .accessibilityIdentifier("pintiv.thread.upvote")
+                .threadLayoutProbe("pintiv.thread.upvote")
         }
-        .buttonStyle(PressableStyle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(PinsStrings.upvoteBoxLabel(count: count, upvoted: upvoted))
-        .accessibilityAddTraits(upvoted ? [.isButton, .isSelected] : [.isButton])
-        .accessibilityIdentifier("pintiv.thread.upvote")
-        .threadLayoutProbe("pintiv.thread.upvote")
+    }
+
+    private func face(upvoted: Bool, dimmed: Bool) -> some View {
+        let colors = UpvoteBoxColors.colors(theme: theme, upvoted: upvoted, style: colorScheme == .dark ? .dark : .light)
+        return VStack(spacing: 2) {
+            UpChevron()
+                .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                .frame(width: 10, height: 5)
+                .padding(.horizontal, 1)
+                .padding(.vertical, 1)
+                .foregroundColor(Color(colors.chevron))
+            Text("\(max(0, count))")
+                .monospacedDigit()
+                .pinsFont(13, .semibold, .footnote)
+                .foregroundColor(Color(colors.count))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(minWidth: 44, minHeight: 48)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(colors.fill)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color(colors.border), lineWidth: 1.5))
+        .opacity(dimmed ? 0.8 : 1)
+        .contentShape(Rectangle())
     }
 }
 
@@ -2664,12 +2695,12 @@ private struct ReplyDeleteAction: ViewModifier {
     }
 }
 
-/// Which ⋯ menu is open: the person's own feedback's (Edit, Archive, Delete: its rows are
+/// Which ⋯ menu is open: the person's own feedback's (Edit, Delete: its rows are
 /// `PinThreadModel.menuItems(for:)`) or one of their replies' (Delete).
 enum OwnMenu: Hashable {
     case feedback
     case reply(String)
-    /// Someone else's feedback: Close alone.
+    /// Someone else's feedback: Report and Hide (Close alone on a server without them).
     case others
 
     /// What its Delete deletes (`others` has none: its card never offers Delete).
@@ -2704,30 +2735,43 @@ struct OwnMenuAnchorKey: PreferenceKey {
 }
 
 /// The ⋯ menu: a white card with each action's label on the left and its icon on the
-/// right, Edit, Archive, then Delete in red, a hairline between them.
+/// right, Edit then Delete in red, a hairline between them. On someone else's feedback, Report and
+/// Hide: the labels alone, a little larger (`isPlain`).
 struct OwnMenuCard: View {
     enum Item: Equatable {
         case edit
-        case archive
         case delete
-        /// Someone else's feedback's ⋯: closes the thread, as × does.
+        /// Someone else's feedback's ⋯ on a server without reports: closes the thread, as × does.
         case close
+        /// Someone else's feedback: Report, then Hide (with the author's name when known).
+        case report
+        case hidePerson(String?)
 
         var title: String {
             switch self {
             case .edit: return OwnFeedbackStrings.edit
-            case .archive: return OwnFeedbackStrings.archive
             case .delete: return OwnFeedbackStrings.delete
             case .close: return PinsStrings.close
+            case .report: return ModerationStrings.report
+            case .hidePerson(let name): return ModerationStrings.hideMenu(name)
             }
         }
 
         var systemImage: String {
             switch self {
             case .edit: return "pencil"
-            case .archive: return "archivebox"
             case .delete: return "trash"
             case .close: return "xmark"
+            case .report: return "flag"
+            case .hidePerson: return "eye.slash"
+            }
+        }
+
+        /// Report and Hide: drawn without icons, as designed.
+        var isPlain: Bool {
+            switch self {
+            case .report, .hidePerson: return true
+            default: return false
             }
         }
     }
@@ -2742,13 +2786,23 @@ struct OwnMenuCard: View {
     static let width: CGFloat = 220
     static let rowHeight: CGFloat = 44
     static let cornerRadius: CGFloat = 12
+    /// Report and Hide's card: 190 wide, 52 pt rows, 14 pt corners.
+    static let plainWidth: CGFloat = 190
+    static let plainRowHeight: CGFloat = 52
+    static let plainCornerRadius: CGFloat = 14
+
+    private var isPlain: Bool { items.contains { $0.isPlain } }
 
     /// The card's size for `rows` rows (at the default text size).
-    static func size(rows: Int) -> CGSize {
-        CGSize(width: width, height: CGFloat(max(1, rows)) * rowHeight + CGFloat(max(0, rows - 1)) * (1 / UIScreen.main.scale))
+    static func size(rows: Int, plain: Bool = false) -> CGSize {
+        CGSize(width: plain ? plainWidth : width,
+               height: CGFloat(max(1, rows)) * (plain ? plainRowHeight : rowHeight)
+                + CGFloat(max(0, rows - 1)) * (1 / UIScreen.main.scale))
     }
 
     var body: some View {
+        let plain = isPlain
+        let corner = plain ? Self.plainCornerRadius : Self.cornerRadius
         VStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                 if index > 0 {
@@ -2760,15 +2814,20 @@ struct OwnMenuCard: View {
                 Button { onPick(item) } label: {
                     HStack(spacing: 12) {
                         Text(item.title)
-                            .pinsFont(16, .regular, .callout)
+                            .pinsFont(16, plain ? .medium : .regular, .callout)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
-                        Image(systemName: item.systemImage)
-                            .pinsFont(16, .regular, .callout)
-                            .accessibilityHidden(true)
+                        if !item.isPlain {
+                            Image(systemName: item.systemImage)
+                                .pinsFont(16, .regular, .callout)
+                                .accessibilityHidden(true)
+                        }
                     }
                     .foregroundColor(item == .delete ? Color(UIColor.systemRed) : Color(theme.onSurface))
-                    .padding(.horizontal, 16)
-                    .frame(minWidth: Self.width, maxWidth: .infinity, minHeight: Self.rowHeight)
+                    .padding(.horizontal, plain ? 18 : 16)
+                    .padding(.vertical, plain ? 8 : 0)
+                    .frame(minWidth: plain ? Self.plainWidth : Self.width, maxWidth: .infinity,
+                           minHeight: plain ? Self.plainRowHeight : Self.rowHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressableStyle())
@@ -2776,10 +2835,11 @@ struct OwnMenuCard: View {
                 .accessibilityIdentifier(identifier(item))
             }
         }
-        .background(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous).fill(Color(theme.surface)))
-        .overlay(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+        .background(RoundedRectangle(cornerRadius: corner, style: .continuous).fill(Color(theme.surface)))
+        .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous)
             .stroke(Color(theme.outlineVariant), lineWidth: 1 / UIScreen.main.scale))
-        .shadow(color: Color(red: 8 / 255, green: 10 / 255, blue: 43 / 255).opacity(0.18), radius: 16, x: 0, y: 6)
+        .shadow(color: Color(red: 8 / 255, green: 10 / 255, blue: 43 / 255).opacity(0.18),
+                radius: plain ? 14 : 16, x: 0, y: plain ? 10 : 6)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityIdentifier("pintiv.thread.menu")
@@ -2788,14 +2848,15 @@ struct OwnMenuCard: View {
     func identifier(_ item: Item) -> String {
         switch item {
         case .edit: return "pintiv.thread.edit"
-        case .archive: return "pintiv.thread.archive"
         case .delete: return isReply ? "pintiv.thread.reply.delete" : "pintiv.thread.delete"
         case .close: return "pintiv.thread.menuClose"
+        case .report: return "pintiv.thread.report"
+        case .hidePerson: return "pintiv.thread.hidePerson"
         }
     }
 }
 
-/// "Couldn't archive. Try again." (or delete) under the comment or the reply.
+/// "Couldn't delete. Try again." under the comment or the reply.
 private struct FailureLine: View {
     let text: String
     let theme: PintivTheme

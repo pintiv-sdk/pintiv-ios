@@ -19,14 +19,14 @@ module to import is **FeedbackUI**.
 ### In Xcode
 
 1. **File › Add Package Dependencies…**, and enter `https://github.com/pintiv-sdk/pintiv-ios`.
-2. Pick the dependency rule **Up to Next Minor Version** from `0.9.0` (see "Versions" below).
+2. Pick the dependency rule **Up to Next Minor Version** from `0.10.0` (see "Versions" below).
 3. Add the **Pintiv** library to your app target.
 
 ### In a Package.swift
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.9.0")),
+    .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.10.0")),
 ],
 targets: [
     .target(
@@ -40,8 +40,8 @@ The app target's deployment target must be iOS 15.1 or later.
 
 ### Versions
 
-Releases are tagged with [Semantic Versioning](https://semver.org) (`0.9.0`, `0.9.1`, …). Before
-1.0.0 a minor release (`0.9.0`) may change the public API, so depend on **Up to Next Minor
+Releases are tagged with [Semantic Versioning](https://semver.org) (`0.10.0`, `0.10.1`, …). Before
+1.0.0 a minor release (`0.10.0`) may change the public API, so depend on **Up to Next Minor
 Version** (`.upToNextMinor(from:)`): you get patch releases, which never remove or change existing
 API (new `PintivEvent` cases can come in any release, so give a `switch` a `default`). From
 1.0.0, use **Up to Next Major Version**. Each release's changes are in [CHANGELOG.md](CHANGELOG.md).
@@ -257,8 +257,8 @@ In the comment sheet, "Remove" under the screenshot's thumbnail sends text only 
 and any drawing). Dragging the sheet's handle down lowers it to a bar, so the whole screenshot shows
 and the pin can be moved; Continue, a tap on the bar or a drag up brings it back as it was. × with
 a comment typed closes at once and keeps the comment for 24 hours: the next time pin mode opens,
-"Continue your comment?" offers it back (Continue, or "Go back to the screen where you wrote it to continue" on
-another screen) or Discards it. While the comment is open, the dropped pin can be dragged to a nearby
+"Continue your comment?" offers it back on any screen (Continue brings it back on its own screenshot, and it
+is sent with the screen and pin it was written on) or Discards it. While the comment is open, the dropped pin can be dragged to a nearby
 element (VoiceOver: "Move pin"), with a dashed outline around the element under it.
 
 **Scroll in pin mode.** While no pin waits for its comment, a drag scrolls the app under pin mode (lists,
@@ -476,10 +476,13 @@ Point the tip at your own Send feedback button or row, and it spotlights it:
 ```swift
 Pintiv.tour.anchor(sendFeedbackRow)   // UIKit: held weakly; nil clears it
 SendFeedbackRow().pintivTourAnchor()  // SwiftUI (cornerRadius: optional, 12 pt by default)
-Pintiv.tour.resetPinModeTips()        // shows nothing now: the first-time tips were retired (Dec 26, 2026)
+Pintiv.tour.resetPinModeTips()        // deprecated, does nothing: the first-time tips were retired (Dec 26, 2026)
 ```
 
-Without an anchor, the tip shows the project's words at the bottom of the screen instead. To have
+Without an anchor, the tip shows the project's words at the bottom of the screen instead. With
+neither an anchor nor the project's words, and pintiv's floating button on show
+(`Pintiv.showsFloatingButton`), it sits just above the button: "Something to change? Tap here and
+point at it." Whichever kind shows, it shows once. To have
 them, from the second visit and until that tip has shown, the SDK fetches the project's settings
 in the background a few seconds after the app becomes active: at most once a launch, and once a
 day after a fetch that worked. Set the anchor at launch (or have its view on screen by then) and
@@ -926,8 +929,10 @@ that uses this SDK directly sends none of it.
   opens (which marks its new replies seen), the text of a reply they send (and its images, up to
   3), their upvotes and reactions (any one emoji; when it was picked from the quick reactions or
   from the picker's Frequently used, search or full list, which of those),
-  and, on their own feedback, the new text when they Edit it, Archive (and Restore) and Delete,
-  and Delete on their own replies. The images on their own comments and replies load from pintiv's API host, as My feedback's thumbnails do.
+  and, on their own feedback, the new text when they Edit it and Delete,
+  and Delete on their own replies; on someone else's, a report with its reason (and its Undo) and
+  Hide (that item's ID: the server hides its author for the person), and from My feedback the
+  hidden people list and Show again. The images on their own comments and replies load from pintiv's API host, as My feedback's thumbnails do.
 - **Similar feedback**, with that feature on, while the person types: the comment typed so far
   (once it is 3 words or more, after a short pause; up to 5,000 characters) and the screen
   name, to find similar feedback on that screen. It is sent before the person taps Send, and even
@@ -1083,8 +1088,9 @@ in the next batch), and no counts at all are sent while `isEnabled` is false.
   for Open on the notice that a reply wasn't sent. Never the image, where the boxes are, the comment,
   what was typed, the report or the version.
 - **Which steps:** the events `onEventWithProperties` gives the app (feedback opened, pin placed, comment sheet
-  shown, Send tapped, sent, cancelled, feedback saved offline, a tour tip shown, feedback edited,
-  archived, restored or deleted, a web view covered whole, Sample feedback shown or opened and its
+  shown, Send tapped, sent, cancelled, feedback saved offline, a tour tip shown, feedback edited
+  or deleted, Report and Hide shown, used or failed (with the reason picked; never the comment or who), Hidden
+  people and Show again, a web view covered whole, Sample feedback shown or opened and its
   reply shown, and in tester builds App Review's screen saved or skipped, a review pin's thread
   opened and the open-a-screen tip shown or dismissed, a kept comment offered, continued or
   discarded, the comment sheet closed, "Discard your comment?" shown and answered, the pin nudged, Upvote instead and its Undo, the reply dot shown and a new reply

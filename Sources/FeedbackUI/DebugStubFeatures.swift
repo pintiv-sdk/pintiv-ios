@@ -18,6 +18,8 @@ final class StubFeatures: @unchecked Sendable {
     private let currentVersion: String
     /// What the person archived (shared with the pins stub, which leaves those pins out).
     let archive: StubArchive
+    /// `myFeedbackEmpty=1`: nothing sent yet (both lists empty), for My feedback's empty state.
+    var myFeedbackEmpty = false
 
     init(similarFails: Bool, myFeedbackOff: Bool, myFeedbackExtras: Bool = false, archive: StubArchive = StubArchive(),
          currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0") {
@@ -106,6 +108,7 @@ final class StubFeatures: @unchecked Sendable {
             return Self.ok(["items": items])
         case (.get, "/v1/sdk/me/feedback"):
             if myFeedbackOff { return StubPins.featureOff }
+            if myFeedbackEmpty { return Self.ok(["items": [Any]()]) }
             if request.query.contains(where: { $0.name == "archived" && $0.value == "true" }) {
                 return Self.ok(["items": archive.archivedItemsJSON()])
             }

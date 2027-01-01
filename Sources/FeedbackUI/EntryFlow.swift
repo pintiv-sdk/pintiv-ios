@@ -129,12 +129,10 @@ protocol EntryPresenting: AnyObject {
     func showPin(position: PickScreenPosition, showsHint: Bool, entrance: PickScreenEntrance, theme: PintivTheme,
                  onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
                  onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool
-    /// `showPin` with what shows beside the pin (`hint`: the hint in either wording, the
-    /// after-send tip, or nothing). `onTourTipDone`: the after-send tip's "Got it" was tapped.
+    /// `showPin` with what shows beside the pin (`hint`: the hint in either wording, or nothing).
     func showPin(position: PickScreenPosition, hint: PickScreenHintKind, entrance: PickScreenEntrance,
                  theme: PintivTheme, onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
-                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void,
-                 onTourTipDone: @escaping @MainActor () -> Void) -> Bool
+                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool
     /// The chooser option's pin icon at `index`, in the screen's coordinate space (where the pin's
     /// flight starts); nil when it isn't on screen.
     func chooserOptionIconFrame(_ index: Int) -> CGRect?
@@ -163,8 +161,7 @@ extension EntryPresenting {
     /// Presenters without the hint's kinds (the tests' fakes) show the hint for the two wordings.
     func showPin(position: PickScreenPosition, hint: PickScreenHintKind, entrance: PickScreenEntrance,
                  theme: PintivTheme, onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
-                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void,
-                 onTourTipDone: @escaping @MainActor () -> Void) -> Bool {
+                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool {
         showPin(position: position, showsHint: hint == .navigate, entrance: entrance, theme: theme,
                 onTap: onTap, onCancel: onCancel, onMoved: onMoved)
     }
@@ -237,8 +234,6 @@ final class EntryCoordinator {
     private(set) var lastPinEntrance: PickScreenEntrance?
     /// What showed beside the last pin. For tests.
     private(set) var lastPinHint: PickScreenHintKind?
-    /// The tour (the after-send tip beside the pin after the first send).
-    var tour: @MainActor () -> TourCoordinator = { TourCoordinator.shared }
     /// Bumped on every show and teardown, so a late callback from an old chooser or pin is dropped.
     private var generation = 0
 
@@ -422,6 +417,7 @@ final class EntryCoordinator {
             return nil
         }
         let model = MyFeedbackModel(setup: setup, client: features, pins: services?.pins)
+        model.onLeaveFeedback = { [weak self] in self?.opensFeedbackAfterMyFeedback = true }
         model.onFeatureOff = {
             MyFeedbackSessionState.shared.recordFeatureOff(projectKey: projectKey, apiHost: apiHost, level: level)
         }
@@ -486,9 +482,17 @@ final class EntryCoordinator {
         return true
     }
 
+    /// My feedback's "Leave feedback" was tapped: feedback opens once its sheet is gone.
+    private var opensFeedbackAfterMyFeedback = false
+
     private func myFeedbackFinished(session: Int) {
         guard session == generation, state == .myFeedback else { return }
+        let opensFeedback = opensFeedbackAfterMyFeedback
+        opensFeedbackAfterMyFeedback = false
         finish()
+        // On the next turn, once the flow is idle: feedback for the screen on show, never the
+        // chooser again (the chooser is how My feedback was reached).
+        if opensFeedback { DispatchQueue.main.async { [weak self] in self?.startCapture() } }
     }
 
     /// A fetched config changed what shows (`LiveConfig`): the waiting pin takes its Branding now,
@@ -513,8 +517,7 @@ final class EntryCoordinator {
         stopWaitingForActive()
         generation += 1
         let session = generation
-        let tour = tour()
-        let hint = pickScreen.hintKind(afterSendTip: tour.shouldShow(.afterSend))
+        let hint = pickScreen.hintKind
         let showsHint = hint == .navigate
         lastPinEntrance = entrance
         lastPinHint = hint
@@ -522,14 +525,9 @@ final class EntryCoordinator {
                                        theme: brandedTheme(),
                                        onTap: { [weak self] in self?.pinTapped(session: session) },
                                        onCancel: { [weak self] in self?.pinCancelled(session: session) },
-                                       onMoved: { [weak self] in self?.pinMoved($0, session: session) },
-                                       onTourTipDone: { [weak self] in
-                                           guard let self, session == self.generation else { return }
-                                           self.tour().done(.afterSend)
-                                       }) ?? false
+                                       onMoved: { [weak self] in self?.pinMoved($0, session: session) }) ?? false
         guard shown else { return false }
         if emitsShown { PickScreenEvents.emit(.shown(flowEntry)) }
-        if hint == .afterSend { tour.markShown(.afterSend) }
         if showsHint {
             if defersHintShown {
                 emitHintShownWhenActive(session: session)
@@ -645,7 +643,6 @@ final class EntryCoordinator {
         flowEntry = .open
         lastPinEntrance = nil
         lastPinHint = nil
-        tour = { TourCoordinator.shared }
         servicesProvider = { FeedbackSession.shared.servicesProvider() }
         featureGate = { FeatureGate.isOn($0, $1) }
     }

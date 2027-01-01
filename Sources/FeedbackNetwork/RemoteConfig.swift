@@ -756,12 +756,11 @@ package enum PintivNetLog {
     }
 }
 
-/// The config's `tour` (`SdkTour` in the API's contract): which of the SDK's intro tour
-/// tips may show. Read leniently: a missing or malformed field takes its default.
+/// The config's `tour` (`SdkTour` in the API's contract): whether the SDK's where-to-find tip
+/// may show, and its words. Read leniently: a missing or malformed field takes its default. The
+/// contract's older `tips` field (the retired first-time tips) is never read.
 package struct TourConfig: Sendable, Equatable {
-    /// The tips on where to tap, adjusting before sending, and after the first send. True when absent.
-    package var tips: Bool
-    /// The tips on where to find feedback in the app. True when absent.
+    /// The tip on where to find feedback in the app. True when absent.
     package var whereToFind: Bool
     /// The tip's words for where the app's Send feedback is ("Settings › Help"): nil when absent,
     /// empty or blank. At most `maxTextLength` characters are kept.
@@ -771,8 +770,7 @@ package struct TourConfig: Sendable, Equatable {
     /// The longest `whereToFindText` kept (Unicode characters).
     package static let maxTextLength = 120
 
-    package init(tips: Bool = true, whereToFind: Bool = true, whereToFindText: String? = nil) {
-        self.tips = tips
+    package init(whereToFind: Bool = true, whereToFindText: String? = nil) {
         self.whereToFind = whereToFind
         self.whereToFindText = TourConfig.cleanText(whereToFindText)
     }
@@ -780,8 +778,7 @@ package struct TourConfig: Sendable, Equatable {
     /// `tour`: each key on its own; anything that isn't an object is the default.
     package static func parse(_ value: Any?) -> TourConfig {
         guard let object = value as? [String: Any] else { return .default }
-        return TourConfig(tips: PinsJSON.bool(object["tips"]) ?? true,
-                          whereToFind: PinsJSON.bool(object["whereToFind"]) ?? true,
+        return TourConfig(whereToFind: PinsJSON.bool(object["whereToFind"]) ?? true,
                           whereToFindText: object["whereToFindText"] as? String)
     }
 

@@ -33,16 +33,12 @@ enum PickScreenHintKind: Equatable, Sendable {
     case none
     /// "1. Navigate to the screen you want" / "2. Then tap this icon to drop feedback".
     case navigate
-    /// The tour's after-send tip, once, after the first send: "Sent! You're still giving
-    /// feedback…" with "Got it".
-    case afterSend
 
     /// The bubble's text (nil: none shows).
     var text: String? {
         switch self {
         case .none: return nil
         case .navigate: return PintivStrings.pickScreenHint
-        case .afterSend: return TourStrings.afterSend
         }
     }
 }
@@ -53,16 +49,9 @@ enum PickScreenHintKind: Equatable, Sendable {
 struct PickScreenState: Equatable {
     /// Feedback sent while the state was open.
     private(set) var sent = 0
-    /// The last feedback session opened from the pin was sent (the after-send tip may show
-    /// beside the pin).
-    private(set) var justSent = false
 
-    /// The hint for the pin's next showing: the hint until the first send; after a send, the
-    /// after-send tip when the tour allows it, else nothing.
-    func hintKind(afterSendTip: Bool) -> PickScreenHintKind {
-        if showsHint { return .navigate }
-        return justSent && afterSendTip ? .afterSend : .none
-    }
+    /// The hint for the pin's next showing: the hint until the first send, then nothing.
+    var hintKind: PickScreenHintKind { showsHint ? .navigate : .none }
 
     /// Whether the hint shows beside the pin.
     var showsHint: Bool { sent == 0 }
@@ -71,7 +60,6 @@ struct PickScreenState: Equatable {
     /// state stays open either way.
     mutating func feedbackClosed(sent wasSent: Bool) {
         if wasSent { sent += 1 }
-        justSent = wasSent
     }
 }
 

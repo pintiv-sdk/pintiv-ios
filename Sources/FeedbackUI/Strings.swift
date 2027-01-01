@@ -161,7 +161,7 @@ enum PintivStrings {
     static let filters = "Filters"
     static let filtersHint = "Opens the filters for the pins."
     static let pinThreadHint = "Opens its thread."
-    static let markerHint = "Opens the first one’s thread."
+    static let markerHint = "Goes to the next one and opens its thread."
     static let stepperLabel = "Pins"
     static let stepperHint = "Swipe up or down to step through the pins."
     static let previousPin = "Previous pin"

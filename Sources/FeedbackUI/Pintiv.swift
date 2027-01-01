@@ -819,11 +819,12 @@ public enum Pintiv {
         }
     }
 
-    /// The intro tour, built in: tips in pintiv's dark bubble that show once per
-    /// install, each counted (`tourTipShown`, `tourTipDone`, `tourSkipped`), never its text.
-    /// `Pintiv.tour.anchor(_:)` gives the app's own Send feedback row for the first tip;
-    /// `Pintiv.tour.resetPinModeTips()` shows the pin mode tips again the next time pin mode opens. The project's `tour` setting turns
-    /// them off. `reset()` starts the tour over.
+    /// The intro tour, built in: one tip in pintiv's dark bubble, where to find feedback, from the
+    /// third visit and once per install, counted (`tourTipShown`, `tourTipDone`), never its text.
+    /// `Pintiv.tour.anchor(_:)` gives the app's own Send feedback row for it; without one it uses
+    /// the project's words, or sits above pintiv's floating button while that shows. The project's
+    /// `tour` setting turns it off. `reset()` starts the tour over. `Pintiv.tour.resetPinModeTips()`
+    /// and `Pintiv.tour.show()` are deprecated and do nothing.
     public static var tour: PintivTour { PintivTour() }
 
     /// For pintiv's own wrappers, never for apps: a stable ID for a view that has no
@@ -1052,6 +1053,9 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case pinOpened
     /// ‹ or › stepped to another pin.
     case pinsStepped
+    /// An edge marker ("↑ 2 above", "↓ 1 below") was tapped: it went to the next pin out of
+    /// sight that way (a `pinOpened` follows once its thread opens). No properties.
+    case edgeMarkerClicked
     /// A pin was upvoted (property: `from`: `box`, the thread's upvote box, the only way to the
     /// upvote; 👍 in its reactions is an ordinary reaction, `reactionAdded`).
     case pinUpvoted
@@ -1115,9 +1119,10 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     case pinModeScrolled
     /// An intro tour tip showed (property: `tip`).
     case tourTipShown
-    /// An intro tour tip was done: its button ("Got it"), or the step it asks for (property: `tip`).
+    /// An intro tour tip was done: "Got it", or a tap on what it points at (property: `tip`).
     case tourTipDone
-    /// "Skip tips" ended the pin mode tips (property: `tip`, the one it was on).
+    /// Retired: never sent by this SDK now. "Skip tips" ended the first-time pin mode tips, which
+    /// were removed; kept so apps that switch over the events still build.
     case tourSkipped
     /// Send found no connection: the report (its screenshot already masked) was saved on the
     /// device, to send itself when the connection is back.
@@ -1147,13 +1152,10 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// The author deleted their own feedback or reply (the thread's ⋯ › Delete), once the server
     /// took it.
     case commentDeleted
-    /// The person archived their own feedback (the thread's ⋯ › Archive), once the server took
-    /// it: hidden for them only (property: `from`: `menu`). Also in pintiv's usage counts
-    /// (`sdk_feedback_archived`, with `from` only).
+    /// No longer sent: Archive left the person's own feedback (Delete covers it). Kept so code that
+    /// names it still builds; the web SDK still sends it.
     case feedbackArchived
-    /// The person put their archived feedback back, once the server took it (property: `from`:
-    /// `toast`, the "Archived" toast's Undo, or `my_feedback`, Restore in My feedback ›
-    /// Archived). Also in pintiv's usage counts (`sdk_feedback_restored`, with `from` only).
+    /// No longer sent, as `feedbackArchived`.
     case feedbackRestored
     /// A reaction was added in a pin's thread, once the server took it (properties: `emoji` and
     /// `target`: `feedback`, `reply` or `team_reply`). 👍 is an ordinary reaction, on the feedback
@@ -1261,6 +1263,38 @@ public enum PintivEvent: String, Sendable, CaseIterable {
     /// Open on the notice that a reply wasn't sent after its thread closed: the thread (or My
     /// feedback, for several or for a pin not on this screen) opened with the words kept.
     case replyNotSentOpenTapped
+    /// ⋯ on someone else's feedback opened with Report and Hide.
+    case reportHideMenuShown
+    /// Report was picked in that ⋯: its reasons ("What's wrong with it?") showed (property:
+    /// `target`: `feedback`; in pintiv's usage counts as `on`). The web SDK's event too.
+    case reportStarted
+    /// Someone else's comment was reported, once the server took it (it's gone for the person)
+    /// (properties: `target`: `feedback`, and `reason`: `spam`, `abusive`,
+    /// `private_information` or `something_else`). Never the comment or who wrote it.
+    case feedbackReported
+    /// A report, or its Undo, didn't go (property: `target`: `feedback`).
+    case reportFailed
+    /// Undo on "Reported. You won't see it again." brought the comment back (property: `target`:
+    /// `feedback`).
+    case reportUndone
+    /// Hide was picked in that ⋯: "Hide everything from …?" showed.
+    case hidePersonStarted
+    /// A person was hidden, once the server took it. Never who.
+    case personHidden
+    /// Hiding a person didn't go.
+    case personHideFailed
+    /// My feedback's "Hidden people" row showed (property: `count`, the people hidden).
+    case hiddenPeopleShown
+    /// The Hidden people list opened from My feedback (property: `count`).
+    case hiddenPeopleOpened
+    /// Show again brought a hidden person back, once the server took it.
+    case personShownAgain
+    /// Show again didn't go (the person stays in the list).
+    case personShowAgainFailed
+    /// My feedback's empty state showed its "Leave feedback" button.
+    case myFeedbackLeaveFeedbackShown
+    /// "Leave feedback" was tapped there (feedback opens).
+    case myFeedbackLeaveFeedbackTapped
 
     init?(_ event: NetworkEvent) {
         switch event {
@@ -1306,8 +1340,8 @@ public struct PintivEventProperties: Sendable, Equatable {
     public let entry: String?
     /// `opened`: whether the app lets pintiv play haptics (`configure`'s `haptics`).
     public let haptics: Bool?
-    /// `tourTipShown`, `tourTipDone` and `tourSkipped`: the tip (`where_to_find`,
-    /// `where_to_find_text`, `tap`, `adjust` or `after_send`).
+    /// `tourTipShown` and `tourTipDone`: the tip (`where_to_find`, the app's own Send feedback row
+    /// or pintiv's floating button, or `where_to_find_text`, the project's words).
     public let tip: String?
     /// `savedReportSent`: the seconds the report waited on the device before it was sent.
     public let waitSeconds: Int?

@@ -109,12 +109,23 @@ struct CanvasGeometry: Equatable {
     /// at least `margin` points above a sheet `sheetHeight` points tall. Between 0 and
     /// `sheetHeight + margin`: never more than the sheet covers (so the image's bottom edge can
     /// still sit just above the sheet).
+    ///
+    /// With `pinHeight` (how far the pin reaches above its tip) and `topLimit` (the highest its top
+    /// may go: the screen's top, or the bottom of × or the filter button above it), the whole pin
+    /// stays in view: where the room above the sheet is short (a phone turned sideways with the
+    /// keyboard up), the margin gives way first, down to the pin's top on `topLimit`. With less room
+    /// than the pin's height, its top stays on `topLimit` and the sheet's edge covers its tip: the
+    /// most of the pin that can show, never cut by the screen's edge.
     static func sheetShift(forUnshiftedTipY tipY: CGFloat, viewportHeight: CGFloat, sheetHeight: CGFloat,
-                           margin: CGFloat) -> CGFloat {
+                           margin: CGFloat, pinHeight: CGFloat = 0, topLimit: CGFloat? = nil) -> CGFloat {
         guard tipY.isFinite, viewportHeight.isFinite, sheetHeight.isFinite, margin.isFinite,
               sheetHeight > 0 else { return 0 }
         let visibleBottom = viewportHeight - sheetHeight - margin
-        return min(sheetHeight + max(0, margin), max(0, tipY - visibleBottom))
+        let wanted = min(sheetHeight + max(0, margin), max(0, tipY - visibleBottom))
+        guard let topLimit, topLimit.isFinite, pinHeight.isFinite else { return wanted }
+        // The most the canvas may move before the pin's top passes `topLimit`.
+        let mostKeepingTop = tipY - max(0, pinHeight) - topLimit
+        return max(0, min(wanted, mostKeepingTop))
     }
 
     /// Rounded to four decimals.
@@ -126,6 +137,34 @@ struct CanvasGeometry: Equatable {
     static func clamp01(_ value: CGFloat) -> CGFloat {
         guard value.isFinite else { return 0 }
         return min(1, max(0, value))
+    }
+}
+
+/// The highest the pin's top may go when the screen moves up for the sheet. Pure maths.
+enum PinTopLimit {
+    /// `gap` below the safe area's top (`safeTop`), and `gap` below each of `buttons` (× and the
+    /// filter button) that the pin, `halfWidth` either side of `tipX`, would pass under.
+    /// When the pin, `pinHeight` tall, can't fit between those buttons and the sheet's top
+    /// (`sheetTop`), it goes to the safe area's top instead if more of it shows there (beside the
+    /// button, or above the sheet), as the sheet and the buttons cover it.
+    @_optimize(size)
+    static func limit(tipX: CGFloat, safeTop: CGFloat, buttons: [CGRect], halfWidth: CGFloat, gap: CGFloat,
+                      pinHeight: CGFloat = 0, sheetTop: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
+        let top = (safeTop.isFinite ? max(0, safeTop) : 0) + gap
+        guard tipX.isFinite, halfWidth.isFinite else { return top }
+        let over = buttons.filter {
+            $0.minX.isFinite && $0.maxX.isFinite && $0.minY.isFinite && $0.maxY.isFinite && !$0.isEmpty
+                && tipX + halfWidth > $0.minX && tipX - halfWidth < $0.maxX
+        }
+        let below = over.reduce(top) { max($0, $1.maxY + gap) }
+        guard below > top, pinHeight.isFinite, pinHeight > 0, sheetTop.isFinite else { return below }
+        // How much of the pin shows with its top at `y`: less what the sheet and the buttons cover.
+        func shown(_ y: CGFloat) -> CGFloat {
+            var covered = max(0, min(pinHeight, y + pinHeight - sheetTop))
+            for button in over { covered += max(0, min(y + pinHeight, button.maxY) - max(y, button.minY)) }
+            return pinHeight - min(pinHeight, covered)
+        }
+        return shown(top) > shown(below) ? top : below
     }
 }
 

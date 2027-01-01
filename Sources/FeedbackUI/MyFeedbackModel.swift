@@ -22,15 +22,18 @@ final class MyFeedbackModel: ObservableObject {
     @Published private(set) var isFeatureOff = false
     /// The thread open in the sheet, if any.
     @Published private(set) var thread: PinThreadModel?
-    /// What the person archived (`GET /v1/sdk/me/feedback?archived=true`), newest archived first,
-    /// at most `MyFeedbackItem.maxItems`: the list's "Archived (n) ›" row and its screen.
-    @Published private(set) var archivedItems: [MyFeedbackItem] = []
-    @Published private(set) var archivedLoadState: LoadState = .idle
-    /// My feedback › Archived is on show.
-    @Published private(set) var showsArchived = false
-    /// The archived items whose Restore is in flight, and those whose last Restore failed.
-    @Published private(set) var restoring: Set<String> = []
-    @Published private(set) var restoreFailed: Set<String> = []
+    /// The people the person hid (`GET /v1/sdk/hidden-people`), the most recent first: the list's
+    /// "Hidden people" link (with any) and its screen. Empty on a server without them.
+    @Published private(set) var hiddenPeople: [HiddenPerson] = []
+    /// My feedback › Hidden people is on show.
+    @Published private(set) var showsHiddenPeople = false
+    /// The hidden people whose Show again is in flight, and those whose last one failed.
+    @Published private(set) var showingAgain: Set<String> = []
+    @Published private(set) var showAgainFailed: Set<String> = []
+    /// The empty list's "Leave feedback": the flow notes it (feedback opens once My feedback is
+    /// gone); `closeSheet` (the sheet's) then closes My feedback as × does.
+    var onLeaveFeedback: (() -> Void)?
+    var closeSheet: (() -> Void)?
 
     let setup: FeaturesSetup
     /// The running app's version, for "Update the app to get it".
@@ -42,8 +45,11 @@ final class MyFeedbackModel: ObservableObject {
     /// The thread's routes (`GET .../thread`, the upvote and "Add to this…"), as pin mode has them.
     private let pins: PinsClient?
     private var loadTask: Task<Void, Never>?
-    private var archivedTask: Task<Void, Never>?
-    private var restoreTasks: [String: Task<Void, Never>] = [:]
+    private var hiddenTask: Task<Void, Never>?
+    private var showAgainTasks: [String: Task<Void, Never>] = [:]
+    /// Counted once per sheet: the link and the empty state's button showed.
+    private var linkShownCounted = false
+    private var leaveShownCounted = false
     /// The items marked seen already (at most `MyFeedbackItem.maxItems`: one per item).
     private var seenSent: Set<String> = []
     private(set) var isClosed = false
@@ -85,11 +91,10 @@ final class MyFeedbackModel: ObservableObject {
         MyFeedbackThumbnails.shared.clear()
         items = []
         loadState = .idle
-        archivedItems = []
-        archivedLoadState = .idle
-        showsArchived = false
-        restoring = []
-        restoreFailed = []
+        hiddenPeople = []
+        showsHiddenPeople = false
+        showingAgain = []
+        showAgainFailed = []
         return true
     }
 
@@ -121,30 +126,74 @@ final class MyFeedbackModel: ObservableObject {
         load()
     }
 
-    /// Fetches the list (also "Try again"). One fetch at a time.
+    /// Fetches the list (also "Try again"). One fetch at a time. With the list in already (back
+    /// from Hidden people after Show again, say), it stays on show and is refreshed behind: no
+    /// spinner in its place.
     func load() {
         guard !dropIfProjectChanged(), !isClosed, !isFeatureOff, loadTask == nil else { return }
         guard let client else {
             loadState = .failed
             return
         }
-        loadState = .loading
+        if loadState != .loaded { loadState = .loading }
         loadTask = Task { [weak self] in
-            let result = await client.myFeedback()
+            // What the person archived on an earlier version shows in the list again: the server
+            // leaves it out of the plain list, so both are asked and put together.
+            async let listed = client.myFeedback()
+            async let archived = client.myArchivedFeedback()
+            let result = Self.merged(await listed, archived: await archived)
             guard !Task.isCancelled else { return }
             self?.applyList(result)
         }
-        loadArchived()
+        loadHiddenPeople()
     }
 
-    /// Fetches the archived list (with the list, and again after a restore). One fetch at a time.
-    func loadArchived() {
-        guard !dropIfProjectChanged(), !isClosed, !isFeatureOff, archivedTask == nil, let client else { return }
-        archivedLoadState = .loading
-        archivedTask = Task { [weak self] in
-            let result = await client.myArchivedFeedback()
+    /// The list with what was archived put back: newest first by `createdAt` (an item without one
+    /// keeps its place after the dated ones), each item once, at most `MyFeedbackItem.maxItems`.
+    /// The archived list failing (or a server without it) leaves the list as it is; the list
+    /// failing is the answer.
+    @_optimize(size)
+    nonisolated static func merged(_ list: Result<[MyFeedbackItem], APIFailure>,
+                                   archived: Result<[MyFeedbackItem], APIFailure>) -> Result<[MyFeedbackItem], APIFailure> {
+        guard case .success(let items) = list else { return list }
+        guard case .success(let extra) = archived, !extra.isEmpty else { return list }
+        var all = items
+        for var item in extra where !all.contains(where: { $0.id == item.id }) {
+            item.archivedAt = nil
+            item.listUntil = nil
+            all.append(item)
+        }
+        // A stable insertion by date, written out: the lists are short, and the standard library's
+        // sort would add its own copy of the sort for this type to the SDK.
+        var sorted: [MyFeedbackItem] = []
+        sorted.reserveCapacity(all.count)
+        for item in all {
+            var index = sorted.count
+            while index > 0, comesFirst(item, sorted[index - 1]) { index -= 1 }
+            sorted.insert(item, at: index)
+        }
+        return .success(Array(sorted.prefix(MyFeedbackItem.maxItems)))
+    }
+
+    /// Newest first by `createdAt`; an item without one after the dated ones.
+    @_optimize(size)
+    private nonisolated static func comesFirst(_ item: MyFeedbackItem, _ other: MyFeedbackItem) -> Bool {
+        switch (item.createdAt, other.createdAt) {
+        case let (left?, right?): return left > right
+        case (.some, nil): return true
+        case (nil, _): return false
+        }
+    }
+
+    /// Fetches the hidden people (with the list, and again after Show again fails). Quiet: a
+    /// failure or a server without them leaves the link out.
+    @_optimize(size)
+    func loadHiddenPeople() {
+        guard !dropIfProjectChanged(), !isClosed, !isFeatureOff, hiddenTask == nil, let pins else { return }
+        hiddenTask = Task { [weak self] in
+            let result = await pins.hiddenPeople()
             guard !Task.isCancelled else { return }
-            self?.applyArchived(result)
+            self?.applyHiddenPeople(result)
         }
     }
 
@@ -154,57 +203,76 @@ final class MyFeedbackModel: ObservableObject {
         isClosed = true
         loadTask?.cancel()
         loadTask = nil
-        archivedTask?.cancel()
-        archivedTask = nil
-        restoreTasks.values.forEach { $0.cancel() }
-        restoreTasks = [:]
+        hiddenTask?.cancel()
+        hiddenTask = nil
+        showAgainTasks.values.forEach { $0.cancel() }
+        showAgainTasks = [:]
         thread?.cancel()
         thread = nil
         // Feedback closed: only words the server hasn't confirmed stay (a send in flight or failed).
         if !FeedbackSession.shared.isOpen { ThreadUnsent.shared.feedbackClosed() }
     }
 
-    // MARK: Archived
+    // MARK: Hidden people
 
-    /// "Archived (n) ›": shown last in the list when there are any.
-    var archivedCount: Int { archivedItems.count }
+    /// My feedback's link shows: the person hides someone.
+    var showsHiddenPeopleLink: Bool { !hiddenPeople.isEmpty }
 
-    /// How many days archived feedback stays on the person's list (`listUntil` less `archivedAt`,
-    /// the app's plan's period), from the newest item that has both; nil when none has.
-    var archivedKeptDays: Int? {
-        for item in archivedItems {
-            guard let archivedAt = item.archivedAt, let until = item.listUntil else { continue }
-            let days = PintivNumber.int(until.timeIntervalSince(archivedAt) / 86_400, rounding: .toNearestOrAwayFromZero)
-            if days > 0 { return min(days, 3650) }
-        }
-        return nil
+    /// The link came on screen: counted once per sheet.
+    @_optimize(size)
+    func hiddenPeopleLinkShown() {
+        guard !linkShownCounted, showsHiddenPeopleLink else { return }
+        linkShownCounted = true
+        ModerationEvents.emit(.hiddenPeopleLinkShown(count: hiddenPeople.count))
     }
 
-    /// Opens My feedback › Archived (when there is anything archived).
-    func openArchived() {
-        guard !dropIfProjectChanged(), !isClosed, thread == nil, !archivedItems.isEmpty else { return }
-        showsArchived = true
+    /// Opens My feedback › Hidden people.
+    @_optimize(size)
+    func openHiddenPeople() {
+        guard !dropIfProjectChanged(), !isClosed, thread == nil, !hiddenPeople.isEmpty else { return }
+        showsHiddenPeople = true
+        ModerationEvents.emit(.hiddenPeopleShown(count: hiddenPeople.count))
     }
 
-    /// Back from Archived to My feedback.
-    func closeArchived() {
-        showsArchived = false
+    /// Back from Hidden people to My feedback.
+    func closeHiddenPeople() {
+        showsHiddenPeople = false
     }
 
-    /// Restore: back in My feedback and the person's pins (`DELETE .../archive`, `from`
-    /// `my_feedback`). The item leaves the archived list and the list is fetched again; on failure
-    /// "Couldn't restore. Try again." shows under it.
-    func restore(_ item: MyFeedbackItem) {
-        guard !dropIfProjectChanged(), !isClosed, !restoring.contains(item.id), let pins,
-              archivedItems.contains(where: { $0.id == item.id }) else { return }
-        restoring.insert(item.id)
-        restoreFailed.remove(item.id)
-        let id = item.id
-        restoreTasks[id] = Task { [weak self] in
-            let result = await pins.setArchived(feedbackId: id, archived: false, from: .myFeedback)
+    /// Show again (`DELETE /v1/sdk/hidden-people/{id}`): the person leaves the list once the
+    /// server took it, and their feedback shows again (the list is fetched again); on failure
+    /// "Couldn't show again. Try again." shows under them.
+    @_optimize(size)
+    func showAgain(_ person: HiddenPerson) {
+        guard !dropIfProjectChanged(), !isClosed, !showingAgain.contains(person.id), let pins,
+              hiddenPeople.contains(where: { $0.id == person.id }) else { return }
+        showingAgain.insert(person.id)
+        showAgainFailed.remove(person.id)
+        let id = person.id
+        showAgainTasks[id] = Task { [weak self] in
+            let result = await pins.showAgain(hiddenId: id)
             guard !Task.isCancelled else { return }
-            self?.applyRestore(result, id: id)
+            self?.applyShowAgain(result, id: id)
         }
+    }
+
+    // MARK: The empty list
+
+    /// The empty state's button came on screen: counted once per sheet.
+    @_optimize(size)
+    func leaveFeedbackShown() {
+        guard !leaveShownCounted else { return }
+        leaveShownCounted = true
+        ModerationEvents.emit(.leaveFeedbackShown)
+    }
+
+    /// "Leave feedback": the host's.
+    @_optimize(size)
+    func leaveFeedback() {
+        guard !isClosed, let onLeaveFeedback else { return }
+        ModerationEvents.emit(.leaveFeedbackTapped)
+        onLeaveFeedback()
+        closeSheet?()
     }
 
     // MARK: Threads
@@ -288,6 +356,9 @@ final class MyFeedbackModel: ObservableObject {
                 // Its thread, when it's on the list (else the list shows).
                 if let item = items.first(where: { $0.id == id }) { open(item) }
             }
+        case .failure(let failure) where loadState == .loaded && failure != .featureOff:
+            // A refresh behind the list on show failed: the list stays as it was.
+            PintivUILog.debug("my feedback: refresh failed")
         case .failure(let failure):
             loadState = .failed
             PintivUILog.debug("my feedback: list failed")
@@ -319,38 +390,39 @@ final class MyFeedbackModel: ObservableObject {
         MyFeedbackEvents.emit(.itemOpened)
     }
 
-    private func applyArchived(_ result: Result<[MyFeedbackItem], APIFailure>) {
-        archivedTask = nil
+    @_optimize(size)
+
+    private func applyHiddenPeople(_ result: Result<[HiddenPerson], APIFailure>) {
+        hiddenTask = nil
         guard !dropIfProjectChanged(), !isClosed else { return }
         switch result {
-        case .success(let list):
-            archivedItems = Array(list.prefix(MyFeedbackItem.maxItems))
-            archivedLoadState = .loaded
-        case .failure(let failure):
-            // Quiet: the list shows without its "Archived" row.
-            archivedLoadState = .failed
-            PintivUILog.debug("my feedback: archived list failed")
-            if failure == .featureOff { featureWentOff() }
+        case .success(let people):
+            hiddenPeople = Array(people.prefix(HiddenPerson.maxPeople))
+        case .failure:
+            // Quiet: the list shows without its link (a server without hidden people is a 404).
+            PintivUILog.debug("my feedback: hidden people failed")
         }
-        if archivedItems.isEmpty { showsArchived = false }
+        if hiddenPeople.isEmpty { showsHiddenPeople = false }
     }
 
-    private func applyRestore(_ result: Result<Void, APIFailure>, id: String) {
-        restoreTasks[id] = nil
-        restoring.remove(id)
+    @_optimize(size)
+
+    private func applyShowAgain(_ result: Result<Void, APIFailure>, id: String) {
+        showAgainTasks[id] = nil
+        showingAgain.remove(id)
         guard !dropIfProjectChanged(), !isClosed else { return }
         switch result {
-        case .success:
-            archivedItems.removeAll { $0.id == id }
-            if archivedItems.isEmpty { showsArchived = false }
-            CommentEvents.restored(from: .myFeedback)
-            PintivAccessibility.announce(OwnFeedbackStrings.restoredAnnouncement)
-            // Back in My feedback: the list is fetched again.
+        case .success, .failure(.unexpected(status: 404)):
+            // Shown again (or no longer hidden): off the list, and their feedback back.
+            hiddenPeople.removeAll { $0.id == id }
+            if hiddenPeople.isEmpty { showsHiddenPeople = false }
+            ModerationEvents.emit(.shownAgain)
+            PintivAccessibility.announce(ModerationStrings.shownAgainAnnouncement)
             load()
         case .failure(let failure):
-            restoreFailed.insert(id)
-            PintivAccessibility.announce(OwnFeedbackStrings.restoreFailed)
-            PintivUILog.debug("my feedback: restore failed")
+            showAgainFailed.insert(id)
+            ModerationEvents.emit(.showAgainFailed)
+            PintivAccessibility.announce(ModerationStrings.showAgainFailed)
             if failure == .featureOff { featureWentOff() }
         }
     }

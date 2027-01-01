@@ -30,6 +30,17 @@ final class FloatingButtonController {
 
     var isVisible: Bool { window.map { !$0.isHidden } ?? false }
 
+    /// The button's frame in the screen's coordinates while it shows in an active scene (the
+    /// where-to-find tip sits just above it); nil otherwise.
+    func frameOnScreen() -> CGRect? {
+        guard let window, !window.isHidden, window.windowScene?.activationState == .foregroundActive,
+              let controller = window.rootViewController as? FloatingButtonViewController,
+              controller.isViewLoaded, controller.button.window != nil else { return nil }
+        let frame = controller.button.convert(controller.button.bounds, to: window)
+        guard frame.width > 0, frame.height > 0, frame.intersects(window.bounds) else { return nil }
+        return window.convert(frame, to: window.screen.coordinateSpace)
+    }
+
     func refresh() {
         let settings = PintivStore.shared.snapshot
         guard settings.showsFloatingButton else {
@@ -46,6 +57,8 @@ final class FloatingButtonController {
         // Shown (with the last theme kept): the first time in a process, the config is asked for,
         // so a change made in the dashboard since shows at once.
         if show, window != nil { LiveConfig.shared.floatingButtonShown() }
+        // The where-to-find tip may be due beside it now (or its tip goes with it).
+        TourCoordinator.shared.evaluate()
     }
 
     /// The app's theme with the cached config's branding (before the first config in a launch,
@@ -293,6 +306,7 @@ class FloatingButtonViewController: UIViewController {
     /// The button was tapped: `Pintiv.open()`, except that the config's `buttons` never ask
     /// first for it: it always points at the screen the person is on (pin mode spreads from it).
     func didTap() {
+        TourCoordinator.shared.floatingButtonTapped()
         let origin = FeedbackOpenRequest.screenFrame(of: button)
         FeedbackSession.shared.open(FeedbackOpenRequest(entry: .open, origin: origin, button: .floatingButton))
     }

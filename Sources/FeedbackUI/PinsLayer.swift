@@ -337,11 +337,27 @@ final class PinsStepperView: UIView {
     }
 }
 
-/// An edge marker: an accent pill, "↑ n above" or "↓ n below", with a 2 pt ring and its text in
-/// the accent's edge color (white, or the dark ink on a light accent: `PinEdge`).
+/// An edge marker: an accent pill, "↑ n above" or "↓ n below", 34 pt tall, with a 2 pt ring and
+/// its text (14 pt semibold, growing with the text size up to xLarge) in the accent's edge color
+/// (white, or the dark ink on a light accent: `PinEdge`). Its touch area is at least 44 pt tall.
 final class PinsEdgeMarker: UIButton {
-    static let height: CGFloat = 32
+    static let height: CGFloat = 34
     static let ringWidth: CGFloat = 2
+    static let fontSize: CGFloat = 14
+    /// The touch area's least height (the pill stays 34 pt).
+    static let touchHeight: CGFloat = 44
+
+    /// The marker's text: 14 pt semibold, scaled with the text size up to xLarge (the pill keeps
+    /// its height).
+    static func font(compatibleWith traits: UITraitCollection?) -> UIFont {
+        var category = traits?.preferredContentSizeCategory ?? .large
+        if category == .unspecified { category = .large }
+        if category > OverlayViewController.compactMaximumSize { category = OverlayViewController.compactMaximumSize }
+        return UIFontMetrics(forTextStyle: .footnote)
+            .scaledFont(for: .systemFont(ofSize: fontSize, weight: .semibold),
+                        compatibleWith: UITraitCollection(preferredContentSizeCategory: category))
+    }
+
     let isAbove: Bool
     /// The ring's color, resolved for the view's appearance (a layer's border doesn't follow it).
     private var edgeColor: UIColor
@@ -351,7 +367,7 @@ final class PinsEdgeMarker: UIButton {
         edgeColor = PinEdge.color(on: theme.primary)
         super.init(frame: .zero)
         apply(theme: theme)
-        titleLabel?.font = OverlayViewController.compactFont(compatibleWith: nil)
+        titleLabel?.font = Self.font(compatibleWith: traitCollection)
         titleLabel?.textAlignment = .center
         accessibilityHint = PintivStrings.markerHint
         accessibilityIdentifier = above ? "pintiv.marker.above" : "pintiv.marker.below"
@@ -377,6 +393,16 @@ final class PinsEdgeMarker: UIButton {
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) { applyRingColor() }
+        if traitCollection.preferredContentSizeCategory != previousTraitCollection?.preferredContentSizeCategory {
+            titleLabel?.font = Self.font(compatibleWith: traitCollection)
+            superview?.setNeedsLayout()
+        }
+    }
+
+    /// The touch area: the pill, grown to `touchHeight` tall (centered on it) when it's shorter.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return false }
+        return bounds.insetBy(dx: 0, dy: min(0, (bounds.height - Self.touchHeight) / 2)).contains(point)
     }
 
     func setCount(_ count: Int) {
@@ -385,7 +411,7 @@ final class PinsEdgeMarker: UIButton {
     }
 
     var preferredWidth: CGFloat {
-        let font = titleLabel?.font ?? OverlayViewController.compactFont(compatibleWith: nil)
+        let font = titleLabel?.font ?? Self.font(compatibleWith: traitCollection)
         let text = (title(for: .normal) ?? "") as NSString
         return ceil(text.size(withAttributes: [.font: font]).width) + 24
     }
@@ -537,9 +563,6 @@ final class PinsModeController: NSObject {
         /// Pins are on (`features.pins`): the numbered pins, the filters and the stepper. False:
         /// App Review's layer alone (its review pins, their threads and the tip), pins being off.
         var numberedPins = true
-        /// The project's My feedback is on for this install (and wasn't found off this session):
-        /// the ⋯ menu offers Archive only then, since only My feedback › Archived brings it back.
-        var archiveAllowed = false
     }
 
     enum ThreadAnchor: Equatable {
@@ -693,15 +716,26 @@ final class PinsModeController: NSObject {
     private var lastStrip: (bounds: CGRect, safe: CGRect, strip: TopStripGeometry.Layout)?
     /// The pins routes, watched for `403 feature_off` (every call goes through it).
     let client: PinsClient
-    /// "Archived. It's in My feedback › Archived." with Undo, for `archiveToastSeconds`.
-    private(set) var archiveToast: UndoToastView?
+    /// "Reported. You won’t see it again." with Undo, for `reportToastSeconds`.
+    private(set) var reportToast: UndoToastView?
     /// The pin the toast's Undo brings back, and where it was in the list.
-    private var archivedPin: (pin: PinSummary, index: Int)?
-    private var archiveToastTimer: MainQueueTimeout?
-    /// Undo's restore in flight (one at a time).
+    private var reportedPin: (pin: PinSummary, index: Int)?
+    private var reportToastTimer: MainQueueTimeout?
+    /// Undo's request in flight (one at a time).
     private(set) var undoTask: Task<Void, Never>?
-    /// How long the "Archived" toast and its Undo stay.
-    static let archiveToastSeconds: TimeInterval = 5
+    /// How long the "Reported" toast and its Undo stay.
+    static let reportToastSeconds: TimeInterval = 5
+    /// Whether the server has the report and hide routes: asked once per pin mode, by the list of
+    /// hidden people (`ModerationSupport`); until it answers (or on a failure), ⋯ offers neither.
+    private(set) var moderationSupport: ModerationSupport = .unknown
+    private var moderationProbe: Task<Void, Never>?
+    /// Report's reasons or Hide's confirmation, on show.
+    private weak var moderationHost: UIViewController?
+    /// The pins reported or hidden in this pin mode: a page fetched before the server took it
+    /// (a load already on its way) never brings them back. At most `maxGone`.
+    private var gonePinIds: [String] = []
+    static let maxGone = 200
+    private var moderationModel: ModerationSheetModel?
     /// The safe area's bottom part the pins' controls stay above.
     static let edgeMargin: CGFloat = 8
 
@@ -780,6 +814,7 @@ final class PinsModeController: NSObject {
             screenContentChanged()
         }
         startReview()
+        probeModeration()
         generation += 1
         let session = generation
         loadTask?.cancel()
@@ -827,7 +862,7 @@ final class PinsModeController: NSObject {
         // A new page (a reload, the filters): threads fetched for the last one may be older than it.
         clearAhead()
         let ownIds = Set(page.pins.prefix(PinsPage.maxPins).map(\.id))
-        let all = Array(page.pins.prefix(PinsPage.maxPins)) + sharedClassPins.filter { !ownIds.contains($0.id) }
+        let all = withoutGone(Array(page.pins.prefix(PinsPage.maxPins)) + sharedClassPins.filter { !ownIds.contains($0.id) })
         // One sort: the sheet's own pins by number, then the old key's by number.
         let sorted = all.sorted { a, b in
             let (aOld, bOld) = (!ownIds.contains(a.id), !ownIds.contains(b.id))
@@ -1229,6 +1264,8 @@ final class PinsModeController: NSObject {
         var pinRects = layoutClusters(within: safe)
         for view in pinViews where !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
         for view in reviewPinViews where !view.isHidden { pinRects.append(view.circleFrame.insetBy(dx: -2, dy: -2)) }
+        // The person's own pins just sent are pins too: the controls never sit on one.
+        for frame in overlay.shownSentPinFrames() { pinRects.append(layer.convert(frame, from: overlay.view)) }
         reportReplyDots()
 
         // The top strip: the visual buttons slide; their touch targets (4 pt around) keep clear of
@@ -1287,7 +1324,7 @@ final class PinsModeController: NSObject {
             }
         }
         obstacleRects = pinRects + (stepper.isHidden ? [] : [stepperFrame]) + (askFrame.map { [$0] } ?? [])
-        if let toast = archiveToast {
+        if let toast = reportToast {
             // At the bottom, above the stepper, on one line at a phone's width (8 pt from each edge).
             let size = toast.sizeThatFits(CGSize(width: min(480, max(0, safe.width - 16)), height: .greatestFiniteMagnitude))
             let bottom = (stepper.isHidden ? stepperBottom : stepperFrame.minY) - 12
@@ -1295,7 +1332,7 @@ final class PinsModeController: NSObject {
                                  width: size.width, height: size.height)
             layer.bringSubviewToFront(toast)
         }
-        // "↓ n below" over the toasts at the bottom (the archive toast's too): 8 pt above them.
+        // "↓ n below" over the toasts at the bottom (the report toast's too): 8 pt above them.
         liftMarkerBelow()
         layoutThread()
         return placedClose
@@ -1386,7 +1423,7 @@ final class PinsModeController: NSObject {
         guard let base = markerBelowBase, let view = layer.superview else { return }
         var frame = base
         var notes = bottomNotes.map { layer.convert($0, from: view) }
-        if let toast = archiveToast, !toast.isHidden, toast.superview === layer { notes.append(toast.frame) }
+        if let toast = reportToast, !toast.isHidden, toast.superview === layer { notes.append(toast.frame) }
         for rect in notes {
             guard !rect.isEmpty, rect.maxX > frame.minX, rect.minX < frame.maxX,
                   rect.maxY > layer.bounds.midY else { continue }
@@ -1598,6 +1635,7 @@ final class PinsModeController: NSObject {
         let wasShowing = isThreadOpen && selectedIndex == index
         selectedIndex = index
         updateStepper()
+        PinsEventLog.emit(.markerTapped)
         bringToMiddleAndOpen(pin, movesFocus: true) { [weak self] in
             guard let self else { return }
             if !wasShowing, self.isThreadOpen { Haptics.pinStepped() }
@@ -1669,8 +1707,8 @@ final class PinsModeController: NSObject {
         presentThread(model, anchor: anchor, movesFocus: movesFocus)
     }
 
-    /// A just-sent pin's thread, at once from its own words, with Edit, Archive (with My feedback on)
-    /// and Delete (`onDelete` before it lands). `onGone`: it was deleted or archived (its pin goes).
+    /// A just-sent pin's thread, at once from its own words, with Edit and Delete (`onDelete` before
+    /// it lands). `onGone`: it was deleted (its pin goes).
     func openSentThread(_ sent: SentPin, onDelete: @escaping (SentPin) -> Result<Void, APIFailure>,
                         onGone: @escaping (SentPin) -> Void) {
         guard overlay != nil, !isTornDown, !isComposing, sent.opens else { return }
@@ -1685,19 +1723,11 @@ final class PinsModeController: NSObject {
         let model = makeThreadModel(pin: sent.summary, client: client)
         model.sent = sent
         model.onDeleteSent = onDelete
-        let gone: (PinSummary) -> Void = { [weak self, weak sent] pin in
+        model.onDeleted = { [weak self, weak sent] _ in
             guard let self, let sent else { return }
             if self.openSent === sent { self.closeThread() }
             onGone(sent)
-            // Archived: the toast's Undo brings it back as any of your pins, by its feedback ID.
-            guard sent.state != .deleted, let id = sent.landedId else { return }
-            var landed = pin
-            landed.id = id
-            landed.number = (self.pins.map(\.number).max() ?? 0) + 1
-            self.ownFeedbackArchived(landed)
         }
-        model.onDeleted = gone
-        model.onArchived = gone
         // Its own images, from the comment sheet's previews.
         for (index, image) in sent.images.enumerated() {
             if let url = InstantPins.localImageURL(sent.key, index: index) { MyFeedbackThumbnails.pinImages.put(image, for: url) }
@@ -1729,10 +1759,12 @@ final class PinsModeController: NSObject {
             guard let self, !self.isTornDown else { return }
             PinsEventLog.emit(.reacted(key, on: on))
         }
-        // The person's own feedback: ⋯ › Edit, Archive (with My feedback on) and Delete.
-        model.archiveAllowed = context.archiveAllowed
-        model.onArchived = { [weak self] pin in self?.ownFeedbackArchived(pin) }
+        // The person's own feedback: ⋯ › Edit and Delete.
         model.onDeleted = { [weak self] pin in self?.ownFeedbackDeleted(pin) }
+        // Someone else's: ⋯ › Report and Hide, when the server has them.
+        model.moderationAllowed = moderationSupport == .supported
+        model.onRequestReport = { [weak self] pin in self?.presentReport(for: pin) }
+        model.onRequestHide = { [weak self] pin, name in self?.presentHide(for: pin, name: name) }
         // Once the thread is in (a run loop later, its height reported), the chance to fit it by
         // moving the pin has passed: a card that grows later never scrolls the app.
         model.onLoadEnded = { [weak self] _ in self?.threadLoadEnded() }
@@ -2009,22 +2041,12 @@ final class PinsModeController: NSObject {
         pins[index] = change.merged(into: pins[index])
     }
 
-    // MARK: Archive and Delete (the person's own feedback)
-
-    /// Archived for the person only: the thread closes, the pin leaves their screen (others still
-    /// see it) and the toast offers Undo for 5 seconds.
-    func ownFeedbackArchived(_ pin: PinSummary) {
-        guard !isTornDown else { return }
-        let index = removePin(pin.id) ?? pins.count
-        showArchiveToast(for: pin, at: index)
-    }
+    // MARK: Delete (the person's own feedback)
 
     /// Deleted for everyone: the thread closes and the pin goes.
     func ownFeedbackDeleted(_ pin: PinSummary) {
         guard !isTornDown else { return }
         removePin(pin.id)
-        // A toast about this pin's archive no longer has anything to undo.
-        if archivedPin?.pin.id == pin.id { hideArchiveToast() }
     }
 
     /// Closes the pin's thread and takes the pin off; returns where it was in the list.
@@ -2040,82 +2062,274 @@ final class PinsModeController: NSObject {
         return index
     }
 
-    private func showArchiveToast(for pin: PinSummary, at index: Int) {
+    // MARK: Report and hide (someone else's feedback)
+
+    /// Asks the server, once per pin mode, whether it has the report and hide routes. Its answer
+    /// reaches the thread on show and the ones loaded ahead; a server without them (`404`), or no
+    /// answer, leaves ⋯ as it was (Close), with nothing said.
+    @_optimize(size)
+    private func probeModeration() {
+        guard moderationSupport == .unknown, moderationProbe == nil, context.numberedPins else { return }
+        let client = self.client
+        moderationProbe = Task { @MainActor [weak self] in
+            let support = ModerationSupport.from(await client.hiddenPeople())
+            guard !Task.isCancelled, let self, !self.isTornDown else { return }
+            self.moderationProbe = nil
+            // No answer (offline, a server error): asked again at the next load.
+            guard support != .unknown else { return }
+            self.moderationSupport = support
+            let allowed = support == .supported
+            self.threadModel?.moderationAllowed = allowed
+            self.ahead.forEach { $0.moderationAllowed = allowed }
+        }
+    }
+
+    /// ⋯ › Report: "What’s wrong with it?" over pin mode; the thread stays under it.
+    @_optimize(size)
+    func presentReport(for pin: PinSummary) {
+        presentModeration(ModerationSheetModel(.report, pin: pin, theme: theme, client: client), height: 470)
+    }
+
+    /// ⋯ › Hide: "Hide everything from Sam?" over pin mode.
+    @_optimize(size)
+    func presentHide(for pin: PinSummary, name: String?) {
+        presentModeration(ModerationSheetModel(.hide, pin: pin, name: name, theme: theme, client: client), height: 330)
+    }
+
+    @_optimize(size)
+
+    private func presentModeration(_ model: ModerationSheetModel, height: CGFloat) {
+        guard let overlay, !isTornDown, overlay.presentedViewController == nil else { return }
+        dropModerationModels()
+        let report = model.isReport
+        // Only this sheet's own answer acts: a stale one never closes a newer sheet. The pin and
+        // its thread go at once, under the sheet, so the card never shows again as the sheet
+        // leaves; Report's toast comes once the sheet is gone, as before.
+        model.onDone = { [weak self, weak model] pin, gone in
+            guard let self, let model, self.moderationModel === model else { return }
+            if !report {
+                self.personHidden(pin)
+                self.dismissModerationSheet()
+            } else if gone {
+                self.feedbackGone(pin)
+                self.dismissModerationSheet()
+            } else {
+                let index = self.takeReportedOff(pin)
+                self.dismissModerationSheet { [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.showReportToast(for: pin, at: index)
+                }
+            }
+        }
+        model.onClose = { [weak self, weak model] in
+            guard let self, let model, self.moderationModel === model else { return }
+            self.dismissModerationSheet()
+        }
+        moderationModel = model
+        if isComposing { overlay.dropKeyboard() }
+        let host = ModerationSheetHostingController(rootView: ModerationSheetView(model: model))
+        host.onEscape = model.onClose
+        host.view.backgroundColor = theme.surface
+        host.view.accessibilityIdentifier = report ? "pintiv.reportSheet" : "pintiv.hideSheet"
+        host.modalPresentationStyle = .pageSheet
+        if let sheet = host.sheetPresentationController {
+            // As tall as the frame's sheet, more for large text; iOS 15 has no custom height.
+            if #available(iOS 16.0, *) {
+                let scaled = UIFontMetrics(forTextStyle: .body).scaledValue(for: height)
+                let fits = UISheetPresentationController.Detent.custom(identifier: .init("pintiv.moderation")) { context in
+                    min(scaled, context.maximumDetentValue)
+                }
+                sheet.detents = [fits, .large()]
+            } else {
+                sheet.detents = [.medium(), .large()]
+            }
+            sheet.prefersGrabberVisible = true
+            sheet.preferredCornerRadius = 24
+        }
+        // A swipe down closes it as Cancel does: its request, if any, is dropped (no answer acts
+        // after the sheet is gone).
+        host.presentationController?.delegate = self
+        moderationHost = host
+        overlay.present(host, animated: !UIAccessibility.isReduceMotionEnabled)
+        ModerationEvents.emit(report ? .reasonsShown : .hideShown)
+    }
+
+    /// Report's or Hide's sheet is on show.
+    var isModerationSheetOpen: Bool { moderationHost != nil }
+
+    /// Report's and Hide's models go, their requests dropped.
+    @_optimize(size)
+    private func dropModerationModels() {
+        moderationModel?.cancel()
+        moderationModel = nil
+    }
+
+    /// The sheet was swiped away: as Cancel.
+    @_optimize(size)
+    func moderationSheetSwipedAway(_ host: UIViewController) {
+        guard host === moderationHost || moderationHost == nil else { return }
+        dropModerationModels()
+        moderationHost = nil
+    }
+
+    /// Closes Report's or Hide's sheet (a swipe down closes it by itself), then `then`.
+    @_optimize(size)
+    private func dismissModerationSheet(then: (() -> Void)? = nil) {
+        dropModerationModels()
+        guard let host = moderationHost, host.presentingViewController != nil, !host.isBeingDismissed else {
+            moderationHost = nil
+            then?()
+            return
+        }
+        moderationHost = nil
+        let animated = !UIAccessibility.isReduceMotionEnabled
+        // Still coming up (Cancel or VoiceOver's escape at once): UIKit ignores a dismiss then,
+        // so it waits for the presentation to end.
+        if host.isBeingPresented, let coordinator = host.transitionCoordinator {
+            coordinator.animate(alongsideTransition: nil) { _ in host.dismiss(animated: animated) { then?() } }
+            return
+        }
+        host.dismiss(animated: animated) { then?() }
+    }
+
+    /// Reported: gone for the person right away (its thread closes, its pin leaves), and the
+    /// toast offers Undo for 5 seconds.
+    @_optimize(size)
+    func feedbackReported(_ pin: PinSummary) {
+        guard !isTornDown else { return }
+        showReportToast(for: pin, at: takeReportedOff(pin))
+    }
+
+    /// The reported pin's thread closes and the pin leaves; where it was, for Undo.
+    private func takeReportedOff(_ pin: PinSummary) -> Int {
+        markGone(pin.id)
+        return removePin(pin.id) ?? pins.count
+    }
+
+    /// The server no longer shows it (a report found it gone): it goes, with nothing to undo.
+    @_optimize(size)
+    func feedbackGone(_ pin: PinSummary) {
+        guard !isTornDown else { return }
+        markGone(pin.id)
+        removePin(pin.id)
+    }
+
+    /// Hidden: the pin goes at once, and the pins are fetched again so everything else of that
+    /// person's goes too (the server leaves it out from now on). A report's Undo on show goes: it
+    /// could bring back a pin of the person just hidden.
+    @_optimize(size)
+    func personHidden(_ pin: PinSummary) {
+        guard !isTornDown else { return }
+        markGone(pin.id)
+        removePin(pin.id)
+        hideReportToast()
+        reload()
+    }
+
+    @_optimize(size)
+
+    private func markGone(_ id: String) {
+        dropGone(id)
+        gonePinIds.append(id)
+        // One in at a time: one out once over the cap, the oldest.
+        if gonePinIds.count > Self.maxGone { gonePinIds.removeFirst() }
+    }
+
+    /// `id` off the gone list (it's there once at most).
+    private func dropGone(_ id: String) {
+        if let index = gonePinIds.firstIndex(of: id) { gonePinIds.remove(at: index) }
+    }
+
+    /// `page`'s pins less the ones reported or hidden in this pin mode.
+    @_optimize(size)
+    private func withoutGone(_ pins: [PinSummary]) -> [PinSummary] {
+        gonePinIds.isEmpty ? pins : pins.filter { !gonePinIds.contains($0.id) }
+    }
+
+    @_optimize(size)
+
+    private func showReportToast(for pin: PinSummary, at index: Int) {
         // An Undo already sent for an earlier toast still lands (its pin comes back).
-        hideArchiveToast(cancelUndo: false)
-        let toast = UndoToastView(theme: theme, style: .archived)
-        toast.configure(text: OwnFeedbackStrings.archivedToast)
-        toast.undoButton.accessibilityHint = OwnFeedbackStrings.undoHint
-        toast.accessibilityIdentifier = "pintiv.archiveToast"
-        toast.onUndo = { [weak self] in PintivFailSafe.run(.pins) { self?.undoArchive() } }
+        hideReportToast(cancelUndo: false)
+        let toast = UndoToastView(theme: theme, style: .flow)
+        toast.configure(text: ModerationStrings.reported)
+        toast.undoButton.accessibilityHint = ModerationStrings.undoHint
+        toast.accessibilityIdentifier = "pintiv.reportToast"
+        toast.onUndo = { [weak self] in PintivFailSafe.run(.pins) { self?.undoReport() } }
         layer.addSubview(toast)
-        archiveToast = toast
-        archivedPin = (pin, index)
-        scheduleArchiveToastEnd()
+        reportToast = toast
+        reportedPin = (pin, index)
+        scheduleReportToastEnd()
+        PintivAccessibility.announce(ModerationStrings.reported)
         // The hint pill makes way for the toast.
         overlay?.pinsThreadDidChange()
         overlay?.view.setNeedsLayout()
     }
 
-    private func scheduleArchiveToastEnd() {
-        archiveToastTimer?.cancel()
-        var seconds = Self.archiveToastSeconds
+    @_optimize(size)
+
+    private func scheduleReportToastEnd() {
+        reportToastTimer?.cancel()
+        var seconds = Self.reportToastSeconds
         #if DEBUG
         // UI tests and screenshots: `-pintivDebugUndoSeconds 15`, as the "Sent" toast. Debug only.
         let debugSeconds = UserDefaults.standard.double(forKey: "pintivDebugUndoSeconds")
         if debugSeconds > 0 { seconds = debugSeconds }
         #endif
-        archiveToastTimer = MainQueueTimeout(delay: seconds, part: .pins) { [weak self] in
+        reportToastTimer = MainQueueTimeout(delay: seconds, part: .pins) { [weak self] in
             guard let self, self.undoTask == nil else { return }
-            self.hideArchiveToast()
+            self.hideReportToast()
         }
     }
 
-    /// The toast goes (its time ran out, a delete, or pin mode ended); its Undo with it, unless
+    /// The toast goes (its time ran out, or pin mode ended); its Undo with it, unless
     /// `cancelUndo` is false (another toast replaces it: an Undo already sent still lands).
-    func hideArchiveToast(cancelUndo: Bool = true) {
-        archiveToastTimer?.cancel()
-        archiveToastTimer = nil
+    @_optimize(size)
+    func hideReportToast(cancelUndo: Bool = true) {
+        reportToastTimer?.cancel()
+        reportToastTimer = nil
         if cancelUndo { undoTask?.cancel() }
         undoTask = nil
-        let hadToast = archiveToast != nil
-        archiveToast?.removeFromSuperview()
-        archiveToast = nil
-        archivedPin = nil
+        let hadToast = reportToast != nil
+        reportToast?.removeFromSuperview()
+        reportToast = nil
+        reportedPin = nil
         if hadToast { overlay?.pinsThreadDidChange() }
     }
 
-    /// The toast's Undo: `DELETE .../archive` (`from` `toast`); the pin comes back where it was. On
-    /// failure the toast says so and keeps Undo for another 5 seconds.
-    func undoArchive() {
-        guard !isTornDown, undoTask == nil, let archived = archivedPin, let toast = archiveToast else { return }
-        archiveToastTimer?.cancel()
+    /// The toast's Undo: `DELETE …/report`; the pin comes back where it was. On failure the toast
+    /// says so and keeps Undo for another 5 seconds.
+    @_optimize(size)
+    func undoReport() {
+        guard !isTornDown, undoTask == nil, let reported = reportedPin, let toast = reportToast else { return }
+        reportToastTimer?.cancel()
         toast.undoButton.isEnabled = false
         let client = self.client
         undoTask = Task { @MainActor [weak self] in
-            let result = await client.setArchived(feedbackId: archived.pin.id, archived: false,
-                                                  from: FeedbackArchiveFrom.toast.route)
+            let result = await client.setReported(feedbackId: reported.pin.id, reason: nil)
             guard !Task.isCancelled, let self, !self.isTornDown else { return }
-            let current = self.archiveToast === toast
+            let current = self.reportToast === toast
             if current { self.undoTask = nil }
             switch result {
             case .success:
-                if current { self.hideArchiveToast() }
-                if !self.pins.contains(where: { $0.id == archived.pin.id }) {
-                    self.pins.insert(archived.pin, at: min(max(0, archived.index), self.pins.count))
+                if current { self.hideReportToast() }
+                self.dropGone(reported.pin.id)
+                if !self.pins.contains(where: { $0.id == reported.pin.id }) {
+                    self.pins.insert(reported.pin, at: min(max(0, reported.index), self.pins.count))
                     self.place()
                     self.screenContentChanged()
                 }
-                CommentEvents.restored(from: .toast)
+                ModerationEvents.emit(.reportUndone)
                 PintivAccessibility.announce(OwnFeedbackStrings.restoredAnnouncement)
             case .failure:
+                ModerationEvents.emit(.reportUndoFailed)
                 // A toast that was replaced meanwhile has nothing left to show.
                 guard current else { return }
-                toast.configure(text: OwnFeedbackStrings.undoFailed)
+                toast.configure(text: ModerationStrings.undoFailed)
                 toast.undoButton.isEnabled = true
-                self.scheduleArchiveToastEnd()
+                self.scheduleReportToastEnd()
                 self.overlay?.view.setNeedsLayout()
-                PintivAccessibility.announce(OwnFeedbackStrings.undoFailed)
+                PintivAccessibility.announce(ModerationStrings.undoFailed)
             }
         }
     }
@@ -2424,12 +2638,31 @@ final class PinsModeController: NSObject {
         reviewLoadTask?.cancel()
         reviewLoadTask = nil
         hideAsk()
-        hideArchiveToast()
+        hideReportToast()
+        moderationProbe?.cancel()
+        moderationProbe = nil
+        moderationModel?.cancel()
+        moderationModel = nil
+        if let host = moderationHost, host.presentingViewController != nil { host.dismiss(animated: false) }
+        moderationHost = nil
         // The thread's images live no longer than pin mode.
         MyFeedbackThumbnails.pinImages.clear()
         // The overlay is going: the sheet goes with it at once.
         dismissFilters(animated: false)
         layer.removeFromSuperview()
+    }
+}
+
+// MARK: Report and Hide's sheet swiped away
+
+extension PinsModeController: UIAdaptivePresentationControllerDelegate {
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        PintivFailSafe.run(.pins) { moderationSheetSwipedAway(presentationController.presentedViewController) }
+    }
+
+    /// No swipe while a request is on its way: its answer is waited for.
+    func presentationControllerShouldDismiss(_ presentationController: UIPresentationController) -> Bool {
+        moderationModel?.state != .sending
     }
 }
 
@@ -2670,8 +2903,20 @@ final class PinsFeatureOffWatcher: PinsClient {
         await watched(await inner.reply(feedbackId: feedbackId, text: text, images: images, idempotencyKey: idempotencyKey))
     }
 
-    func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure> {
-        await watched(await inner.setArchived(feedbackId: feedbackId, archived: archived, from: from))
+    func setReported(feedbackId: String, reason: ReportReason?) async -> Result<Bool, APIFailure> {
+        await watched(await inner.setReported(feedbackId: feedbackId, reason: reason))
+    }
+
+    func hidePerson(feedbackId: String) async -> Result<HiddenPerson, APIFailure> {
+        await watched(await inner.hidePerson(feedbackId: feedbackId))
+    }
+
+    func hiddenPeople() async -> Result<[HiddenPerson], APIFailure> {
+        await inner.hiddenPeople()
+    }
+
+    func showAgain(hiddenId: String) async -> Result<Void, APIFailure> {
+        await watched(await inner.showAgain(hiddenId: hiddenId))
     }
 
     func deleteFeedback(feedbackId: String) async -> Result<Void, APIFailure> {

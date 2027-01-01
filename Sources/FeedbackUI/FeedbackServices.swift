@@ -174,9 +174,6 @@ protocol PinsClient: AnyObject, Sendable {
     /// same text and images, so a reply whose answer was lost is posted once.
     func reply(feedbackId: String, text: String, images: [Data],
                idempotencyKey: String?) async -> Result<PinReply, APIFailure>
-    /// `POST` (archive) or `DELETE` (restore) `/v1/sdk/me/feedback/{id}/archive`: the person's own
-    /// feedback, hidden for them only.
-    func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure>
     /// `DELETE /v1/sdk/feedback/{id}`: the person's own feedback, for everyone.
     func deleteFeedback(feedbackId: String) async -> Result<Void, APIFailure>
     /// `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the person's own reply.
@@ -184,9 +181,31 @@ protocol PinsClient: AnyObject, Sendable {
     /// `PATCH /v1/sdk/feedback/{id}`: the person's own comment, edited (`editClosed` once the team
     /// has acted on it).
     func editFeedback(feedbackId: String, text: String) async -> Result<FeedbackEdited, APIFailure>
+    /// `PUT` (a reason) or `DELETE` (nil, Undo) `/v1/sdk/feedback/{id}/report`: someone else's comment.
+    func setReported(feedbackId: String, reason: ReportReason?) async -> Result<Bool, APIFailure>
+    /// `POST /v1/sdk/hidden-people`: hides the item's author.
+    func hidePerson(feedbackId: String) async -> Result<HiddenPerson, APIFailure>
+    /// `GET /v1/sdk/hidden-people`: the people the caller hid (a `404`: a server without them).
+    func hiddenPeople() async -> Result<[HiddenPerson], APIFailure>
+    /// `DELETE /v1/sdk/hidden-people/{id}`: Show again.
+    func showAgain(hiddenId: String) async -> Result<Void, APIFailure>
 }
 
 extension PinsClient {
+    /// Fakes without reports or hidden people: a server without those routes (`404`), so ⋯ offers
+    /// neither and nothing says so.
+    func setReported(feedbackId: String, reason: ReportReason?) async -> Result<Bool, APIFailure> {
+        .failure(.unexpected(status: 404))
+    }
+
+    func hidePerson(feedbackId: String) async -> Result<HiddenPerson, APIFailure> {
+        .failure(.unexpected(status: 404))
+    }
+
+    func hiddenPeople() async -> Result<[HiddenPerson], APIFailure> { .failure(.unexpected(status: 404)) }
+
+    func showAgain(hiddenId: String) async -> Result<Void, APIFailure> { .failure(.unexpected(status: 404)) }
+
     /// Fakes without edit: refused, so the editor stays and says so.
     func editFeedback(feedbackId: String, text: String) async -> Result<FeedbackEdited, APIFailure> {
         .failure(.invalidRequest)
@@ -214,11 +233,7 @@ extension PinsClient {
         await setReplyReaction(feedbackId: feedbackId, replyId: replyId, reaction: reaction, on: on)
     }
 
-    /// Fakes without archive or delete: refused, so the thread stays and says so.
-    func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure> {
-        .failure(.invalidRequest)
-    }
-
+    /// Fakes without delete: refused, so the thread stays and says so.
     func deleteFeedback(feedbackId: String) async -> Result<Void, APIFailure> { .failure(.invalidRequest) }
 
     func deleteReply(feedbackId: String, replyId: String) async -> Result<Void, APIFailure> { .failure(.invalidRequest) }

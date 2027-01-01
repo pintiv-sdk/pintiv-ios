@@ -54,26 +54,6 @@ enum ReactionFrom: String, Equatable, Sendable {
     case search
 }
 
-/// Where an archive or a restore came from, for `feedbackArchived`'s and `feedbackRestored`'s
-/// `from`.
-enum FeedbackArchiveFrom: String, Equatable, Sendable {
-    /// The thread's ⋯ menu.
-    case menu
-    /// The "Archived" toast's Undo.
-    case toast
-    /// My feedback › Archived's Restore.
-    case myFeedback = "my_feedback"
-
-    /// The archive route's `from`: the same place.
-    var route: ArchiveSource {
-        switch self {
-        case .menu: return .menu
-        case .toast: return .toast
-        case .myFeedback: return .myFeedback
-        }
-    }
-}
-
 /// How the screenshot was kept at "Send without the screenshot?", for
 /// `screenshotRemoveCancelled`'s `via`.
 enum ScreenshotKeptVia: String, Equatable, Sendable {
@@ -175,16 +155,6 @@ enum CommentEvents {
     /// The author deleted their own feedback or reply (the server took it).
     static func deleted() {
         PintivStore.shared.emit(.commentDeleted)
-    }
-
-    /// The person archived their own feedback (the server took it).
-    static func archived(from: FeedbackArchiveFrom) {
-        PintivStore.shared.emit(.feedbackArchived, properties: PintivEventProperties(from: from.rawValue))
-    }
-
-    /// The person restored their archived feedback (the server took it).
-    static func restored(from: FeedbackArchiveFrom) {
-        PintivStore.shared.emit(.feedbackRestored, properties: PintivEventProperties(from: from.rawValue))
     }
 
     // MARK: Threads and reactions

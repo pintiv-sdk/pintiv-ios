@@ -3,7 +3,7 @@ import Foundation
 import UIKit
 
 // Pins feel instant: a pin you send looks like any of yours at once and works at once (its thread
-// opens from its own words, with Edit, Archive and Delete), the upload and its quiet retries run
+// opens from its own words, with Edit and Delete), the upload and its quiet retries run
 // out of sight, and any pin's thread opens at once from what the pin layer has, its replies and
 // reactions filling in quietly.
 
@@ -47,7 +47,7 @@ final class SentPin {
     /// The hold it's in, while it waits for Undo's seconds.
     weak var held: HeldSend?
     let sending: FeedbackSending
-    /// What waits for its feedback ID (an Edit, an Archive, a reply, a reaction). At most 8.
+    /// What waits for its feedback ID (an Edit, a reply, a reaction). At most 8.
     private var waiting: [(String?) -> Void] = []
     /// It landed (its ID known): the samples' "Your feedback" box steps aside.
     var onLanded: (() -> Void)?

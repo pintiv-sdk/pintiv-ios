@@ -260,6 +260,8 @@ final class ComposerModel: ObservableObject {
         // A kept whole-screen draft comes back about the whole screen (never with a pin).
         self.wholeScreen = draft.wholeScreen
         if let pin = draft.pin, !draft.wholeScreen { self.pin = CGPoint(x: pin.x, y: pin.y) }
+        // A kept draft's element stays its own (What's sent turned off and on again keeps it).
+        anchor = draft.anchor
         // The config is read from memory; nil features: every feature off.
         let setup = services.features?.featuresSetup()
         statuses = setup?.statuses ?? []

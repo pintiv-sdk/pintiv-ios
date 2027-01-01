@@ -46,6 +46,7 @@ extension Pintiv {
     ///   fixtures (three similar items; four of the person's own: a new team reply, an open item,
     ///   a fix in a later version than the running app, and a fix in this one), shaped exactly as
     ///   the spec's `SdkMyFeedbackList`.
+    /// - `myFeedbackEmpty=1`: My feedback has nothing (its empty state, with Leave feedback).
     /// - `myFeedbackExtras=1`: My feedback's items also carry the optional fields the spec doesn't
     ///   define (`newReplyCount`, `upvoteCount`, `fixedAt`, the replies as a list, and on the first three
     ///   a thumbnail link drawn in memory).
@@ -55,16 +56,22 @@ extension Pintiv {
     ///   shows the SDK's fallback); `branding` is sent whole, as the server does, once one is given.
     /// - `similarFails=1`: `POST /v1/sdk/similar` answers `429`.
     /// - `myFeedbackOff=1`: the My feedback routes answer `403` `feature_off`.
-    /// - `tourTips=0`, `tourWhereToFind=0`, `tourText=Settings › Help`: the config's `tour` (absent
-    ///   without them).
+    /// - `tourTips=1`, `tourWhereToFind=0`, `tourText=Settings › Help`: the config's `tour` (absent
+    ///   without them). `tips` is the older servers' switch for the retired first-time tips: sent
+    ///   as given, and the SDK ignores it.
     /// - `browse=own` or `browse=everyone`: the value of the config's `pinsBrowse` field, the same
     ///   for store and testers' builds (default `off`; the field is always sent, as the server
     ///   does). The SDK ignores it: this only lets tests check that, whatever it says.
+    /// - `moderation=1` (with `pins=1`): the report and hide routes are answered in memory (a
+    ///   reported pin and every pin of a hidden person leave the list and their threads `404`;
+    ///   `GET /v1/sdk/hidden-people` lists who was hidden, `DELETE` shows them again); without it
+    ///   they answer `404`, as a server older than them does, so ⋯ offers Close alone. With
+    ///   `offline=1` they fail as with no network (so ⋯ offers Close, with nothing said).
     /// - `names=1` (with `pins=1`): the fixture pins' comments are by someone the app identified
     ///   (`byline` `identified`, "Sam R.", as the spec's example); without it they are "App user".
     ///   Every pin, thread and reply carries its `byline`, as the server does.
     /// - `ownPin=1` (with `pins=1`): the first fixture pin on each screen is the person's own
-    ///   ("You", with the team's reply and one of their own), so its ⋯ offers Archive and Delete.
+    ///   ("You", with the team's reply and one of their own), so its ⋯ offers Delete.
     ///   `ownPin=2`: the same pin with no reply from the team (one of their own alone), so its ⋯
     ///   also offers Edit. `PATCH /v1/sdk/feedback/{id}` edits the person's own comment while no
     ///   team reply is on it (`409 edit_closed` after one; `404` for anyone else's), and a reply's
@@ -298,6 +305,7 @@ struct StubScript: Sendable {
     var similarFails = false
     var myFeedbackOff = false
     var myFeedbackExtras = false
+    var myFeedbackEmpty = false
     /// The config's `tour` (absent unless one of these is given).
     var tourTips: Bool?
     var tourWhereToFind: Bool?
@@ -306,6 +314,7 @@ struct StubScript: Sendable {
     var pinsBrowse = "off"
     /// The fixture pins' authors are people the app identified.
     var names = false
+    var moderation = false
     /// The first fixture pin on each screen is the person's own (`mine`, by "You"), with the
     /// team's reply and one of their own.
     var ownPin = false
@@ -416,6 +425,8 @@ struct StubScript: Sendable {
                 similarFails = parts[1] == "1"
             case "myFeedbackOff":
                 myFeedbackOff = parts[1] == "1"
+            case "myFeedbackEmpty":
+                myFeedbackEmpty = parts[1] == "1"
             case "myFeedbackExtras":
                 myFeedbackExtras = parts[1] == "1"
             case "board":
@@ -428,6 +439,8 @@ struct StubScript: Sendable {
                 pinsBrowse = ["own", "everyone"].contains(parts[1]) ? String(parts[1]) : "off"
             case "tourText":
                 tourText = parts[1].isEmpty ? nil : String(parts[1].prefix(200))
+            case "moderation":
+                moderation = parts[1] == "1"
             case "names":
                 names = parts[1] == "1"
             case "threadDelay":
@@ -498,11 +511,13 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
         let pinsStub = StubPins(names: script.names, ownPin: script.ownPin, ownPinOpen: script.ownPinOpen,
                                 archive: archive, answers: script.answers, fixedIn: script.fixedIn,
                                 longComment: script.longComment, anchored: script.anchoredPins)
+        pinsStub.moderation = script.moderation
         self.pinsStub = pinsStub
         archive.preview = { [weak pinsStub] id in pinsStub?.ownPreview(id) }
         fixAskStub = StubFixAsks(legacy: script.fixAskLegacy)
         featuresStub = StubFeatures(similarFails: script.similarFails, myFeedbackOff: script.myFeedbackOff,
                                     myFeedbackExtras: script.myFeedbackExtras, archive: archive)
+        featuresStub.myFeedbackEmpty = script.myFeedbackEmpty
     }
 
     /// How many replies were posted (for `replies=`).
@@ -579,7 +594,9 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             if StubConnectivity.shared.isOffline { return .failure(.network) }
             return .success(fixAskStub.answer(request))
         case (.post, "/v1/submissions") where StubConnectivity.shared.isOffline,
-             (_, _) where StubConnectivity.shared.isOffline && StubFeatures.handles(request):
+             (_, _) where StubConnectivity.shared.isOffline && StubFeatures.handles(request),
+             (_, _) where StubConnectivity.shared.isOffline
+                && (request.path.hasPrefix("/v1/sdk/hidden-people") || request.path.hasSuffix("/report")):
             try? await Task.sleep(nanoseconds: 300_000_000)
             return .failure(.network)
         case (_, _) where (script.pins || !script.features.isEmpty) && StubArchive.handles(request):
@@ -606,6 +623,10 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             // As a reply: someone else's item needs pins (or similar) on.
             guard script.pins || script.features["similar"] != nil else { return .success(StubPins.featureOff) }
             return .success(reviewPinsStub.react(request))
+        case (_, let path) where script.pins && path.hasPrefix("/v1/sdk/hidden-people"):
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if script.pinsOff { return .success(StubPins.featureOff) }
+            return .success(pinsStub.hiddenPeople(request))
         case (_, let path) where script.pins && (path == "/v1/sdk/pins" || path.hasPrefix("/v1/sdk/feedback/")):
             let isThread = request.method == .get && path.hasSuffix("/thread")
             let seconds = isThread ? (script.threadDelay ?? 0.15) : 0.15
@@ -847,7 +868,7 @@ final class StubPins: @unchecked Sendable {
             // The thread's answer marks the team's unseen replies New, then they are seen, as the
             // server does (this answer still says New).
             return lock.pintivLocked { () -> [String: Any]? in
-                guard let pin = pinLocked(parts[3]) else { return nil }
+                guard let pin = pinLocked(parts[3]), visibleLocked(pin) else { return nil }
                 if pin.newReply || !pin.unseenReplyIds.isEmpty {
                     _ = updateLocked(pin.id) { Self.markSeen(&$0); $0.unseenReplyIds = [] }
                 }
@@ -861,6 +882,8 @@ final class StubPins: @unchecked Sendable {
             // An old key or any one emoji, as the server.
             guard let key = PinReactionKey(rawValue: parts[5]) else { return Self.badRequest }
             return react(id: parts[3], key: key, on: request.method == .put)
+        case (.put, 5) where moderation && parts[4] == "report", (.delete, 5) where moderation && parts[4] == "report":
+            return report(id: parts[3], on: request.method == .put)
         case (.delete, 4):
             return deleteOwn(id: parts[3])
         case (.patch, 4):
@@ -912,7 +935,7 @@ final class StubPins: @unchecked Sendable {
         let (all, shown): ([Pin], [Pin]) = lock.pintivLocked {
             let pins = pinsLocked(screen: screen)
             let shown = pins.filter { pin in
-                !(pin.mine && archive?.isArchived(pin.id) == true)
+                !(pin.mine && archive?.isArchived(pin.id) == true) && visibleLocked(pin)
                     && (!mineOnly || pin.mine)
                     && (versions.isEmpty || versions.contains(pin.version))
                     && (statuses.isEmpty || pin.statusId.map(statuses.contains) == true)
@@ -1138,6 +1161,76 @@ final class StubPins: @unchecked Sendable {
         }
         return pins
     }
+
+    // MARK: Reports and hidden people (`moderation=1`)
+
+    /// `moderation=1`: the report and hide routes are answered; without it they `404`, as a
+    /// server older than them does.
+    var moderation = false
+    /// The pins the caller reported (gone for them until Undo).
+    private var reported: Set<String> = []
+    /// The people the caller hid, the most recent first: the entry's ID, who (a named person by
+    /// their name, anyone else by their pin), their byline and when.
+    private var hidden: [(id: String, person: String, name: String, initial: String, at: Date)] = []
+
+    /// Who wrote `pin`, for hiding: a named person is one person on every pin; an unnamed one is
+    /// their pin's own.
+    private static func person(_ pin: Pin) -> String { pin.identifiedName.map { "name:\($0)" } ?? "pin:\(pin.id)" }
+
+    /// Whether the caller sees `pin`: not reported, its author not hidden.
+    private func visibleLocked(_ pin: Pin) -> Bool {
+        guard moderation, !pin.mine else { return true }
+        return !reported.contains(pin.id) && !hidden.contains { $0.person == Self.person(pin) }
+    }
+
+    private func report(id: String, on: Bool) -> HTTPResponse {
+        lock.pintivLocked { () -> HTTPResponse in
+            guard let pin = pinLocked(id) else { return Self.notFound }
+            guard !pin.mine else { return Self.ownFeedback }
+            if on { reported.insert(id) } else { reported.remove(id) }
+            return Self.ok(on ? ["reported": true, "reason": "abusive"] : ["reported": false])
+        }
+    }
+
+    /// `GET`, `POST` and `DELETE /v1/sdk/hidden-people…` (with `moderation=1`).
+    func hiddenPeople(_ request: APIRequest) -> HTTPResponse {
+        guard moderation else { return Self.notFound }
+        let formatter = ISO8601DateFormatter()
+        func entry(_ item: (id: String, person: String, name: String, initial: String, at: Date)) -> [String: Any] {
+            ["id": item.id, "byline": ["kind": item.person.hasPrefix("name:") ? "identified" : "tester",
+                                       "name": item.name, "initial": item.initial],
+             "hiddenAt": formatter.string(from: item.at)]
+        }
+        return lock.pintivLocked { () -> HTTPResponse in
+            switch request.method {
+            case .get:
+                return Self.ok(["people": hidden.map(entry)])
+            case .post:
+                let object = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                guard let id = object?["feedbackId"] as? String, let pin = pinLocked(id) else { return Self.notFound }
+                guard !pin.mine else { return Self.ownFeedback }
+                let person = Self.person(pin)
+                if let existing = hidden.first(where: { $0.person == person }) { return Self.ok(entry(existing)) }
+                let name = pin.identifiedName ?? "App user"
+                let item = (id: UUID().uuidString.lowercased(), person: person, name: name,
+                            initial: String(name.prefix(1)), at: now())
+                hidden.insert(item, at: 0)
+                var answer = Self.ok(entry(item))
+                answer.status = 201
+                return answer
+            case .delete:
+                let id = request.path.split(separator: "/").last.map(String.init) ?? ""
+                guard let index = hidden.firstIndex(where: { $0.id == id }) else { return Self.notFound }
+                hidden.remove(at: index)
+                return HTTPResponse(status: 204, headers: [:], body: Data())
+            default:
+                return Self.notFound
+            }
+        }
+    }
+
+    static let ownFeedback = HTTPResponse(status: 403, headers: ["Content-Type": "application/json"],
+                                          body: Data(#"{"error":{"code":"own_feedback","message":"stub"}}"#.utf8))
 
     private func pinLocked(_ id: String) -> Pin? {
         for pins in screens.values { if let pin = pins.first(where: { $0.id == id }) { return pin } }

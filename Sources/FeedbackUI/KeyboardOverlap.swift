@@ -29,11 +29,34 @@ enum KeyboardOverlap {
         return min(raw, maximum(bounds: bounds, safeAreaTop: safeTop))
     }
 
-    /// A keyboard turned with the phone while the overlay keeps the screenshot's orientation: in
-    /// the overlay's coordinates it is a strip down one side, taller than half the view and
-    /// narrower than it. It covers nothing the dock can sit on (the overlay puts it down).
+    /// A keyboard turned another way than the overlay: in the overlay's coordinates it is a strip
+    /// down one side, taller than half the view and narrower than it. It covers nothing the dock
+    /// can sit on (`isSheetClear` puts it down).
     static func isSideways(keyboard: CGRect, bounds: CGRect) -> Bool {
         keyboard.width < bounds.width * 0.9 && keyboard.height > bounds.height * 0.5
+    }
+
+    /// A keyboard docked the same way as the view: across its whole width, reaching its bottom
+    /// edge (a point of rounding allowed). `keyboard` in the view's coordinates.
+    static func isDocked(keyboard: CGRect, bounds: CGRect) -> Bool {
+        guard !keyboard.isEmpty, !keyboard.isNull, !keyboard.isInfinite else { return false }
+        return keyboard.maxY >= bounds.maxY - 1 && keyboard.minX <= bounds.minX + 1 && keyboard.maxX >= bounds.maxX - 1
+            && !isSideways(keyboard: keyboard, bounds: bounds)
+    }
+
+    /// Whether the sheet is clear of the keyboard: no keyboard on the window, or one that stands
+    /// under the sheet in the same direction (it covers none of the sheet: the field, × and Send),
+    /// a point of rounding allowed. `keyboard` and `sheet` in the window's coordinates, `window` its
+    /// bounds. A keyboard down one side, over the field, or taller than any layout can clear isn't.
+    static func isSheetClear(keyboard: CGRect?, sheet: CGRect, window: CGRect) -> Bool {
+        guard let keyboard, !keyboard.isEmpty, !keyboard.isNull, !keyboard.isInfinite,
+              keyboard.minX.isFinite, keyboard.minY.isFinite, keyboard.width.isFinite, keyboard.height.isFinite
+        else { return true }
+        let shown = keyboard.intersection(window)
+        guard !shown.isNull, shown.width > 1, shown.height > 1 else { return true }
+        guard !sheet.isEmpty, !sheet.isNull, sheet.minY.isFinite, sheet.height.isFinite else { return true }
+        let covered = shown.intersection(sheet)
+        return covered.isNull || covered.width <= 1 || covered.height <= 1
     }
 
     /// The most the keyboard may take: the view's height less the safe area's top and the room kept

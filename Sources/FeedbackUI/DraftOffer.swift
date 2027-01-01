@@ -6,8 +6,8 @@ import UIKit
 // next time pin mode opens within them, a card offers it back: its text (never its screen's name,
 // which may be one the app didn't set, such as a view controller's class name), with Discard and
 // Continue. Continue puts the pin and the field back as they were (on the draft's
-// own masked screenshot); on another screen it says to go back to that screen (never naming it)
-// and keeps the draft. Discard deletes it. A project switch or `reset()` drops it (it is never offered there).
+// own masked screenshot), on any screen: the comment has its own picture, pin and screen, and is
+// sent with them (a text-only one comes back in the field). Discard deletes it. A project switch or `reset()` drops it (it is never offered there).
 // Counts only: `draftOffered`, `draftRestored`, `draftDiscarded`.
 
 enum DraftOfferStrings {
@@ -23,9 +23,6 @@ enum DraftOfferStrings {
         let line = comment.split(whereSeparator: \.isNewline).first.map(String.init) ?? comment
         return "“\(line.trimmingCharacters(in: .whitespaces))”"
     }
-    /// Continue on another screen. The screen isn't named: its name may be one the app didn't set
-    /// (a view controller's class name).
-    static let goBack = "Go back to the screen where you wrote it to continue"
 }
 
 /// The card at the bottom of pin mode: title, the draft's first line, Discard and Continue.
@@ -196,13 +193,8 @@ extension FeedbackSession {
             controller.hideDraftOffer()
             return
         }
-        let here = ScreenName.current(appWindow: appWindowForDraft())
-        if let screen = draft.screenId, !screen.isEmpty, let here, here != screen {
-            // Another screen: it says where, and the draft stays for the next time.
-            controller.hideDraftOffer()
-            controller.showNoticeToast(DraftOfferStrings.goBack)
-            return
-        }
+        // Whatever the screen is called now (a turn can change an app's name for it) and wherever
+        // the person is: the draft has its own picture, pin and screen, and is sent with them.
         PintivStore.shared.emit(.draftRestored)
         guard let painted = draft.screenshot else {
             // Text only (no screenshot): the comment comes back in the field, as before.

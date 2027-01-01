@@ -27,13 +27,8 @@ final class PickScreenViewController: FloatingButtonViewController {
     /// The entrance finished (the pin landed). For tests.
     var onLanded: (() -> Void)?
 
-    /// What shows beside the pin: the hint (either wording), the after-send tip, or nothing.
+    /// What shows beside the pin: the hint (either wording), or nothing.
     let hintKind: PickScreenHintKind
-    /// The after-send tip's bubble ("Sent! You're still giving feedback…", "Got it"), in the
-    /// hint's place.
-    private(set) var tourTip: TourTipView?
-    /// The after-send tip's "Got it" was tapped (the bubble goes).
-    var onTourTipDone: (@MainActor () -> Void)?
 
     init(theme: PintivTheme, position: PickScreenPosition = .default, showsHint: Bool = true,
          entrance: PickScreenEntrance = .none) {
@@ -53,19 +48,15 @@ final class PickScreenViewController: FloatingButtonViewController {
         super.init(theme: theme, allowsDragging: false)
     }
 
-    /// The bubble beside the pin now: the hint or the after-send tip (nil: none).
-    private var accessoryBubble: UIView? {
-        if let tourTip { return tourTip }
-        return showsHint ? hint : nil
-    }
+    /// The bubble beside the pin now: the hint (nil: none).
+    private var accessoryBubble: UIView? { showsHint ? hint : nil }
 
-    /// The pin's look (the floating button's), and a fresh config's Branding on the hint and the
-    /// after-send tip beside it too.
+    /// The pin's look (the floating button's), and a fresh config's Branding on the hint beside
+    /// it too.
     override func apply(theme: PintivTheme, animated: Bool = false) {
         super.apply(theme: theme, animated: animated)
         guard isViewLoaded else { return }
         hint.configure(theme: theme)
-        tourTip?.apply(theme: theme)
     }
 
     override func viewDidLoad() {
@@ -95,12 +86,6 @@ final class PickScreenViewController: FloatingButtonViewController {
         if let text = hintKind.text, showsHint { hint.text = text }
         hint.isHidden = !showsHint
         view.insertSubview(hint, belowSubview: button)
-        if hintKind == .afterSend {
-            let tip = TourTipView(tip: .afterSend, message: TourStrings.afterSend, button: TourStrings.gotIt, theme: theme)
-            tip.onButton = { [weak self] in self?.tourTipDone() }
-            view.insertSubview(tip, belowSubview: button)
-            tourTip = tip
-        }
         view.accessibilityElements = accessibilityList(hidden: false)
 
         // A finger down on the pin: a drag may start (its haptic plays without delay).
@@ -211,11 +196,7 @@ final class PickScreenViewController: FloatingButtonViewController {
                 self.closeButton.alpha = 1
             }
         }
-        if let tourTip {
-            tourTip.announce()
-        } else {
-            UIAccessibility.post(notification: .layoutChanged, argument: showsHint ? hint : button)
-        }
+        UIAccessibility.post(notification: .layoutChanged, argument: showsHint ? hint : button)
         onLanded?()
     }
 
@@ -223,8 +204,7 @@ final class PickScreenViewController: FloatingButtonViewController {
     private func hintGrowthCorner() -> CGPoint {
         let bounds = accessoryBubble?.bounds ?? hint.bounds
         let x = position.side == .right ? bounds.maxX : bounds.minX
-        let pointsUp = tourTip.map { $0.pointerDirection == .up } ?? hint.pointsUp
-        let y = pointsUp ? bounds.minY : bounds.maxY
+        let y = hint.pointsUp ? bounds.minY : bounds.maxY
         return CGPoint(x: x, y: y)
     }
 
@@ -241,17 +221,6 @@ final class PickScreenViewController: FloatingButtonViewController {
         let size = PickScreenLayout.closeSize
         let center = PickScreenLayout.closeCenter(pinFrame: button.frame, side: position.side)
         closeButton.frame = CGRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size)
-        if let tourTip {
-            let area = safeArea.insetBy(dx: PickScreenHintView.sideMargin, dy: 0)
-            let width = PickScreenHintView.maxWidth(screenWidth: view.bounds.width, safeArea: safeArea)
-            let bubble = tourTip.bubbleSize(maxWidth: width)
-            let placement = PickScreenLayout.hintPlacement(bubbleSize: bubble, pointerHeight: TourTipView.pointerHeight,
-                                                           pinFrame: button.frame, side: position.side, area: area)
-            tourTip.pointerDirection = placement.pointsUp ? .up : .down
-            tourTip.frame = placement.frame
-            tourTip.pointerCenterX = placement.pointerX
-            return
-        }
         guard showsHint else { return }
         // The bubble is as wide as its widest line unwrapped (so neither line wraps), up to the
         // screen's width less 32 pt, inside the safe area.
@@ -272,7 +241,6 @@ final class PickScreenViewController: FloatingButtonViewController {
     private func setAccessoriesHidden(_ hidden: Bool) {
         closeButton.isHidden = hidden
         hint.isHidden = hidden || !showsHint
-        tourTip?.isHidden = hidden
         // The list is explicit, so hidden views would stay in it: VoiceOver reaches the × and the
         // hint only while they show (not during the flight or a drag).
         view.accessibilityElements = accessibilityList(hidden: hidden)
@@ -280,25 +248,8 @@ final class PickScreenViewController: FloatingButtonViewController {
 
     private func accessibilityList(hidden: Bool) -> [Any] {
         if hidden { return [button] }
-        if let tourTip { return [tourTip, button, closeButton] }
         return showsHint ? [hint, button, closeButton] : [button, closeButton]
     }
-
-    /// The after-send tip's "Got it": the bubble goes; the pin and its × stay.
-    private func tourTipDone() {
-        guard let tip = tourTip else { return }
-        tourTip = nil
-        tip.removeFromSuperview()
-        view.accessibilityElements = accessibilityList(hidden: closeButton.isHidden)
-        UIAccessibility.post(notification: .layoutChanged, argument: button)
-        onTourTipDone?()
-    }
-
-    /// Whether the after-send tip is on show. For tests.
-    var isShowingTourTip: Bool { tourTip != nil && tourTip?.isHidden == false }
-
-    /// Taps the after-send tip's "Got it". For tests.
-    func tapTourTipButtonForTests() { tourTipDone() }
 
     /// Whether the × and the hint are on show. For tests.
     var areAccessoriesShown: Bool { !closeButton.isHidden }

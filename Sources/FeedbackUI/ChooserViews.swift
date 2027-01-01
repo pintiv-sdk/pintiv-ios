@@ -235,13 +235,12 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
                  onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
                  onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool {
         showPin(position: position, hint: showsHint ? .navigate : .none, entrance: entrance, theme: theme,
-                onTap: onTap, onCancel: onCancel, onMoved: onMoved, onTourTipDone: {})
+                onTap: onTap, onCancel: onCancel, onMoved: onMoved)
     }
 
     func showPin(position: PickScreenPosition, hint: PickScreenHintKind, entrance: PickScreenEntrance,
                  theme: PintivTheme, onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
-                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void,
-                 onTourTipDone: @escaping @MainActor () -> Void) -> Bool {
+                 onMoved: @escaping @MainActor (PickScreenPosition) -> Void) -> Bool {
         // Any connected scene: the pin also comes back while the app is in the background (feedback
         // opened from it closed as the app left), to be there when it returns. pointOut checks the
         // foreground itself, as open() does, before it gets here.
@@ -258,7 +257,6 @@ final class EntryWindowPresenter: NSObject, EntryPresenting {
         window.pintivExcludedFromCapture = true
         window.accessibilityIdentifier = "pintiv.pickScreenWindow"
         let controller = PickScreenViewController(theme: theme, position: position, hintKind: hint, entrance: entrance)
-        controller.onTourTipDone = onTourTipDone
         controller.onTap = onTap
         controller.onCancel = onCancel
         controller.onMoved = onMoved

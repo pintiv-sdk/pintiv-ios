@@ -3,8 +3,9 @@ import UIKit
 
 // The screenshot prompt's banner: a dark banner at the bottom, above the
 // home indicator and the app's tab bar, with a small thumbnail of the captured screen (pintiv's own
-// masked capture, in memory only), "Something to tell the team?" over "Send this screen as
-// feedback.", a "Send" pill in the accent (pintiv blue, or Branding's) and ×. It lives in its own pass-through window, excluded
+// masked capture, in memory only, its top showing), "Something to tell the team?" over "Send this
+// screen as feedback.", a "Send" button in the accent (pintiv blue, or Branding's) and a drawn ×,
+// 20 pt from the screen's sides. It lives in its own pass-through window, excluded
 // from capture (it is never in a screenshot), over the app only: no footer, never with pin mode,
 // threads or filters.
 
@@ -184,14 +185,15 @@ final class ScreenshotPromptViewController: UIViewController {
         banner.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(banner)
         let guide = view.safeAreaLayoutGuide
-        let width = banner.widthAnchor.constraint(equalTo: guide.widthAnchor, constant: -24)
+        let sides = -2 * ScreenshotPromptBannerView.sideMargin
+        let width = banner.widthAnchor.constraint(equalTo: guide.widthAnchor, constant: sides)
         width.priority = .defaultHigh
         NSLayoutConstraint.activate([
             banner.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -bottomInset),
             banner.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor, constant: 8),
             banner.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
             banner.widthAnchor.constraint(lessThanOrEqualToConstant: ScreenshotPromptBannerView.maxWidth),
-            banner.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor, constant: -24),
+            banner.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor, constant: sides),
             width,
         ])
     }
@@ -228,40 +230,66 @@ final class ScreenshotPromptViewController: UIViewController {
 }
 
 /// The banner: the screen's thumbnail, the two lines, "Send" and ×, on the inverse surface
-/// (always its Light Mode, dark, value).
+/// (always its Light Mode, dark, value). At accessibility text sizes "Send" moves under the two
+/// lines, so they keep room to wrap; the banner grows with its text.
 final class ScreenshotPromptBannerView: UIView {
     static let maxWidth: CGFloat = 420
-    static let thumbnailSize = CGSize(width: 34, height: 60)
-    /// Between Send and ×: more than the 8 pt the ×'s touch area reaches past it.
-    static let closeGap: CGFloat = 10
+    /// The banner's distance from the screen's (safe area's) sides.
+    static let sideMargin: CGFloat = 20
+    /// Around the content, inside the banner.
+    static let padding: CGFloat = 12
+    /// Between the thumbnail, the two lines, "Send" and ×.
+    static let spacing: CGFloat = 12
+    static let thumbnailSize = CGSize(width: 52, height: 72)
+    /// The × glyph's side: two crossing strokes.
+    static let closeGlyphSize: CGFloat = 14
+    /// The least gap between Send and the ×'s touch area.
+    static let closeTouchGap: CGFloat = 2
+    /// The ×'s touch area past its glyph: 44 pt each way, reaching toward Send only up to
+    /// `closeTouchGap` from it, the rest to the right (past the banner's edge).
+    static let closeTouchInsets: UIEdgeInsets = {
+        let toSend = spacing - closeTouchGap
+        let vertical = (44 - closeGlyphSize) / 2
+        return UIEdgeInsets(top: -vertical, left: -toSend, bottom: -vertical, right: -(44 - closeGlyphSize - toSend))
+    }()
+    /// The secondary line and the × on a dark surface.
+    static let secondaryOnDark: UInt32 = 0xC9CBE6
+    /// The thumbnail tile's border.
+    static let thumbnailBorder: UInt32 = 0xE4E5F0
 
     /// "Something to tell the team?" (the banner's announced element).
     let label = UILabel()
     let subtitleLabel = UILabel()
     let thumbnail = UIImageView()
-    let sendButton = PaddedTitleButton(padding: UIEdgeInsets(top: 8, left: 16, bottom: 8, right: 16))
-    let closeButton = WideTapButton(type: .custom)
+    let sendButton = PaddedTitleButton(padding: UIEdgeInsets(top: 9, left: 14, bottom: 9, right: 14))
+    let closeButton = ScreenshotPromptCloseButton(touchInsets: ScreenshotPromptBannerView.closeTouchInsets)
+    private let texts = UIStackView()
     private var theme = PintivTheme.default
+    /// "Send" beside the two lines (the default).
+    private var besideConstraints: [NSLayoutConstraint] = []
+    /// "Send" under the two lines (accessibility text sizes).
+    private var underConstraints: [NSLayoutConstraint] = []
+    /// Whether "Send" sits under the two lines; nil before the first arrangement.
+    private(set) var sendIsUnderText: Bool?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         layer.cornerRadius = 16
         layer.cornerCurve = .continuous
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.22
-        layer.shadowRadius = 12
-        layer.shadowOffset = CGSize(width: 0, height: 4)
         accessibilityIdentifier = "pintiv.screenshotPrompt"
         // The banner is dark in Light and Dark Mode alike: the theme's inverse colors (which
         // flip to light in Dark Mode) are always resolved as in Light Mode, whatever Branding's theme;
         // Send takes the accent (Branding's light-theme accent, or pintiv blue).
         overrideUserInterfaceStyle = .light
 
-        thumbnail.contentMode = .scaleAspectFill
+        // A white tile with a thin border; the screen fills its width, its top showing.
+        thumbnail.contentMode = .scaleToFill
         thumbnail.clipsToBounds = true
-        thumbnail.layer.cornerRadius = 6
+        thumbnail.backgroundColor = .white
+        thumbnail.layer.cornerRadius = 8
         thumbnail.layer.cornerCurve = .continuous
         thumbnail.layer.borderWidth = 1
+        thumbnail.layer.borderColor = PintivTheme.rgb(Self.thumbnailBorder).cgColor
         thumbnail.isAccessibilityElement = false
         thumbnail.accessibilityIdentifier = "pintiv.screenshotPrompt.thumbnail"
         thumbnail.translatesAutoresizingMaskIntoConstraints = false
@@ -275,11 +303,12 @@ final class ScreenshotPromptBannerView: UIView {
         label.accessibilityLabel = "\(ScreenshotPromptStrings.title) \(ScreenshotPromptStrings.subtitle)"
         subtitleLabel.text = ScreenshotPromptStrings.subtitle
         subtitleLabel.numberOfLines = 0
-        subtitleLabel.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13))
+        subtitleLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14))
         subtitleLabel.adjustsFontForContentSizeCategory = true
         subtitleLabel.isAccessibilityElement = false
         subtitleLabel.accessibilityIdentifier = "pintiv.screenshotPrompt.subtitle"
-        let texts = UIStackView(arrangedSubviews: [label, subtitleLabel])
+        texts.addArrangedSubview(label)
+        texts.addArrangedSubview(subtitleLabel)
         texts.axis = .vertical
         texts.spacing = 2
         texts.translatesAutoresizingMaskIntoConstraints = false
@@ -290,10 +319,10 @@ final class ScreenshotPromptBannerView: UIView {
 
         sendButton.setTitle(ScreenshotPromptStrings.send, for: .normal)
         sendButton.titleLabel?.font = UIFontMetrics(forTextStyle: .subheadline)
-            .scaledFont(for: .systemFont(ofSize: 14, weight: .semibold))
+            .scaledFont(for: .systemFont(ofSize: 15, weight: .semibold))
         sendButton.titleLabel?.adjustsFontForContentSizeCategory = true
         sendButton.titleLabel?.textAlignment = .center
-        sendButton.layer.cornerRadius = 18
+        sendButton.layer.cornerRadius = 10
         sendButton.layer.cornerCurve = .continuous
         sendButton.accessibilityHint = ScreenshotPromptStrings.sendHint
         sendButton.accessibilityIdentifier = "pintiv.screenshotPrompt.send"
@@ -302,9 +331,6 @@ final class ScreenshotPromptBannerView: UIView {
         sendButton.setContentHuggingPriority(.required, for: .horizontal)
         addSubview(sendButton)
 
-        closeButton.setTitle("✕", for: .normal)
-        closeButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        closeButton.layer.cornerRadius = 14
         closeButton.accessibilityLabel = ScreenshotPromptStrings.close
         closeButton.accessibilityHint = ScreenshotPromptStrings.closeHint
         closeButton.accessibilityIdentifier = "pintiv.screenshotPrompt.close"
@@ -312,34 +338,42 @@ final class ScreenshotPromptBannerView: UIView {
         addSubview(closeButton)
 
         // Only the bottom is pinned and the parts sit inside ≥/≤ margins, so the height is pulled
-        // down to the least the content allows: the banner hugs its content (76 pt, more with
+        // down to the least the content allows: the banner hugs its content (96 pt, more with
         // larger text), never stretched up the screen.
         let hugging = heightAnchor.constraint(equalToConstant: 0)
         hugging.priority = .defaultLow
+        let pad = Self.padding, gap = Self.spacing
         NSLayoutConstraint.activate([
-            thumbnail.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            thumbnail.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
             thumbnail.centerYAnchor.constraint(equalTo: centerYAnchor),
             thumbnail.widthAnchor.constraint(equalToConstant: Self.thumbnailSize.width),
             thumbnail.heightAnchor.constraint(equalToConstant: Self.thumbnailSize.height),
-            thumbnail.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 8),
-            texts.leadingAnchor.constraint(equalTo: thumbnail.trailingAnchor, constant: 12),
-            texts.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 12),
-            texts.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -12),
-            texts.centerYAnchor.constraint(equalTo: centerYAnchor),
-            sendButton.leadingAnchor.constraint(equalTo: texts.trailingAnchor, constant: 10),
-            sendButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            sendButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
-            sendButton.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 8),
-            sendButton.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -8),
-            // 10 pt: the ×'s 44 pt touch area (8 pt past its 28 pt each side) stays off Send.
-            closeButton.leadingAnchor.constraint(equalTo: sendButton.trailingAnchor, constant: Self.closeGap),
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            thumbnail.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: pad),
+            texts.leadingAnchor.constraint(equalTo: thumbnail.trailingAnchor, constant: gap),
+            texts.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: pad),
+            sendButton.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: pad),
+            sendButton.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -pad),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 28),
-            closeButton.heightAnchor.constraint(equalToConstant: 28),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 76),
+            closeButton.widthAnchor.constraint(equalToConstant: Self.closeGlyphSize),
+            closeButton.heightAnchor.constraint(equalToConstant: Self.closeGlyphSize),
             hugging,
         ])
+        besideConstraints = [
+            texts.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -pad),
+            texts.centerYAnchor.constraint(equalTo: centerYAnchor),
+            sendButton.leadingAnchor.constraint(equalTo: texts.trailingAnchor, constant: gap),
+            sendButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.leadingAnchor.constraint(equalTo: sendButton.trailingAnchor, constant: gap),
+        ]
+        underConstraints = [
+            texts.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            texts.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -gap),
+            sendButton.leadingAnchor.constraint(equalTo: texts.leadingAnchor),
+            sendButton.topAnchor.constraint(equalTo: texts.bottomAnchor, constant: 8),
+            sendButton.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -gap),
+        ]
+        updateArrangement()
         accessibilityElements = [label, sendButton, closeButton]
     }
 
@@ -351,35 +385,138 @@ final class ScreenshotPromptBannerView: UIView {
         applyColors()
     }
 
-    /// The masked capture's thumbnail (memory only).
+    /// The masked capture's thumbnail (memory only), cropped from the top of the screen.
     func setThumbnail(_ image: UIImage) {
         thumbnail.image = image
+        thumbnail.layer.contentsRect = Self.thumbnailCrop(imageSize: image.size, tileSize: Self.thumbnailSize)
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+    /// The part of an image (in unit coordinates, for `contentsRect`) the tile shows: the image
+    /// fills the tile without stretching, its top edge kept (a tall screen loses its bottom; a wide
+    /// one its sides, evenly). The whole image for a size that can't be drawn.
+    static func thumbnailCrop(imageSize: CGSize, tileSize: CGSize) -> CGRect {
+        let whole = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let sizes = [imageSize.width, imageSize.height, tileSize.width, tileSize.height]
+        guard sizes.allSatisfy({ $0.isFinite && $0 > 0 }) else { return whole }
+        let imageAspect = imageSize.width / imageSize.height
+        let tileAspect = tileSize.width / tileSize.height
+        if imageAspect > tileAspect {
+            let width = tileAspect / imageAspect
+            return CGRect(x: (1 - width) / 2, y: 0, width: width, height: 1)
+        }
+        return CGRect(x: 0, y: 0, width: 1, height: imageAspect / tileAspect)
+    }
+
+    /// Whether "Send" goes under the two lines at `category`.
+    static func putsSendUnderText(_ category: UIContentSizeCategory) -> Bool {
+        category.isAccessibilityCategory
+    }
+
+    /// The ×'s touch area reaches past the banner's edge: a touch there is the banner's.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if super.point(inside: point, with: event) { return true }
+        return !closeButton.isHidden && closeButton.point(inside: convert(point, to: closeButton), with: event)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        updateArrangement()
         applyColors()
+    }
+
+    private func updateArrangement() {
+        let under = Self.putsSendUnderText(traitCollection.preferredContentSizeCategory)
+        guard under != sendIsUnderText else { return }
+        sendIsUnderText = under
+        NSLayoutConstraint.deactivate(under ? besideConstraints : underConstraints)
+        NSLayoutConstraint.activate(under ? underConstraints : besideConstraints)
+    }
+
+    /// The secondary line's and the ×'s color: the design's soft lilac on a dark surface with
+    /// light text (pintiv's own colors, and most brands'), else the text color, softened.
+    private func secondaryColor() -> UIColor {
+        let surface = theme.inverseSurface.resolvedColor(with: traitCollection)
+        let text = theme.onInverseSurface.resolvedColor(with: traitCollection)
+        if Self.luminance(surface) < 0.2, Self.luminance(text) > 0.8 {
+            return PintivTheme.rgb(Self.secondaryOnDark)
+        }
+        return text.withAlphaComponent(0.8)
+    }
+
+    private static func luminance(_ color: UIColor) -> CGFloat {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        guard color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return 0 }
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
     }
 
     private func applyColors() {
         backgroundColor = theme.inverseSurface
         label.textColor = theme.onInverseSurface
-        subtitleLabel.textColor = theme.onInverseSurface.withAlphaComponent(0.72)
-        thumbnail.backgroundColor = theme.onInverseSurface.withAlphaComponent(0.12)
-        // Layers don't follow dynamic colors: resolved for the current appearance.
-        thumbnail.layer.borderColor = theme.onInverseSurface.withAlphaComponent(0.24).resolvedColor(with: traitCollection).cgColor
+        let secondary = secondaryColor()
+        subtitleLabel.textColor = secondary
         sendButton.backgroundColor = theme.primary
         // The accent on the banner: the ink edge where it has under 3:1 there.
         AccentButtonEdge.attach(to: sendButton, fill: theme.primary, surface: theme.inverseSurface)
         sendButton.setTitleColor(theme.onPrimary, for: .normal)
         sendButton.setTitleColor(theme.onPrimary.withAlphaComponent(0.7), for: .highlighted)
-        closeButton.setTitleColor(theme.onInverseSurface, for: .normal)
-        closeButton.backgroundColor = theme.onInverseSurface.withAlphaComponent(0.16)
+        closeButton.glyphColor = secondary
+    }
+}
+
+/// The banner's ×: two crossing 2 pt strokes with round ends, no background, its touch area
+/// `touchInsets` past its bounds.
+final class ScreenshotPromptCloseButton: UIButton {
+    /// Negative insets: how far the touch area reaches past the bounds on each side.
+    let touchInsets: UIEdgeInsets
+    private let glyph = CAShapeLayer()
+
+    var glyphColor: UIColor = .white {
+        didSet { updateGlyphColor() }
+    }
+
+    init(touchInsets: UIEdgeInsets) {
+        self.touchInsets = touchInsets
+        super.init(frame: .zero)
+        glyph.fillColor = nil
+        glyph.lineWidth = 2
+        glyph.lineCap = .round
+        layer.addSublayer(glyph)
+        updateGlyphColor()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    /// The touch area, in the button's coordinates.
+    var touchArea: CGRect { bounds.inset(by: touchInsets) }
+
+    override var isHighlighted: Bool {
+        didSet { glyph.opacity = isHighlighted ? 0.5 : 1 }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        touchArea.contains(point)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        glyph.frame = bounds
+        let path = UIBezierPath()
+        path.move(to: .zero)
+        path.addLine(to: CGPoint(x: bounds.width, y: bounds.height))
+        path.move(to: CGPoint(x: bounds.width, y: 0))
+        path.addLine(to: CGPoint(x: 0, y: bounds.height))
+        glyph.path = path.cgPath
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateGlyphColor()
+    }
+
+    private func updateGlyphColor() {
+        // Layers don't follow dynamic colors: resolved for the current appearance.
+        glyph.strokeColor = glyphColor.resolvedColor(with: traitCollection).cgColor
     }
 }
 

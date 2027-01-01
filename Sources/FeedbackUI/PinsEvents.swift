@@ -9,6 +9,8 @@ enum PinsUIEvent: Equatable {
     case shown(count: Int, anchored: Int, byScroll: Int, byScreen: Int, offscreen: Int)
     case opened
     case stepped
+    /// An edge marker ("↑ n above", "↓ n below") was tapped: it goes to the next pin that way.
+    case markerTapped
     /// The upvote given or taken back: from the thread's upvote box (the only way to it).
     case upvoted(from: PinThreadModel.UpvoteSource)
     case unupvoted(from: PinThreadModel.UpvoteSource)
@@ -47,6 +49,7 @@ enum PinsEvents {
                                                       offscreen: max(0, offscreen)))
         case .opened: return (.pinOpened, .none)
         case .stepped: return (.pinsStepped, .none)
+        case .markerTapped: return (.edgeMarkerClicked, .none)
         case let .upvoted(from): return (.pinUpvoted, PintivEventProperties(from: from.rawValue))
         case let .unupvoted(from): return (.pinUnupvoted, PintivEventProperties(from: from.rawValue))
         case .replySent: return (.pinReplySent, .none)

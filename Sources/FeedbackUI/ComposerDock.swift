@@ -502,8 +502,7 @@ private struct UpdatesChipFrameKey: PreferenceKey {
 
 /// After Send online, "Sent. Tap anywhere for another." with Undo for 5 seconds, in the `.flow`
 /// style (the design's: 14 pt medium, Undo as a small chip, no ×); offline at Send, "Saved on your
-/// device. We'll send it when you're back online." with Undo and × (and the notices, with ×); in the
-/// `.archived` style, "Archived. It's in My feedback › Archived." with Undo alone, as accent text.
+/// device. We'll send it when you're back online." with Undo and × (and the notices, with ×).
 final class UndoToastView: UIView {
     enum Style: Equatable {
         /// Undo as a filled button, then ×.
@@ -511,9 +510,6 @@ final class UndoToastView: UIView {
         /// After Send while online: 14 pt medium text, Undo as a small chip while the
         /// send is held, no ×.
         case flow
-        /// After Archive: one line in the dark bar, Undo as accent-colored text on the
-        /// right, no ×.
-        case archived
     }
 
     let style: Style
@@ -522,7 +518,7 @@ final class UndoToastView: UIView {
     let closeButton = UIButton(type: .system)
     var onUndo: (() -> Void)?
     var onDismiss: (() -> Void)?
-    /// The × shows (the "Sent" toast's). The "Archived" toast has Undo alone.
+    /// The × shows (the "Sent" toast's).
     var showsClose = true {
         didSet {
             closeButton.isHidden = !showsClose
@@ -556,23 +552,7 @@ final class UndoToastView: UIView {
             attributes.font = UIFont.preferredFont(forTextStyle: .body)
             return attributes
         }
-        if style == .archived {
-            // 14 pt text, on one line at a phone's width at the default text size; it wraps
-            // (never cut off) when it doesn't fit. Undo as the accent's text.
-            label.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14))
-            undo = UIButton.Configuration.plain()
-            undo.baseForegroundColor = theme.tipAction
-            undo.title = DockStrings.undo
-            undo.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
-            undo.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                var attributes = attributes
-                attributes.font = UIFontMetrics(forTextStyle: .subheadline)
-                    .scaledFont(for: .systemFont(ofSize: 14, weight: .semibold))
-                return attributes
-            }
-            showsClose = false
-            closeButton.isHidden = true
-        } else if style == .flow {
+        if style == .flow {
             // The design's frames: 14 pt medium white text; Undo a 13 pt medium chip, 12% white,
             // 7 pt corners, 10 × 4 pt insets; 16 pt in on the left, 10 on the right, 8 above and
             // below; the shadow 8 pt down, 24 pt blur, 16%.
@@ -624,13 +604,13 @@ final class UndoToastView: UIView {
     @objc private func closeTapped() { onDismiss?() }
 
     /// The text's left inset, and the bar's least height.
-    private var leading: CGFloat { style == .archived ? 16 : 24 }
-    private var minHeight: CGFloat { style == .archived ? 44 : 52 }
+    private var leading: CGFloat { 24 }
+    private var minHeight: CGFloat { 52 }
 
     private var buttonSizes: (CGSize, CGSize) {
         let undo = undoButton.sizeThatFits(CGSize(width: 200, height: 200))
         return (CGSize(width: max(44, ceil(undo.width)), height: max(36, ceil(undo.height))),
-                CGSize(width: showsClose ? 44 : (style == .archived ? 4 : 12), height: 44))
+                CGSize(width: showsClose ? 44 : 12, height: 44))
     }
 
     /// Shows or hides Undo; the toast is sized again (text only's window has none).
@@ -693,7 +673,7 @@ final class UndoToastView: UIView {
         let (undo, close) = buttonSizes
         let labelWidth = max(40, size.width - leading - 12 - undo.width - close.width - 4)
         let text = label.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude))
-        let height = max(minHeight, ceil(text.height) + (style == .archived ? 20 : 24))
+        let height = max(minHeight, ceil(text.height) + 24)
         return CGSize(width: min(size.width, ceil(leading + min(text.width, labelWidth) + 12 + undo.width + close.width + 4)),
                       height: height)
     }

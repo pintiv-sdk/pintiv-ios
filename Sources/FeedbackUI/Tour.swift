@@ -1,9 +1,8 @@
 import FeedbackNetwork
 import UIKit
 
-// The intro tour (the where-to-find tips and the three step tips), built into the SDK. Every tip
-// uses the dark tip bubble, shows once per install (`Pintiv.reset()` starts over) and is counted,
-// never its text. The pure parts (the visit rule, each tip's gate, the events) live here so they
+// The intro tour: one tip, where to find feedback, built into the SDK. It uses the dark tip
+// bubble, shows once per install (`Pintiv.reset()` starts over) and is counted, never its text. The pure parts (the visit rule, each tip's gate, the events) live here so they
 // are tested without windows; the bubbles are in TourViews.swift.
 //
 // Nothing here touches the network. At `configure` it only reads and writes its small state
@@ -19,16 +18,13 @@ enum TourTip: String, CaseIterable, Sendable, Codable {
     /// The unanchored where-to-find tip: no anchor, the config's `whereToFindText`: a bubble at
     /// the bottom.
     case whereToFindText = "where_to_find_text"
-    /// The pin-mode tip: pin mode's first opening ("Tap the spot your feedback is about…").
-    case tap
-    /// The comment-box tip: the comment box's first opening ("Drag the pin to move it…").
-    case adjust
-    /// The after-send tip: the pintiv pin back after the first send ("Sent! You're still giving
-    /// feedback…").
-    case afterSend = "after_send"
+    /// The floating button's where-to-find tip: no anchor and no words from the team, pintiv's
+    /// floating button on show: a bubble just above it. Counted as the anchored tip
+    /// (`where_to_find`): it points at a Send feedback control too.
+    case whereToFindButton = "where_to_find_button"
 
-    /// The three step tips: "Skip tips" ends them (not the where-to-find tips).
-    var isPinModeTip: Bool { self == .tap || self == .adjust || self == .afterSend }
+    /// The tip's name in its events (`tip`).
+    var eventName: String { self == .whereToFindButton ? TourTip.whereToFind.rawValue : rawValue }
 }
 
 /// What the tour keeps per install.
@@ -37,8 +33,6 @@ struct TourState: Equatable, Codable {
     var visits = 0
     /// The tips already shown.
     var seen: Set<TourTip> = []
-    /// "Skip tips" was tapped: the step tips are over (until `Pintiv.tour.resetPinModeTips()` or `reset()`).
-    var skipped = false
     /// The last config's `tour` (nil until a config was read), for the next launches: the
     /// where-to-find tips show before feedback ever opens, with no network. Used only for the
     /// project and host it was read for (`scope`).
@@ -52,7 +46,6 @@ struct TourState: Equatable, Codable {
         var scope: String?
         /// False when the project's config turned feedback off (the remote off switch): no tips.
         var enabled = true
-        var tips: Bool
         var whereToFind: Bool
         var whereToFindText: String?
         /// When the config was read (nil: unknown): a day later it is fetched again for the
@@ -63,35 +56,32 @@ struct TourState: Equatable, Codable {
             self.scope = scope
             self.enabled = enabled
             self.fetchedAt = fetchedAt
-            tips = config.tips
             whereToFind = config.whereToFind
             whereToFindText = config.whereToFindText
         }
 
         var tourConfig: TourConfig {
-            TourConfig(tips: tips, whereToFind: whereToFind, whereToFindText: whereToFindText)
+            TourConfig(whereToFind: whereToFind, whereToFindText: whereToFindText)
         }
     }
 
-    init(visits: Int = 0, seen: Set<TourTip> = [], skipped: Bool = false, config: StoredTourConfig? = nil,
-         shakeOn: Bool = false) {
+    init(visits: Int = 0, seen: Set<TourTip> = [], config: StoredTourConfig? = nil, shakeOn: Bool = false) {
         self.visits = visits
         self.seen = seen
-        self.skipped = skipped
         self.config = config
         self.shakeOn = shakeOn
     }
 
-    private enum CodingKeys: String, CodingKey { case visits, seen, skipped, config, shakeOn }
+    private enum CodingKeys: String, CodingKey { case visits, seen, config, shakeOn }
 
     /// Each field on its own: a missing or unreadable one takes its default (an unknown tip name
-    /// is dropped), so a newer or older saved state never loses the rest.
+    /// is dropped, and so is an older version's key it no longer reads), so a newer or older saved
+    /// state never loses the rest.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         visits = (try? container.decodeIfPresent(Int.self, forKey: .visits)) ?? 0
         let names = (try? container.decodeIfPresent([String].self, forKey: .seen)) ?? []
         seen = Set(names.compactMap(TourTip.init(rawValue:)))
-        skipped = (try? container.decodeIfPresent(Bool.self, forKey: .skipped)) ?? false
         config = try? container.decodeIfPresent(StoredTourConfig.self, forKey: .config)
         shakeOn = (try? container.decodeIfPresent(Bool.self, forKey: .shakeOn)) ?? false
     }
@@ -100,7 +90,6 @@ struct TourState: Equatable, Codable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(visits, forKey: .visits)
         try container.encode(seen.map(\.rawValue).sorted(), forKey: .seen)
-        try container.encode(skipped, forKey: .skipped)
         try container.encodeIfPresent(config, forKey: .config)
         try container.encode(shakeOn, forKey: .shakeOn)
     }
@@ -137,12 +126,15 @@ enum TourRules {
     }
 
     /// The where-to-find tip due now, if any: the anchored one with an anchor, else the unanchored
-    /// one with the config's text. Neither an anchor nor text: none.
-    static func whereToFindTip(state: TourState, config: TourConfig, hasAnchor: Bool) -> TourTip? {
-        guard config.whereToFind, state.visits >= whereToFindFromVisit else { return nil }
-        if hasAnchor { return state.seen.contains(.whereToFind) ? nil : .whereToFind }
-        guard config.whereToFindText != nil, !state.seen.contains(.whereToFindText) else { return nil }
-        return .whereToFindText
+    /// one with the config's text, else the floating button's while that button shows. None of
+    /// them: none. Whichever showed, it showed once: no other one shows after it.
+    static func whereToFindTip(state: TourState, config: TourConfig, hasAnchor: Bool,
+                               hasFloatingButton: Bool = false) -> TourTip? {
+        guard config.whereToFind, state.visits >= whereToFindFromVisit,
+              state.seen.isDisjoint(with: TourTip.allCases) else { return nil }
+        if hasAnchor { return .whereToFind }
+        if config.whereToFindText != nil { return .whereToFindText }
+        return hasFloatingButton ? .whereToFindButton : nil
     }
 
     /// How old a kept config may get before the unanchored tip's fetch reads it again.
@@ -155,27 +147,12 @@ enum TourRules {
     /// old or more (or from a clock that went back).
     static func needsConfigFetch(state: TourState, kept: TourState.StoredTourConfig?, hasAnchor: Bool,
                                  now: Date) -> Bool {
-        guard !hasAnchor, state.visits >= configFetchFromVisit, !state.seen.contains(.whereToFindText) else { return false }
+        guard !hasAnchor, state.visits >= configFetchFromVisit, state.seen.isDisjoint(with: TourTip.allCases)
+        else { return false }
         guard let kept else { return true }
         guard let fetchedAt = kept.fetchedAt else { return true }
         let age = now.timeIntervalSince(fetchedAt)
         return !age.isFinite || age < 0 || age >= keptConfigLifetime
-    }
-
-    /// Whether a step tip (pin mode, comment box, after send) may show: `tips` on, not skipped,
-    /// not seen.
-    static func showsPinModeTip(_ tip: TourTip, state: TourState, config: TourConfig) -> Bool {
-        guard tip.isPinModeTip else { return false }
-        return config.tips && !state.skipped && !state.seen.contains(tip)
-    }
-
-    /// `Pintiv.tour.resetPinModeTips()`: the step tips show again (seen and skipped forgotten); the
-    /// where-to-find tips keep their state.
-    static func showingAgain(_ state: TourState) -> TourState {
-        var state = state
-        state.seen.subtract(TourTip.allCases.filter(\.isPinModeTip))
-        state.skipped = false
-        return state
     }
 
     /// How much of `frame` lies inside `visible` (0 to 1); 0 for an empty or broken frame.
@@ -198,22 +175,16 @@ enum TourStrings {
     static let whereToFind = "Spot a problem or have an idea? Tap Send feedback to point it out right on the screen."
     static func whereToFindText(_ place: String) -> String { "Send us feedback anytime: go to \(place)." }
     static let orShake = "Or shake your phone."
-    static let tap = "Tap the spot your feedback is about. A pin drops there."
-    static let adjust = "Drag the pin to move it."
-    static let afterSend = "Sent! You're still giving feedback. Go to another screen and tap this icon again, or tap × to finish."
+    /// The floating button's tip, just above it.
+    static let whereToFindButton = "Something to change? Tap here and point at it."
     static let gotIt = "Got it"
-    static let skipTips = "Skip tips"
     static let gotItHint = "Closes this tip."
-    static let skipTipsHint = "Closes this tip. No more tips show."
-    /// The step a pin mode tip is, for VoiceOver (the dots are hidden from it).
-    static func stepOf(_ step: Int) -> String { "Tip \(step) of 3" }
 }
 
 /// The tour's events, counts only (the tip's name, never its text).
 enum TourEvent: Equatable {
     case shown(TourTip)
     case done(TourTip)
-    case skipped(TourTip)
 }
 
 @MainActor
@@ -225,9 +196,8 @@ enum TourEvents {
 
     nonisolated static func mapped(_ event: TourEvent) -> (PintivEvent, PintivEventProperties) {
         switch event {
-        case let .shown(tip): return (.tourTipShown, PintivEventProperties(tip: tip.rawValue))
-        case let .done(tip): return (.tourTipDone, PintivEventProperties(tip: tip.rawValue))
-        case let .skipped(tip): return (.tourSkipped, PintivEventProperties(tip: tip.rawValue))
+        case let .shown(tip): return (.tourTipShown, PintivEventProperties(tip: tip.eventName))
+        case let .done(tip): return (.tourTipDone, PintivEventProperties(tip: tip.eventName))
         }
     }
 }
@@ -312,16 +282,20 @@ public protocol PintivTourAnchorRefreshing: AnyObject {
 protocol TourPresenting: AnyObject {
     /// Shows `tip`'s bubble: for the anchored tip under the spotlit anchor (`spotlight`, in the
     /// screen's coordinates) with the app dimmed around it; for the unanchored tip at the bottom,
-    /// above `bottomLimit` (a tab bar's top, in the screen's coordinates) when given. `onGotIt`:
+    /// above `bottomLimit` (a tab bar's top, in the screen's coordinates) when given; for the
+    /// floating button's tip just above the button (`button`, in the screen's coordinates), with
+    /// no dimming and no pointer. `onGotIt`:
     /// "Got it". `onAnchorTouched`: (anchored tip) a touch on the anchor; `onTouchedOutside`:
     /// (anchored tip) a touch anywhere else. Both touches go on to the app. False when it can't
     /// (no foreground scene).
     func show(_ tip: TourTip, lines: (String, String?), spotlight: TourSpotlight?, bottomLimit: CGFloat?,
-              theme: PintivTheme, onGotIt: @escaping @MainActor () -> Void,
+              button: CGRect?, theme: PintivTheme, onGotIt: @escaping @MainActor () -> Void,
               onAnchorTouched: @escaping @MainActor () -> Void,
               onTouchedOutside: @escaping @MainActor () -> Void) -> Bool
     /// Moves the anchored tip's spotlight (and its tip) to the anchor's frame now.
     func retarget(_ spotlight: TourSpotlight)
+    /// Moves the floating button's tip to the button's frame now.
+    func retargetButton(_ button: CGRect)
     /// A fresh config's Branding while a tip shows: the tip takes it (crossfaded when `animated`).
     func restyle(theme: PintivTheme, animated: Bool)
     func hide()
@@ -330,6 +304,7 @@ protocol TourPresenting: AnyObject {
 extension TourPresenting {
     /// Fakes: nothing shows.
     func restyle(theme: PintivTheme, animated: Bool) {}
+    func retargetButton(_ button: CGRect) {}
 }
 
 /// The tour: counts visits, keeps the state, and decides when each tip shows. Main thread only.
@@ -372,6 +347,9 @@ final class TourCoordinator {
     var schedule: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> EntryCancellable = { delay, action in
         MainQueueTimeout(delay: delay, action: action)
     }
+    /// pintiv's floating button's frame in the screen's coordinates while it shows (nil when it
+    /// doesn't): the floating button's tip sits just above it.
+    var floatingButtonFrame: @MainActor () -> CGRect? = { FloatingButtonController.shared.frameOnScreen() }
     /// Whether the feature's off switches allow the tour at all (configured and enabled).
     var isAllowed: @MainActor () -> Bool = {
         let settings = PintivStore.shared.snapshot
@@ -399,8 +377,7 @@ final class TourCoordinator {
     private(set) var showingTip: TourTip?
     /// Bumped on every reset, so a load that started before it is dropped.
     private var generation = 0
-    /// Calls that came before the state was read, applied once it is (flags, so they stay bounded).
-    private var pendingShowAgain = false
+    /// Visits that came before the state was read, added once it is (bounded).
     private var pendingVisits = 0
 
     /// `configure`: the first call reads the saved state (off the main thread), counts this launch
@@ -484,10 +461,8 @@ final class TourCoordinator {
             if self.state == nil { self.state = loaded }
             action(self)
             for _ in 0..<self.pendingVisits { self.update(TourRules.addingVisit) }
-            if self.pendingShowAgain { self.update(TourRules.showingAgain) }
             let hadPending = self.pendingVisits > 0
             self.pendingVisits = 0
-            self.pendingShowAgain = false
             if hadPending {
                 self.evaluate()
                 self.scheduleConfigFetchIfNeeded()
@@ -684,20 +659,10 @@ final class TourCoordinator {
         setAnchor(nil)
     }
 
-    /// `Pintiv.tour.resetPinModeTips()`: the step tips show again the next time pin mode opens.
-    func showAgain() {
-        if state != nil {
-            update(TourRules.showingAgain)
-        } else {
-            pendingShowAgain = true
-        }
-    }
-
     /// `Pintiv.reset()`: the tour starts over (no visits, nothing seen, no config kept); this
     /// visit counts as the first.
     func reset() {
         generation += 1
-        pendingShowAgain = false
         pendingVisits = 0
         anchorTouchedAt = nil
         configFetchTimer?.cancel()
@@ -775,7 +740,7 @@ final class TourCoordinator {
     /// Starts the check for the where-to-find tip due now, if any.
     func evaluate() {
         guard let state, started, showingTip == nil, isAllowed(), !isHeld(), !isRemotelyOff, isAppActive() else { return }
-        guard let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else {
+        guard let tip = dueTip(state) else {
             cancelCheck()
             return
         }
@@ -794,6 +759,12 @@ final class TourCoordinator {
         }
     }
 
+    /// The where-to-find tip due now, if any (`TourRules.whereToFindTip`).
+    private func dueTip(_ state: TourState) -> TourTip? {
+        TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor,
+                                 hasFloatingButton: !hasAnchor && floatingButtonFrame() != nil)
+    }
+
     private func cancelCheck() {
         check?.cancel()
         check = nil
@@ -803,7 +774,7 @@ final class TourCoordinator {
     /// anchor is measured again first.
     func tick() {
         guard let state, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive(),
-              TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) == .whereToFind,
+              dueTip(state) == .whereToFind,
               anchorView is PintivTourAnchorRefreshing else { return look() }
         afterAnchorRefresh { [weak self] in self?.look() }
     }
@@ -812,7 +783,7 @@ final class TourCoordinator {
     private func look() {
         // Held (`Pintiv.holdsPrompts`): no look until the hold ends (its end looks again).
         guard let state, showingTip == nil, isAllowed(), !isHeld(), !isRemotelyOff, isAppActive(),
-              let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else { return }
+              let tip = dueTip(state) else { return }
         // The unanchored tip never before its 5 seconds in the foreground.
         var wait: TimeInterval = 1
         var early = false
@@ -890,6 +861,7 @@ final class TourCoordinator {
     private func show(_ tip: TourTip) -> Bool {
         var spotlight: TourSpotlight?
         var bottomLimit: CGFloat?
+        var button: CGRect?
         let lines: (String, String?)
         switch tip {
         case .whereToFind:
@@ -900,11 +872,13 @@ final class TourCoordinator {
             guard let text = config.whereToFindText else { return false }
             lines = TourRules.whereToFindTextLines(text, shakeOn: shakeOn)
             bottomLimit = tabBarTop()
-        default:
-            return false
+        case .whereToFindButton:
+            guard let frame = floatingButtonFrame() else { return false }
+            button = frame
+            lines = (TourStrings.whereToFindButton, nil)
         }
         let presenter = presenterProvider()
-        let shown = presenter.show(tip, lines: lines, spotlight: spotlight, bottomLimit: bottomLimit,
+        let shown = presenter.show(tip, lines: lines, spotlight: spotlight, bottomLimit: bottomLimit, button: button,
                                    theme: PintivBranding.current(),
                                    onGotIt: { [weak self] in self?.gotIt(tip) },
                                    onAnchorTouched: { [weak self] in self?.anchorTouched(tip) },
@@ -914,7 +888,34 @@ final class TourCoordinator {
         showingTip = tip
         markShown(tip)
         if tip == .whereToFind { followAnchor() }
+        if tip == .whereToFindButton { followButton(at: button) }
         return true
+    }
+
+    /// While the floating button's tip shows, it follows the button once a second (a drag moves
+    /// it); it goes when the button goes, pintiv opens, the keyboard comes up or the app shows
+    /// something of its own over its screen (a sheet, an alert): it has no scrim, so nothing else
+    /// would take it away from over the app's prompt.
+    private func followButton(at last: CGRect?) {
+        check = schedule(1) { [weak self] in
+            guard let self else { return }
+            self.check = nil
+            guard self.showingTip == .whereToFindButton else { return }
+            guard !self.isPintivUIShowing(), !self.keyboardShowing, !self.isAppBusy(),
+                  let frame = self.floatingButtonFrame() else {
+                self.hideWhereToFind()
+                return
+            }
+            if frame != last { self.presenter?.retargetButton(frame) }
+            self.followButton(at: frame)
+        }
+    }
+
+    /// pintiv's floating button was tapped (it opens feedback): its tip on show is done.
+    func floatingButtonTapped() {
+        guard showingTip == .whereToFindButton else { return }
+        hideWhereToFind()
+        TourEvents.emit(.done(.whereToFindButton))
     }
 
     /// While the anchored tip shows, its pointer follows the anchor once a second; it goes when
@@ -981,37 +982,14 @@ final class TourCoordinator {
         cancelCheck()
     }
 
-    // MARK: The step tips (pin mode and the waiting pin)
-
-    /// Whether a step tip shows now. False until the saved state is read.
-    func shouldShow(_ tip: TourTip) -> Bool {
-        guard let state, isAllowed(), !isRemotelyOff else { return false }
-        return TourRules.showsPinModeTip(tip, state: state, config: config)
-    }
-
     /// A tip showed: seen from now on, and counted.
-    func markShown(_ tip: TourTip) {
+    private func markShown(_ tip: TourTip) {
         update { state in
             var state = state
             state.seen.insert(tip)
             return state
         }
         TourEvents.emit(.shown(tip))
-    }
-
-    /// A tip's button, or the step it asks for: counted.
-    func done(_ tip: TourTip) {
-        TourEvents.emit(.done(tip))
-    }
-
-    /// "Skip tips": the step tips are over.
-    func skip(from tip: TourTip) {
-        update { state in
-            var state = state
-            state.skipped = true
-            return state
-        }
-        TourEvents.emit(.skipped(tip))
     }
 
     /// Back to a fresh coordinator. For tests.
@@ -1024,7 +1002,6 @@ final class TourCoordinator {
         started = false
         state = nil
         generation += 1
-        pendingShowAgain = false
         pendingVisits = 0
         launchVisitPending = false
         checksThisActivation = 0
@@ -1064,6 +1041,7 @@ final class TourCoordinator {
             let settings = PintivStore.shared.snapshot
             return settings.isEnabled && settings.projectKey != nil && !PintivFailSafe.isTripped
         }
+        floatingButtonFrame = { FloatingButtonController.shared.frameOnScreen() }
     }
 
     // MARK: Test hooks
@@ -1091,17 +1069,16 @@ public struct PintivTour: Sendable {
         }
     }
 
-    /// Forgets that the pin mode tips were seen or skipped, so they show again the next time pin
-    /// mode opens. Shows nothing now. The where-to-find tip isn't shown again.
+    /// Does nothing. It showed the first-time pin mode tips again, and those tips were retired: pin
+    /// mode says "Tap anywhere" itself. Kept so apps that call it still build; the where-to-find
+    /// tip isn't shown again by it.
+    @available(*, deprecated, message: "Does nothing: the first-time pin mode tips were retired.")
     public func resetPinModeTips() {
-        PintivFailSafe.run(.other) {
-            PintivFailSafe.onMain(.other) { TourCoordinator.shared.showAgain() }
-        }
+        PintivFailSafe.run(.other) {}
     }
 
-    /// Deprecated: `resetPinModeTips()`, the same call under a name that says it shows nothing
-    /// now (the tips show the next time pin mode opens).
-    @available(*, deprecated, renamed: "resetPinModeTips()")
+    /// Does nothing (see `resetPinModeTips()`).
+    @available(*, deprecated, message: "Does nothing: the first-time pin mode tips were retired.")
     public func show() {
         resetPinModeTips()
     }

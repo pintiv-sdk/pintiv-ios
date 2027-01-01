@@ -18,7 +18,10 @@ enum MyFeedbackStrings {
     static let backLabel = "Back to My feedback"
     static let loading = "Loading"
     static let emptyTitle = "Nothing here yet"
-    static let emptyMessage = "Feedback you send from this app shows here, with any replies."
+    static let emptyMessage = "What you send from this app shows here, with any replies."
+    /// The empty list's one button: feedback opens.
+    static let leaveFeedback = "Leave feedback"
+    static let leaveFeedbackHint = "Opens feedback for this screen."
     static let failedMessage = "Couldn't load your feedback."
     static let offMessage = "My feedback isn't available right now."
     static let tryAgain = "Try again"
@@ -32,11 +35,11 @@ enum MyFeedbackStrings {
     /// "Fixed in 2.4.0".
     static func fixedIn(_ version: String) -> String { "Fixed in \(version)" }
 
-    /// "1 new reply from the team", "3 new replies from the team"; "New reply from the team" when
-    /// the count isn't known (the server says only that there is one).
+    /// "1 new reply", "3 new replies"; "New reply" when the count isn't known (the server says
+    /// only that there is one).
     static func newReplies(_ count: Int?) -> String {
-        guard let count, count > 0 else { return "New reply from the team" }
-        return count == 1 ? "1 new reply from the team" : "\(count) new replies from the team"
+        guard let count, count > 0 else { return "New reply" }
+        return count == 1 ? "1 new reply" : "\(count) new replies"
     }
 
     /// "1 upvote", "18 upvotes".

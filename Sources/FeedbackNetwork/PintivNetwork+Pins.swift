@@ -67,10 +67,35 @@ extension PintivNetwork {
         }
     }
 
-    /// `POST` (archive) or `DELETE` (restore) `/v1/sdk/me/feedback/{id}/archive` (answers `204`).
-    package func setArchived(feedbackId: String, archived: Bool, from: ArchiveSource) async -> Result<Void, APIFailure> {
-        await sendPins({ APIRequests.archive($0, feedbackId: feedbackId, archived: archived, from: from) },
-                       expecting: 204) { _ in () }
+    /// `PUT …/report` with a reason, or `DELETE` (Undo) with none (both answer `200`): someone
+    /// else's comment. Success: reported now (or not).
+    @_optimize(size)
+    package func setReported(feedbackId: String, reason: ReportReason?) async -> Result<Bool, APIFailure> {
+        await sendPins({ APIRequests.report($0, feedbackId: feedbackId, reason: reason) },
+                       expecting: 200) { response in
+            PinsJSON.object(response.body, maxBytes: 16 * 1024).flatMap { PinsJSON.bool($0["reported"]) }
+        }
+    }
+
+    /// `POST /v1/sdk/hidden-people` (`201`, or `200` when already hidden): the item's author.
+    @_optimize(size)
+    package func hidePerson(feedbackId: String) async -> Result<HiddenPerson, APIFailure> {
+        await sendPins({ APIRequests.hidePerson($0, feedbackId: feedbackId) },
+                       expecting: 201) { response in
+            HiddenPerson.parse(PinsJSON.object(response.body, maxBytes: 16 * 1024))
+        }
+    }
+
+    /// `GET /v1/sdk/hidden-people` (`200`): the people the caller hid, the most recent first.
+    @_optimize(size)
+    package func hiddenPeople() async -> Result<[HiddenPerson], APIFailure> {
+        await sendPins({ APIRequests.hiddenPeople($0) }, expecting: 200) { HiddenPerson.parseList($0.body) }
+    }
+
+    /// `DELETE /v1/sdk/hidden-people/{id}` (`204`): Show again.
+    @_optimize(size)
+    package func showAgain(hiddenId: String) async -> Result<Void, APIFailure> {
+        await sendPins({ APIRequests.showAgain($0, hiddenId: hiddenId) }, expecting: 204) { _ in () }
     }
 
     /// `DELETE /v1/sdk/feedback/{id}` (answers `204`): the person's own feedback, for everyone.
@@ -242,7 +267,9 @@ extension PintivNetwork {
         case .failure(let failure):
             PintivNetLog.debug("\(request.operationId) failed")
             return .failure(.from(failure))
-        case .success(let response) where response.status == status:
+        case .success(let response) where response.status == status
+            // Hiding someone already hidden answers 200 with the same entry.
+            || (status == 201 && response.status == 200 && request.operationId == "createSdkHiddenPerson"):
             return .success(PinsAnswer(response: response, operationId: request.operationId))
         case .success(let response) where response.isSuccess:
             return .failure(.invalidResponse)

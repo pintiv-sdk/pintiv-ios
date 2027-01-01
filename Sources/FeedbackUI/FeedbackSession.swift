@@ -74,7 +74,10 @@ final class FeedbackSession {
     /// This open's read of the kept draft (off the main thread), offered once pin mode shows.
     private var draftLookup: Task<Draft?, Never>?
     /// Pin mode shows a kept draft's own screenshot (Continue), not this open's capture.
-    private var showsRestoredScreenshot = false
+    private(set) var showsRestoredScreenshot = false
+    /// The restored draft's screen and pin, while its picture shows (`showsRestoredScreenshot`).
+    private var restoredScreenId: String?
+    private var restoredPin: CGPoint?
     /// An email code lives 10 minutes: its step comes back only within them.
     static let codeLifetime: TimeInterval = 10 * 60
     /// How the last session closed. For tests.
@@ -207,8 +210,7 @@ final class FeedbackSession {
             runningVersion: Self.runningVersion,
             appWindow: { [weak self] in self?.appWindow() },
             placeByScreen: pinsKeyboardAtOpen, review: review, reviewClient: review == nil ? nil : services.reviewPins,
-            numberedPins: pinsActive,
-            archiveAllowed: MyFeedbackSessionState.shared.isOn(services.features?.featuresSetup()))
+            numberedPins: pinsActive)
         controller.startPinsMode(context)
     }
 
@@ -234,6 +236,12 @@ final class FeedbackSession {
     /// Pins on: the anchor of the person's pin at `position` goes on the draft (nil clears it).
     private func updateAnchor(_ position: CGPoint?) {
         guard pinsActive, let composer else { return }
+        // A restored draft's picture isn't the app on show: its element is kept while the pin stays
+        // where it was, and is unknown (none) once it moves; never read from the live screen.
+        if showsRestoredScreenshot {
+            if position != restoredPin { composer.setAnchor(nil) }
+            return
+        }
         guard let position, !pinsKeyboardAtOpen, let window = appWindow() else {
             composer.setAnchor(nil)
             return
@@ -552,6 +560,12 @@ final class FeedbackSession {
         let controller = OverlayViewController(theme: theme, display: display,
                                                orientation: scene?.interfaceOrientation ?? .portrait)
         controller.delegate = self
+        // The overlay turns as the app's own screen allows, so the picture, the sheet and the
+        // keyboard turn together (and in an app that doesn't turn, nothing does).
+        controller.appOrientations = { [weak self] in
+            let window = self?.appWindow()
+            return OverlayViewController.orientations(of: ScreenName.appRoot(window) != nil ? window : ScreenName.defaultAppWindow())
+        }
         // The dock's Images: the system photo picker (no photo-library permission), for
         // the room left of 3.
         controller.onPickImages = { [weak self] controller in
@@ -758,8 +772,6 @@ final class FeedbackSession {
         startSandboxSamples(on: controller, services: services)
         // pinHere: the tint and border spread from the app's button, then the prompt points at it.
         if let pinHereEntrance { controller.startPinHere(origin: pinHereEntrance.origin) }
-        // The tap tip shows the first time pin mode opens.
-        controller.offerTapTip()
         didBecomeVisible(start: start, session: session)
         if let lookup = draftLookup {
             draftLookup = nil
@@ -769,9 +781,6 @@ final class FeedbackSession {
 
     // MARK: A kept draft ("Continue your comment?")
 
-    /// The app's window, for the draft's screen name.
-    @_optimize(size)
-    func appWindowForDraft() -> UIWindow? { appWindow() }
 
     /// What restores a kept draft's screenshot as it was (its masks still undoable), when it is
     /// `draftId`'s; taken once.
@@ -808,6 +817,11 @@ final class FeedbackSession {
         controller.elementsWindow = nil
         // The screen captured at this open isn't the one on show any more: its late JPEG is ignored.
         showsRestoredScreenshot = true
+        // The picture is the draft's screen's: a comment started on it after this one is that screen's
+        // too, and the pins of the screen the person is on now don't belong on it.
+        restoredScreenId = draft.screenId
+        restoredPin = draft.pin.map { CGPoint(x: $0.x, y: $0.y) }
+        if draft.screenId != ScreenName.current(appWindow: appWindow()) { controller.endPinsMode() }
         capturedScreenshot = screenshot
         screenshotJPEG = draft.screenshot
         captureMetadata = draft.capture
@@ -984,6 +998,8 @@ final class FeedbackSession {
         captureMetadata = nil
         draftLookup = nil
         showsRestoredScreenshot = false
+        restoredScreenId = nil
+        restoredPin = nil
         pinsActive = false
         pinsSetup = PinsSetup()
         lastCloseKind = kind
@@ -1094,6 +1110,7 @@ final class FeedbackSession {
     func resetForTests() {
         OverlayViewController.lastSeenKeyboard = 0
         OverlayViewController.lastSeenKeyboardSize = .zero
+        OverlayViewController.keyboardBySize = []
         if isOpen { cancel() }
         // The threads' unsent words are one test's own.
         ThreadUnsent.shared.dropAll()
@@ -1274,8 +1291,6 @@ extension FeedbackSession: OverlayViewControllerDelegate {
             controller.showComposer(model)
             emitComposerShown()
             CommentEvents.fieldOpened()
-            // The comment box opened: the drag tip, near the pin, after this layout pass.
-            DispatchQueue.main.async { [weak controller] in controller?.offerAdjustTip() }
         } else {
             composer?.setPin(controller.pin.position)
             updateAnchor(controller.pin.position)
@@ -1329,7 +1344,8 @@ extension FeedbackSession: OverlayViewControllerDelegate {
         let services = servicesProvider()
         let draft = services.sending.createDraft(screenshot: capturedScreenshot?.baseJPEG,
                                                  capture: capturedScreenshot == nil ? nil : captureMetadata,
-                                                 screenId: ScreenName.current(appWindow: appWindow()))
+                                                 screenId: showsRestoredScreenshot
+                                                     ? restoredScreenId : ScreenName.current(appWindow: appWindow()))
         let model = makeComposer(draft: draft, screenshot: capturedScreenshot, services: services)
         // The areas hidden for earlier comments on this screenshot stay hidden (painted before
         // this one can be sent).
@@ -1496,7 +1512,7 @@ extension FeedbackSession: OverlaySentDelegate {
         let held = HeldSend(model: model, pin: phase == .screenshot ? model.pin : nil, showedOffline: offline,
                             services: model.services)
         let session = generation
-        // Its pin works at once: its thread from its own words, Edit, Archive and Delete.
+        // Its pin works at once: its thread from its own words, Edit and Delete.
         let record = held.pin.map { SentPin.sending(model, at: $0) }
         held.onCommitted = { [weak self, weak held] in
             held?.record?.committed()

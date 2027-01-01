@@ -282,8 +282,8 @@ final class FeedbackTriggers {
         }
     }
 
-    /// The longest side of the banner's thumbnail capture, in pixels (its 60 pt tile at 3x).
-    static let thumbnailLongEdge: CGFloat = 180
+    /// The longest side of the banner's thumbnail capture, in pixels (its 72 pt tall tile at 3x).
+    static let thumbnailLongEdge: CGFloat = 216
 
     /// A small masked capture of the screen on show: masks painted before the bitmap leaves the
     /// capture, the JPEG (tiny at this size) encoded off the main thread and dropped; nothing is
